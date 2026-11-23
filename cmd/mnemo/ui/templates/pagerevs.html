@@ -1,0 +1,33 @@
+{{define "content"}}
+{{with .Data}}
+{{with .Page}}
+<h1>历史版本 · #{{.ID}}</h1>
+<p class="muted">
+  {{.Question}} · 当前 rev {{.Revision}} · 更新于 {{.When}}
+  · <a href="/pages/{{.ID}}">回这一页</a> · <a href="/pages/{{.ID}}/edit">编辑当前版</a>
+</p>
+{{end}}
+
+{{if .Note}}<p class="empty">{{.Note}}</p>{{end}}
+
+{{if .Rows}}
+<p class="muted">
+  每次保存（含锁定/解锁）都会 +1 版并留档；「差异」是这一版与<b>当前版</b>比出来的行数（+新增 / −删除）。
+</p>
+<table>
+  <tr><th>版本</th><th>作者</th><th>时间</th><th>正文</th><th>与当前版的差异</th></tr>
+  {{range .Rows}}
+  <tr data-row data-id="{{.Revision}}">
+    <td class="mono nw"><a href="{{.DiffHref}}">rev {{.Revision}}</a></td>
+    <td class="muted nw">{{.Author}}</td>
+    <td class="muted nw">{{.When}}</td>
+    <td class="muted nw">{{.SizeText}}</td>
+    <td class="nw">{{if .SameAsNow}}<span class="muted">与当前版一致</span>{{else}}<span class="diff-add">+{{.Add}}</span> <span class="diff-del">−{{.Del}}</span> <a class="muted" href="{{.DiffHref}}">看差异</a>{{end}}</td>
+  </tr>
+  {{end}}
+</table>
+{{end}}
+
+<p class="muted"><a href="{{.Back}}">← 回这一页</a></p>
+{{end}}
+{{end}}

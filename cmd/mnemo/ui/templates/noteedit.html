@@ -1,0 +1,51 @@
+{{define "content"}}
+{{with .Data}}
+{{$conflict := .Conflict}}
+<h1>{{if $conflict}}这条笔记刚被改过：没保存{{else}}编辑笔记 #{{.Note.ID}}{{end}}</h1>
+<p class="muted">
+  {{.Note.Project}} · {{.Note.Kind}} / {{.Note.State}} · 正文 {{len .Note.Text}} / {{.MaxBytes}} 字节 · 更新于 {{.When}}
+  {{if .Note.Pinned}}· <span class="tag">📌 人工编辑</span>{{end}}
+</p>
+
+{{if $conflict}}
+<p class="warn">
+  你打开表单之后，这条笔记被改过（或改过状态）：为了不覆盖，这次没有写库。
+  下面是<b>现在</b>的内容；你的修改需要重新贴一遍。
+</p>
+{{end}}
+
+{{if .DiffBefore}}
+<h2>上次改写（note refine）改了什么</h2>
+<p class="muted">词级差异：<span class="diff-del">{{.DiffBefore}}</span> → <span class="diff-add">{{.DiffAfter}}</span></p>
+{{end}}
+
+<form class="editor" method="post" action="{{.PostTo}}">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="at" value="{{.Note.UpdatedAt}}">
+  <label>正文（一句自包含的结论；改完会重算 bigram，召回立刻用新的）
+    <textarea name="text" rows="6" required>{{.Note.Text}}</textarea>
+  </label>
+  <label>kind
+    <select name="kind">
+      {{range .Kinds}}<option value="{{.}}"{{if eq . $.Data.Note.Kind}} selected{{end}}>{{.}}</option>{{end}}
+    </select>
+  </label>
+  <label>state
+    <select name="state">
+      {{range .States}}<option value="{{.}}"{{if eq . $.Data.Note.State}} selected{{end}}>{{.}}</option>{{end}}
+    </select>
+  </label>
+  <label>project（<span class="mono">*</span> = 全局）
+    <input type="text" name="project" value="{{.Note.Project}}">
+  </label>
+  <p class="muted">
+    保存会保留旧正文到 <span class="mono">prev_text</span>（只留一版）并 +1 更新时刻；
+    想改状态也可以直接用列表页的「接受 / 拒绝」。
+  </p>
+  <div class="filters">
+    <button type="submit">保存</button>
+    <a class="muted" href="{{.Back}}">取消</a>
+  </div>
+</form>
+{{end}}
+{{end}}

@@ -1,0 +1,325 @@
+package retrieve
+
+import (
+	"context"
+	"math"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// notePrefix 笔记在召回结果里的伪会话 ID 前缀。
+// 为什么复用会话级排序：笔记只有几百条，而聚合/排序/预算裁剪那一整套已经写好了；
+// `note:<id>` 又天然不会与真实会话 ID 撞。
+const notePrefix = "note:"
+
+// NoteSessionID 笔记 id → 伪会话 ID（渲染/测试共用）。
+func NoteSessionID(id int64) string { return notePrefix + strconv.FormatInt(id, 10) }
+
+// noteID 伪会话 ID → 笔记 id（不是笔记返回 0）。
+func noteID(sid string) int64 {
+	if !strings.HasPrefix(sid, notePrefix) {
+		return 0
+	}
+	id, err := strconv.ParseInt(strings.TrimPrefix(sid, notePrefix), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
+
+// 笔记路的默认权重与打分口径。
+//
+// 打分是 **余弦 × w**（见 noteScore），不是事件路那套 1/(k+rank)：
+// 实测同一批查询下，两路 FTS 名次分最高只有 0.0098，在 17.5 万事件的库里被事件会话完全压住
+// （notes-20 hit@1 = 0）。
+//
+// 扫参（62 条笔记，含批量导入的历史笔记）：
+//
+//	0.20 → notes-20 7/9/9，950 集 859/887/895，交叉 67/69/69
+//	0.25 → notes-20 9/9/10，950 集 857/885/894，复述 13/21/34，人工 5/7/12，交叉 67/68/68（**默认**）
+//	0.30 → notes-20 9/10/10，950 集 853/885/892（笔记开始顶掉精确命中）
+//
+// **2026-11-24 二次校准：0.25 → 0.4 + 标识符降权。**
+// 起因是一次归因：某个"为什么下线了"的问题答案就在 note 里，
+// 但 0.25 下它排到 30 名之外（余弦 0.10×0.25=0.025，打不过事件会话的 0.03~0.06）。
+// 直接提权重会把精确集 hit@1 打掉 18 条 —— 全是"路径/命令"类查询被笔记抢了第一。
+// 所以配一条针对性规则 `hasIdentToken`（查询里有像路径/标识符的 token → 笔记整体 ×0.35）：
+//
+//	w=0.25（旧）              notes-20 9/9/10 · 950 857/885/894 · 交叉 67/68/68 · 复述 13/21/34
+//	w=0.40 + 标识符降权（新）  notes-20 **10/10/10** · 950 **859/887/895** · 交叉 **68/69/69** · 复述 12/21/34
+//	                          pro 档 notes-20 也从 8/8/9 → **10/10/10**
+//
+// 代价只剩复述集 @1 −1；换来的"笔记救回答案型问题"是 base 档唯一还剩的零模型杠杆。
+const noteDefaultW = 0.4
+
+// noteMinCosine 进结果的余弦下限（第二道闸：兜"像人话但说的不是这件事"的查询）。
+const noteMinCosine = 0.06
+
+// noteProvisionalW provisional 笔记的权重系数。
+//
+// 为什么是 0.5：机器自动接受的笔记只能算"半个证据"——它靠标记词命中，脱离上下文
+// 有时"对但不完整"。减半后它能被打对了一半的查询召回，但抢不过人确认过的结论与精确词法命中。
+const noteProvisionalW = 0.5
+
+// noteHits 笔记路：查询命中 notes_fts / notes_cjk 的笔记 id 与得分。
+//
+// 两段式与事件路一致：先用 FTS 取有界候选（几百条笔记也要能扩到几万条），
+// 再在 Go 侧算覆盖率 —— FTS 只负责"哪几条沾边"，打多少分由覆盖率决定。
+//
+// 只召回 state='accepted' 且未被取代的笔记：superseded 的是"这条结论已经过期"，
+// 把它塞回上下文比不召回更糟。
+func (r *Recaller) noteHits(ctx context.Context, norm, project string) map[string]float64 {
+	out := map[string]float64{}
+	w := envFloat("MNEMO_PRIOR_NOTE", noteDefaultW)
+	if w == 0 || norm == "" {
+		return out
+	}
+	// 随机串（`zzq4d65822107fcfd52不存在的词`）切出来的高频 2 字块会撞上任何短笔记，
+	// 实测把 950 集的假阳性从 0 顶到 50。合成问 / LSA / 向量三条路用的是同一道门。
+	if envInt("MNEMO_NOTE_GATE", 1) == 1 && !r.synthEligible(norm) {
+		return out
+	}
+	qtokens := queryTokens(norm)
+	if len(qtokens) == 0 {
+		return out
+	}
+	ids, err := r.noteCandidates(ctx, norm)
+	if err != nil || len(ids) == 0 {
+		return out
+	}
+	notes, err := r.db.NotesByIDs(ids)
+	if err != nil {
+		return out
+	}
+	// 项目偏向：同项目（或全局 '*'）的笔记保持原分，其它项目的**降权不隐藏**。
+	// 为什么不硬过滤：项目名是手填的，写错一个字母就会把对的笔记静默藏掉；
+	// 而笔记总共才几十上百条，降权已经足够让"这个项目的结论"排在前面。
+	off := envFloat("MNEMO_NOTE_OFFPROJECT", 0.5)
+	if project != "" && !r.hasNoteProject(ctx, project) {
+		// 猜错的项目名（比如 MCP 进程的 cwd 不在任何项目里）不做降权：
+		// 拿一个库里不存在的项目名去压低所有笔记，等于随机藏东西。
+		project = ""
+	}
+	// 笔记回答的是"我们定过什么"，**不该抢"这个路径/这条命令在哪"**。
+	// 实测：把权重提到 0.4 能把"上下文服务为什么下线"这类问题救回来（note 从 >30 名进到 6 名），
+	// 但精确集 hit@1 掉 18 条 —— 全是带路径/标识符的查询被笔记抢了第一名。
+	// 所以查询里出现"像路径/标识符"的 token 时，笔记整体降权。
+	identPenalty := envFloat("MNEMO_NOTE_IDENT", 0.35)
+	if identPenalty != 1 && hasIdentToken(norm) {
+		w *= identPenalty
+	}
+	minCos := envFloat("MNEMO_NOTE_MIN", noteMinCosine)
+	for id, n := range notes {
+		_, cos := noteScore(qtokens, ftsTokens(store.NoteBigram(n.Text)))
+		if cos < minCos {
+			continue
+		}
+		score := w * cos
+		if n.State == "provisional" {
+			score *= noteProvisionalW
+		}
+		if project != "" && n.Project != project && n.Project != "*" && off != 1 {
+			score *= off
+		}
+		// importance 进排序（默认 0 = 只做同分 tie-break，现状不变）。
+		//
+		// 为什么默认关：importance 是零模型规则算出来的（kind 基础分 + 人工编辑加成），
+		// 它没有被任何评测集证明"排序该听它的" —— 直接乘进分数等于拿主观标签换客观指标。
+		// 开关存在是为了**能量**：`MNEMO_PRIOR_IMPORTANCE=w` 时分数乘 (1-w)+w·importance，
+		// w=1 就是完全按 importance 缩放。全量评测集量过不赚钱就永远保持 0。
+		if iw := envFloat("MNEMO_PRIOR_IMPORTANCE", 0); iw > 0 && iw <= 1 {
+			imp := n.Importance
+			if imp <= 0 {
+				imp = 0.5 // 老笔记（v12 之前）没写过这列：按中性处理，别当成"完全不重要"
+			}
+			score *= (1 - iw) + iw*imp
+		}
+		out[NoteSessionID(id)] = score
+	}
+	return out
+}
+
+// hasNoteProject 库里有没有这个项目的笔记（决定"项目偏向"要不要生效）。
+// 只有 accepted 的笔记算数：全被取代的项目名与猜错的名字一样没有意义。
+func (r *Recaller) hasNoteProject(ctx context.Context, project string) bool {
+	var one int
+	err := r.db.R().QueryRowContext(ctx,
+		`SELECT 1 FROM notes WHERE state IN ('accepted','provisional') AND project = ?1 LIMIT 1`, project).Scan(&one)
+	return err == nil && one == 1
+}
+
+// noteCandidates 两路 FTS 取候选（各 LIMIT 200，两路都用 OR：候选阶段只求"沾边"，
+// 精确性交给后面的覆盖率）。
+func (r *Recaller) noteCandidates(ctx context.Context, norm string) ([]int64, error) {
+	const eligible = `n.state IN ('accepted','provisional') AND n.superseded_by IS NULL`
+	var lanes []struct {
+		sql string
+		arg string
+	}
+	if a := wordQueryJoin(norm, true); a != "" {
+		lanes = append(lanes, struct{ sql, arg string }{`SELECT n.id FROM notes_fts f
+			JOIN notes n ON n.id = f.rowid
+			WHERE f.notes_fts MATCH ?1 AND ` + eligible + ` ORDER BY f.rank LIMIT 200`, a})
+	}
+	if a := bigramOR(norm); a != "" {
+		lanes = append(lanes, struct{ sql, arg string }{`SELECT n.id FROM notes_cjk f
+			JOIN notes n ON n.id = f.rowid
+			WHERE f.notes_cjk MATCH ?1 AND ` + eligible + ` ORDER BY f.rank LIMIT 200`, a})
+	}
+	seen := map[int64]struct{}{}
+	var ids []int64
+	for _, ln := range lanes {
+		rows, err := r.db.R().QueryContext(ctx, ln.sql, ln.arg)
+		if err != nil {
+			continue // 表不存在（v9 之前的老库）就当没这一路
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+		rows.Close()
+	}
+	// 候选上限：两条路各 200，最多 400 条；笔记一般只有几百条，够用且不会失控
+	if len(ids) > 400 {
+		ids = ids[:400]
+	}
+	return ids, nil
+}
+
+// hasIdentToken 查询里有没有"像路径/标识符/命令"的 token（笔记对这类查询没有价值）。
+//
+// 判据故意宽松而简单：带 / . _ : - 且长度 ≥6 的 ASCII 串（`internal/store/schema.go`、
+// `go build ./...`、`--mode=recall`），或者纯 ASCII 长度 ≥14 的串（哈希/长标识符）。
+func hasIdentToken(norm string) bool {
+	for _, f := range strings.Fields(norm) {
+		if len(f) < 6 {
+			continue
+		}
+		ascii := true
+		for _, r := range f {
+			if r > 127 {
+				ascii = false
+				break
+			}
+		}
+		if !ascii {
+			continue
+		}
+		if strings.ContainsAny(f, "/._:-") || len(f) >= 14 {
+			return true
+		}
+	}
+	return false
+}
+
+// queryTokens 查询的 bigram token 集合（去重、按 unicode61 再切一遍）。
+func queryTokens(norm string) []string {
+	return ftsTokens(strings.Join(strings.Fields(store.Bigrams(norm)), " "))
+}
+
+// ftsTokens 把 bigram 串按 unicode61 的切分方式再切一遍。
+//
+// 必须切：store.Bigrams 把 `tools/sandbox.sh` 当一个 token 保留，
+// 但 FTS5 的 unicode61 会在 `/` `-` `.` 上切开（local sandbox run sh）。
+// 覆盖率的 Go 侧比较如果不跟着切，就会出现"FTS 命中了、覆盖率却算 0"
+// （实测：`sandbox` 查不到 `tools/sandbox.sh` 所在的笔记）。
+func ftsTokens(s string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		t := strings.ToLower(string(cur))
+		cur = cur[:0]
+		if _, ok := seen[t]; ok {
+			return
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) {
+			cur = append(cur, r)
+			continue
+		}
+		flush()
+	}
+	flush()
+	return out
+}
+
+// noteScore 笔记与查询的关系：覆盖率（查询的词有多少被笔记提到）+ 余弦（这条笔记有多聚焦）。
+//
+// 为什么不用 IDF：笔记库太小（几十条），df 就是噪声 —— 「存在」只在 1 条笔记里出现过就被
+// 判成稀有词，于是随机串 `zzq…不存在的词` 的覆盖率反比真实提问还高（实测 0.58 vs 0.38）。
+// IDF 要么建在事件语料上（十几万条，才是真信号），要么就别用；这一版是后者 ——
+// 随机串的噪声交给"像人话"那道门（synthEligible，合成问 / LSA / 向量三条路用的是同一道）。
+func noteScore(qTokens, nTokens []string) (cov, cos float64) {
+	if len(qTokens) == 0 || len(nTokens) == 0 {
+		return 0, 0
+	}
+	have := make(map[string]struct{}, len(nTokens))
+	for _, t := range nTokens {
+		have[t] = struct{}{}
+	}
+	hit := 0
+	for _, t := range qTokens {
+		if _, ok := have[t]; ok {
+			hit++
+		}
+	}
+	if hit == 0 {
+		return 0, 0
+	}
+	return float64(hit) / float64(len(qTokens)),
+		float64(hit) / math.Sqrt(float64(len(qTokens))*float64(len(have)))
+}
+
+// hydrateNotes 把笔记伪会话补成 Hit（笔记没有 events 行，hydrate 查不到会话就得落空）。
+// 标题取笔记首句（截断），来源给 project —— 与真实会话的渲染形态保持一致。
+func (r *Recaller) hydrateNotes(ctx context.Context, ids []int64, snippet int) (map[string]Hit, error) {
+	out := map[string]Hit{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	notes, err := r.db.NotesByIDs(ids)
+	if err != nil {
+		return nil, err
+	}
+	for id, n := range notes {
+		text := n.Text
+		if snippet > 0 && len(text) > snippet {
+			text = trimBrokenTail(text[:snippet])
+		}
+		out[NoteSessionID(id)] = Hit{
+			SessionID: NoteSessionID(id),
+			Project:   n.Project,
+			Title:     noteTitle(n.Text),
+			StartedAt: n.CreatedAt,
+			Event:     EventHit{Kind: "note", Text: text},
+		}
+	}
+	return out, nil
+}
+
+// noteTitle 笔记首句（没有句号就用整段，交给调用方按字符截断）。
+func noteTitle(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	if i := strings.IndexAny(text, "。！？!?\n"); i > 0 {
+		return text[:i]
+	}
+	return text
+}

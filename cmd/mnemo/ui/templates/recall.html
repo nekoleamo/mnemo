@@ -1,0 +1,63 @@
+{{define "content"}}
+{{with .Data}}
+<h1>召回调试台</h1>
+<p class="muted">
+  问一句，看每一路交了多少候选、谁被排到前面。只调 <span class="mono">retrieve.Recall</span>，
+  与 <span class="mono">mnemo recall --json</span> 同一份实现（权重、RRF、门限、切片都在 Go 里）。
+  调试台的查询<b>不写 query_log</b>：反复试问不该进「用户真问过什么」的统计。
+</p>
+
+<form class="filters" method="get" action="/recall">
+  <input type="search" name="q" value="{{.Query}}" placeholder="查什么（留空只显示表单）" aria-label="查询">
+  <input type="text" name="project" value="{{.Project}}" placeholder="项目偏向（只影响笔记排序）" aria-label="项目">
+  <button type="submit">召回</button>
+  {{if .Query}}<a class="muted" href="/recall">清空</a>{{end}}
+</form>
+
+<p class="muted">
+  档位 <b>{{.Tier}}</b>（{{.TierFrom}}）· 文档尾部 <b>{{.DocTail}}</b>（{{.DocFrom}}，{{.DocMode}}）·
+  最多 {{.Limit}} 个会话 / 切片 {{.Snippet}} B
+</p>
+{{if .Notice}}<p class="warn">{{.Notice}}</p>{{end}}
+
+{{if .Ran}}
+<h2>候选与耗时</h2>
+<p class="muted">
+  {{if .Hits}}{{len .Hits}} 条命中{{else}}<b>0 条命中</b>（换说法或缩短查询再试）{{end}} ·
+  {{.Stats.LatencyMS}} ms · {{.Stats.Bytes}} B
+  {{if .Lanes}}<br>候选路：
+    {{range .Lanes}}<span class="mono">{{.Name}}:{{.N}}</span> {{end}}
+  {{end}}
+</p>
+
+<h2>命中</h2>
+{{range .Rows}}
+<article class="ev">
+  <header>
+    <span class="tag">#{{.Rank}}</span>
+    {{if .Tail}}
+      <span class="mono">{{.Session}}</span><span class="muted">文档参考（不占排名名额）</span>
+    {{else if .Href}}
+      <a class="mono" href="{{.Href}}">{{.Short}}</a>
+      <span class="muted">{{.When}} · {{.Project}}</span>
+    {{else}}
+      <span class="mono">{{.Session}}</span>
+      <span class="muted">{{.When}} · {{.Project}}</span>
+    {{end}}
+    <span class="mono">{{.ScoreS}}</span>
+    {{if .Matches}}<span class="muted">{{.Matches}} 条命中</span>{{end}}
+    <span class="mono">{{.LanesS}}</span>
+  </header>
+  {{if .Title}}<p><b>{{.Title}}</b></p>{{end}}
+  {{if .Kind}}
+  <p class="muted mono">{{if .Role}}[{{.Role}}|{{.Kind}}]{{else}}[{{.Kind}}]{{end}}{{if .Tool}} {{.Tool}}{{end}}{{if .Turn}} · 第 {{.Turn}} 轮{{end}}</p>
+  {{end}}
+  {{if ne .Text .Title}}<pre>{{.Text}}</pre>{{end}}
+  {{if .FullHref}}<p class="muted"><a href="{{.FullHref}}">读全文</a></p>{{end}}
+</article>
+{{end}}
+{{else}}
+<p class="empty">输入一句查询，看它召回了什么。</p>
+{{end}}
+{{end}}
+{{end}}

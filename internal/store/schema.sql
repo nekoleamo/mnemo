@@ -1,0 +1,572 @@
+-- mnemo 数据模型草案 v1（SQLite，WAL）
+-- 约定：
+--   1) 只用 SQLite 内建能力（FTS5、JSON1、WAL），不依赖扩展；向量表为可选
+--   2) base 档的 1..14 节全部启用；15.. 为 pro 派生层（切到 base 时保留但不再刷新）
+--   3) 所有时间统一 UTC、ISO-8601 字符串（或 unix ms，二选一，此处用 ms INTEGER）
+--   4) 迁移靠 PRAGMA user_version；只向上自动
+
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA synchronous = NORMAL;
+
+-- ============ 元信息 ============
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+-- 约定键：schema_version / tier / install_id / created_at / embedding_signature
+
+-- ============ 采集源 ============
+CREATE TABLE sources (
+  id            TEXT PRIMARY KEY,          -- 'pi' | 'claude' | 'codex' | 'cursor' ...
+  kind          TEXT NOT NULL,             -- jsonl | sqlite | http
+  root          TEXT NOT NULL,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  cursor_json   TEXT,                      -- 每源自有游标（文件→字节偏移 / sqlite→rowid）
+  last_ok_at    INTEGER,                   -- 最近一次成功索引（驱动 doctor 告警）
+  last_error    TEXT,
+  last_error_at INTEGER,
+  avg_interval_ms INTEGER                -- 平滑后的索引间隔，用于 2× 超时判定
+);
+
+-- ============ 会话 / 事件（base 主体） ============
+CREATE TABLE sessions (
+  id           TEXT PRIMARY KEY,           -- 源侧原生 id（pi 的 uuid）
+  source_id    TEXT NOT NULL REFERENCES sources(id),
+  harness      TEXT NOT NULL,
+  project      TEXT NOT NULL,              -- git root 规范化后的路径
+  cwd          TEXT,
+  started_at   INTEGER NOT NULL,
+  ended_at     INTEGER,
+  turn_count   INTEGER NOT NULL DEFAULT 0,
+  title        TEXT,                       -- 首轮 user 意图（截断 120 字）
+  deleted_at   INTEGER,                    -- soft delete；重建索引不复现
+  facts_at     INTEGER NOT NULL DEFAULT 0  -- v13：事实层"这轮跑过了"（抽出 0 条也算，防队列空转）
+);
+-- 2026-11-25 删掉 abstract / files_json / outcome / tokens_est / git_rev 五列：
+-- 从来没有代码写过它们（真机库 484 会话全 NULL）；摘要已有 cards.digest，
+-- 文件集合 = SELECT DISTINCT path FROM events。
+CREATE INDEX ix_sessions_project_time ON sessions(project, started_at DESC);
+CREATE INDEX ix_sessions_source ON sessions(source_id, started_at DESC);
+
+CREATE TABLE events (
+  id         INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn_idx   INTEGER NOT NULL,
+  ts         INTEGER NOT NULL,
+  role       TEXT NOT NULL,                -- user|assistant|tool|system
+  kind       TEXT NOT NULL,                -- turn|tool_call|tool_result|edit|decision|checkpoint
+  text       TEXT NOT NULL,                -- 已脱敏
+  -- 归一化（小写/去重空白/去零宽/保留符号）供 FTS，**Go 侧 store.Normalize 生成**。
+  -- schema v5 曾把它改成虚拟生成列 `lower(text)`（省 138 MB），v6 又改回实体列：
+  -- SQLite 的 lower() 只折 ASCII，非 ASCII 大写不折（全库 0.17% 事件含这类字符），
+  -- 与 Go 的 unicode.ToLower 不完全等价 —— 按"只在保证质量的前提下压缩"的口径回滚（§71）。
+  text_norm  TEXT NOT NULL,
+  tool_name  TEXT,
+  path       TEXT,
+  exit_code  INTEGER,
+  hash       TEXT NOT NULL                 -- xxhash(text_norm)，去重
+);
+-- 去重键 = (会话, 内容哈希)：同一批文件重复索引仍然幂等，
+-- 但**不同会话里的相同文本必须都留下**（全局唯一会丢掉跨会话重复的报错原文，实测丢 6.3% 事件）。
+CREATE UNIQUE INDEX ux_events_hash ON events(session_id, hash);
+CREATE INDEX ix_events_session ON events(session_id, turn_idx);
+CREATE INDEX ix_events_path ON events(path) WHERE path IS NOT NULL;
+CREATE INDEX ix_events_kind ON events(kind, ts DESC);
+
+
+-- 会话 ↔ 提交（派生：从 `git commit` 输出里扫出来的短 sha 与标题）。
+-- 为什么是关系表而不是只留 sessions.git_rev：一个会话产出多个提交，
+-- 而 origin/review 要的是 sha → 会话 的反查。见 schema_v7.sql 的说明。
+CREATE TABLE IF NOT EXISTS session_commits (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  sha        TEXT NOT NULL,
+  subject    TEXT NOT NULL DEFAULT '',
+  ts         INTEGER NOT NULL,
+  turn_idx   INTEGER NOT NULL,
+  PRIMARY KEY (session_id, sha)
+);
+CREATE INDEX IF NOT EXISTS ix_commits_sha ON session_commits(sha);
+
+-- 大 tool 输出外置（只要 events.text 被截断就存全文，阈值 = 内联上限；zstd 压缩）
+CREATE TABLE event_blobs (
+  event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+  codec    TEXT NOT NULL,                  -- zstd | none
+  data     BLOB NOT NULL
+);
+
+-- ============ 全文索引（三表：unicode61 英文/代码 + cjk-bigram 中文 + trigram 子串） ============
+-- 实测约束（2026-11-22）：FTS5 trigram 要求查询 ≥3 字符，中文两字词（"记忆"/"构建"/"报错"）**必然查不到**；
+-- 因此中文默认走 bigram 预切表（索引侧与查询侧都切，零外部词典依赖），trigram 只做 ≥3 字的子串兜底。
+CREATE VIRTUAL TABLE events_fts USING fts5(
+  text_norm,
+  content='events', content_rowid='id',
+  tokenize="unicode61 remove_diacritics 2"
+);
+-- 子串兜底表只索引"**短事件 + 全部 tool_result**"（2026-11-25，§66 实测）：
+--   · trigram 索引是原文的 3~3.5 倍，而体积几乎全在长事件里；
+--   · 关掉它 -23 @1，但"只索引 ≤500 字符 ∪ tool_result"实测 **0 损失**（669/674/674）——
+--     报错类 needle 都在 tool_result 里，长 tool_call JSON 占字节最多却最没用。
+-- 规则常量见前一行的注释，改它要重跑 needles + xling + 复述（见 docs/bench-tuning.md §66）。
+-- detail=column：**不存位置列表**（省 96 MB），代价是不支持短语查询 —— 查询侧改用
+-- "三元组 AND + `instr()` 逐字校验"（`internal/retrieve` 的 trgmCandidateSQL），
+-- 实测同一批 needle 命中数完全一致、10 条查询 90.6→43.1 ms。
+CREATE VIRTUAL TABLE events_trgm USING fts5(
+  text_norm,
+  content='events', content_rowid='id',
+  tokenize="trigram", detail=column
+);
+-- 中文/混合：bigram 预切（"记忆系统" → "记 忆 系 统"，查询侧同样切后做短语匹配 "记 忆"）
+-- content='' + contentless_delete=1：**bigram 只存在索引里，不再占 events 一列**（2026-11-26，§67）。
+-- 原来 events.text_bigram 与这张表的索引各存一份 bigram（实测 92 MB），而全仓没有任何地方读回
+-- 那一列（召回只 MATCH + rowid）。contentless 的代价是 legacy `'delete'` 命令不可用，所以 events
+-- 的写 / 改 / 删都在 Go 侧显式维护这张表（ingest.go / redact.go / forget.go）。
+CREATE VIRTUAL TABLE events_cjk USING fts5(
+  text_bigram,
+  content='', contentless_delete=1,
+  tokenize="unicode61 remove_diacritics 0"
+);
+-- trgm 的写/删都要**按同一条件**过滤：写成无条件 delete 会让 FTS5 去删一条从没索引过的行
+-- （文档计数错乱，integrity-check 会报）。条件里的长度按字符（SQLite length(TEXT)=字符数）。
+CREATE TRIGGER events_ai AFTER INSERT ON events BEGIN
+  INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
+  INSERT INTO events_trgm(rowid, text_norm)
+    SELECT new.id, new.text_norm WHERE length(new.text_norm) <= 500 OR new.kind = 'tool_result';
+END;
+CREATE TRIGGER events_ad AFTER DELETE ON events BEGIN
+  INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
+  INSERT INTO events_trgm(events_trgm, rowid, text_norm)
+    SELECT 'delete', old.id, old.text_norm WHERE length(old.text_norm) <= 500 OR old.kind = 'tool_result';
+END;
+-- ⚠️ external-content 的 FTS5 必须有 UPDATE 触发器，否则改文本后索引与表不一致（实测：漏写 UPDATE 导致新词查不到）
+-- ⚠️ 监听列必须是 **text** 而不是 text_norm：v5 起 text_norm 是虚拟生成列，实测
+-- `AFTER UPDATE OF <生成列>` 在只改 text 时**不会触发**（触发器只认 SET 列表里的列）。
+CREATE TRIGGER events_au AFTER UPDATE OF text, text_norm ON events BEGIN
+  INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
+  INSERT INTO events_trgm(events_trgm, rowid, text_norm)
+    SELECT 'delete', old.id, old.text_norm WHERE length(old.text_norm) <= 500 OR old.kind = 'tool_result';
+  INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
+  INSERT INTO events_trgm(rowid, text_norm)
+    SELECT new.id, new.text_norm WHERE length(new.text_norm) <= 500 OR new.kind = 'tool_result';
+END;
+
+-- ============ 显式记忆（人写 / 模型提议 / repo 共享） ============
+CREATE TABLE notes (
+  id             INTEGER PRIMARY KEY,
+  project        TEXT NOT NULL DEFAULT '*',   -- '*' = 全局
+  scope          TEXT NOT NULL DEFAULT 'local', -- local | repo | global
+  kind           TEXT NOT NULL,               -- convention | decision | gotcha | rejected | todo | fact
+  state          TEXT NOT NULL DEFAULT 'accepted', -- accepted|rejected|superseded|pending
+  text           TEXT NOT NULL,
+  text_bigram    TEXT,                       -- CJK bigram 预切（notes_cjk 的 external content 列，写路径填）
+  tags_json      TEXT,
+  pinned         INTEGER NOT NULL DEFAULT 0,  -- 1 = 人工编辑，模型只能提议 pending_revision
+  source_session TEXT,
+  source_event   INTEGER,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  superseded_by  INTEGER REFERENCES notes(id),
+  prev_text      TEXT,                      -- 改写前正文（note review 显示 diff）
+  importance     REAL NOT NULL DEFAULT 0.5  -- v12：0~1，零模型算；只在同分时决定注入先后
+);
+CREATE INDEX ix_notes_project_state ON notes(project, state, updated_at DESC);
+
+CREATE VIRTUAL TABLE notes_fts USING fts5(
+  text, content='notes', content_rowid='id', tokenize="unicode61 remove_diacritics 2"
+);
+-- 中文主通道：unicode61 把连续汉字当一个 token（"清理缓存" ≠ "清理"），
+-- 两字滑窗预切后 "清理" 才能直接命中一个 token。与 session_queries_cjk 同一套做法。
+CREATE VIRTUAL TABLE notes_cjk USING fts5(
+  text_bigram, content='notes', content_rowid='id', tokenize="unicode61 remove_diacritics 0"
+);
+-- notes 需完整的 insert/delete/update 三触发器（人工编辑会改 text），两张 FTS 同步维护
+CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
+  INSERT INTO notes_fts(rowid, text) VALUES (new.id, new.text);
+  INSERT INTO notes_cjk(rowid, text_bigram) VALUES (new.id, new.text_bigram);
+END;
+CREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN
+  INSERT INTO notes_fts(notes_fts, rowid, text) VALUES ('delete', old.id, old.text);
+  INSERT INTO notes_cjk(notes_cjk, rowid, text_bigram) VALUES ('delete', old.id, old.text_bigram);
+END;
+CREATE TRIGGER notes_au AFTER UPDATE OF text, text_bigram ON notes BEGIN
+  INSERT INTO notes_fts(notes_fts, rowid, text) VALUES ('delete', old.id, old.text);
+  INSERT INTO notes_cjk(notes_cjk, rowid, text_bigram) VALUES ('delete', old.id, old.text_bigram);
+  INSERT INTO notes_fts(rowid, text) VALUES (new.id, new.text);
+  INSERT INTO notes_cjk(rowid, text_bigram) VALUES (new.id, new.text_bigram);
+END;
+
+-- ============ 观测：注入记账（反馈闭环的原料，见 internal/store/feedback.go） ============
+CREATE TABLE inject_log (
+  id           INTEGER PRIMARY KEY,
+  session_id   TEXT,
+  ts           INTEGER NOT NULL,
+  hook         TEXT NOT NULL,               -- session_start | pre_compact | tool_result
+  bytes        INTEGER NOT NULL,
+  items_json   TEXT                         -- 注入了哪些条目（用于"为什么"面板）
+);
+
+CREATE TABLE query_log (
+  id         INTEGER PRIMARY KEY,
+  ts         INTEGER NOT NULL,
+  mode       TEXT NOT NULL,
+  q          TEXT,
+  project    TEXT,
+  result_n   INTEGER,
+  bytes      INTEGER,
+  latency_ms INTEGER,
+  score_json TEXT,                          -- 三路原始分数与 RRF 排名（GUI 分解视图）
+  picked_ids TEXT
+);
+
+CREATE TABLE pages (
+  id              INTEGER PRIMARY KEY,
+  project         TEXT NOT NULL,
+  folder          TEXT NOT NULL DEFAULT '/',
+  slug            TEXT NOT NULL,
+  question        TEXT NOT NULL,            -- "这个项目的构建/测试惯例是什么"
+  content_md      TEXT NOT NULL,
+  keywords        TEXT NOT NULL DEFAULT '', -- 人写关键词（召回用；question 往往太长）
+  source          TEXT NOT NULL DEFAULT 'manual', -- manual|cluster|model（cluster 不参与召回打分）
+  text_bigram     TEXT,                     -- 中文 bigram 预切（Go 侧写，与 notes 同一套）
+  revision        INTEGER NOT NULL DEFAULT 1,
+  pinned          INTEGER NOT NULL DEFAULT 0,   -- 1 = 人工编辑，模型只能提 pending
+  model           TEXT,
+  updated_at      INTEGER NOT NULL,
+  stale           INTEGER NOT NULL DEFAULT 0,
+  last_error      TEXT
+);
+CREATE UNIQUE INDEX ux_pages ON pages(project, folder, slug);
+CREATE VIRTUAL TABLE pages_fts USING fts5(
+  question, content_md, keywords, text_bigram,
+  content='pages', content_rowid='id', tokenize="unicode61 remove_diacritics 0"
+);
+DROP TRIGGER IF EXISTS pages_ai;
+DROP TRIGGER IF EXISTS pages_ad;
+DROP TRIGGER IF EXISTS pages_au;
+CREATE TRIGGER pages_ai AFTER INSERT ON pages BEGIN
+  INSERT INTO pages_fts(rowid, question, content_md, keywords, text_bigram)
+    VALUES (new.id, new.question, new.content_md, new.keywords, new.text_bigram);
+END;
+CREATE TRIGGER pages_ad AFTER DELETE ON pages BEGIN
+  INSERT INTO pages_fts(pages_fts, rowid, question, content_md, keywords, text_bigram)
+    VALUES ('delete', old.id, old.question, old.content_md, old.keywords, old.text_bigram);
+END;
+CREATE TRIGGER pages_au AFTER UPDATE OF question, content_md, keywords, text_bigram ON pages BEGIN
+  INSERT INTO pages_fts(pages_fts, rowid, question, content_md, keywords, text_bigram)
+    VALUES ('delete', old.id, old.question, old.content_md, old.keywords, old.text_bigram);
+  INSERT INTO pages_fts(rowid, question, content_md, keywords, text_bigram)
+    VALUES (new.id, new.question, new.content_md, new.keywords, new.text_bigram);
+END;
+
+-- 页的成员会话：页之所以是页，是因为它能下钻到原始会话（伪页做不到，§26 实测零收益）
+CREATE TABLE IF NOT EXISTS page_sessions (
+  page_id    INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  weight     REAL NOT NULL DEFAULT 1,
+  PRIMARY KEY (page_id, session_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS page_sessions_session ON page_sessions(session_id);
+
+CREATE TABLE page_revisions (
+  id         INTEGER PRIMARY KEY,
+  page_id    INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+  revision   INTEGER NOT NULL,
+  content_md TEXT NOT NULL,
+  author     TEXT NOT NULL,                 -- human | model:<name>
+  created_at INTEGER NOT NULL
+);
+
+-- ============ 可选向量层 ============
+-- 注意：换模型/池化/维度/量化 ⇒ 整表重建（同维度 ≠ 同向量空间）
+CREATE TABLE embeddings (
+  chunk_kind TEXT NOT NULL,                 -- event|note|fact|page
+  chunk_id   INTEGER NOT NULL,
+  model      TEXT NOT NULL,
+  dim        INTEGER NOT NULL,
+  vec        BLOB NOT NULL,                 -- float32[] 或 int8[]
+  PRIMARY KEY (chunk_kind, chunk_id, model)
+) WITHOUT ROWID;
+-- 若启用 sqlite-vec 扩展则改用 vec0 虚表；否则 Go 内暴力余弦（<10万 chunk 足够）
+
+-- 若启用 sqlite-vec 扩展则改用 vec0 虚表；否则 Go 内暴力余弦（<10万 chunk 足够）
+
+-- ============ 视图 ============
+-- 只剩一张：v_source_health（health.go 的"采集源健康度"在用它）。
+-- 2026-11-26 删掉 v_cost_by_day / v_jobs_pending：它们的底表 llm_calls / jobs 在 squash 时
+-- 就被删了（零引用死表），视图却留下 —— 平时没人查所以不报错，但一旦有 DDL 要重解析 schema
+-- （比如 v4 的 ALTER TABLE … DROP COLUMN），SQLite 才发现它们是坏的，迁移直接失败。
+CREATE VIEW v_source_health AS
+SELECT s.id, s.enabled,
+       COALESCE(s.last_ok_at, 0) AS last_ok_at,
+       (strftime('%s','now')*1000 - COALESCE(s.last_ok_at,0)) AS age_ms,
+       s.last_error,
+       (SELECT COUNT(*) FROM sessions x WHERE x.source_id = s.id) AS sessions
+FROM sources s;
+
+-- ============ Doc2Query 离线合成问 ============
+CREATE TABLE session_queries (
+  id         INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  q          TEXT NOT NULL,              -- 合成问原文
+  q_norm     TEXT NOT NULL,              -- 归一化（FTS unicode61 路）
+  q_bigram   TEXT,                       -- CJK bigram 预切（中文主通道）
+  source     TEXT NOT NULL DEFAULT 'doc2query',
+  model      TEXT,                       -- 哪次离线生成用的什么模型（可追溯，运行时不用）
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX ux_session_queries ON session_queries(session_id, q_norm);
+CREATE INDEX ix_session_queries_session ON session_queries(session_id);
+
+CREATE VIRTUAL TABLE session_queries_fts USING fts5(
+  q_norm, content='session_queries', content_rowid='id',
+  tokenize="unicode61 remove_diacritics 2"
+);
+CREATE VIRTUAL TABLE session_queries_cjk USING fts5(
+  q_bigram, content='session_queries', content_rowid='id',
+  tokenize="unicode61 remove_diacritics 0"
+);
+
+CREATE TRIGGER session_queries_ai AFTER INSERT ON session_queries BEGIN
+  INSERT INTO session_queries_fts(rowid, q_norm) VALUES (new.id, new.q_norm);
+  INSERT INTO session_queries_cjk(rowid, q_bigram) VALUES (new.id, new.q_bigram);
+END;
+CREATE TRIGGER session_queries_ad AFTER DELETE ON session_queries BEGIN
+  INSERT INTO session_queries_fts(session_queries_fts, rowid, q_norm) VALUES ('delete', old.id, old.q_norm);
+  INSERT INTO session_queries_cjk(session_queries_cjk, rowid, q_bigram) VALUES ('delete', old.id, old.q_bigram);
+END;
+CREATE TRIGGER session_queries_au AFTER UPDATE OF q_norm, q_bigram ON session_queries BEGIN
+  INSERT INTO session_queries_fts(session_queries_fts, rowid, q_norm) VALUES ('delete', old.id, old.q_norm);
+  INSERT INTO session_queries_cjk(session_queries_cjk, rowid, q_bigram) VALUES ('delete', old.id, old.q_bigram);
+  INSERT INTO session_queries_fts(rowid, q_norm) VALUES (new.id, new.q_norm);
+  INSERT INTO session_queries_cjk(rowid, q_bigram) VALUES (new.id, new.q_bigram);
+END;
+
+-- ============ pro 档向量层（会话多段向量） ============
+-- 不复用上面的 embeddings 骨架：那张表按 chunk_id 整数键设计，会话 id 是 TEXT uuid。
+-- 一个会话有多段向量（title / ask / answer），召回时按会话取最大余弦。
+CREATE TABLE session_vectors (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seg        TEXT NOT NULL,
+  model      TEXT NOT NULL,
+  dim        INTEGER NOT NULL,
+  vec        BLOB NOT NULL,
+  built_at   INTEGER NOT NULL,
+  PRIMARY KEY (session_id, seg)
+) WITHOUT ROWID;
+
+-- ============ 会话级伪文档（v7 → v11 已整段删除） ============
+-- session_docs + 两张 FTS 服务的是"会话级伪文档"通道（实测零收益，§24）与
+-- "抽取式伪页"（§26 零收益）。两者都在 v11 删除，连同表一起。
+
+-- ============ 外部文档层（v12：默认关/零模型/可删） ============
+--
+-- 定位（见 docs/外部文档层.md 与 Plan/22-记忆系统开源/mnemo-外部文档层-方案A.md）：
+--   doc 是外部资料，note 是结论，page 是一段过程。三者边界不能糊。
+--
+-- 三条硬约束（缺一条就不做）：
+--   1. **默认关**：没开就一分钱不花、一个字节不进提示（召回权重默认 0，注入不读 doc 层）；
+--   2. **零模型**：base 档可用（FTS + bigram + 路径/标题加权），向量只是 pro 可选加速；
+--   3. **可删**：两张表 + 一个命令，删掉不影响会话记忆（与 v11 删通道同一纪律）。
+--
+-- 为什么不自建 AST 切片：AST 要按语言各写一套，收益只在"函数级切片"这一项；
+-- 先按"标题/空行"切成 400~1200 字节的段，用 docs-20 评测集说话，不够再上。
+
+CREATE TABLE IF NOT EXISTS docs (
+  id         INTEGER PRIMARY KEY,
+  root       TEXT NOT NULL,                    -- 索引根（绝对路径）
+  rel        TEXT NOT NULL,                    -- 相对路径
+  lang       TEXT NOT NULL DEFAULT '',         -- 扩展名推断（md/go/py/…，检索时当弱信号）
+  bytes      INTEGER NOT NULL,
+  mtime      INTEGER NOT NULL,                 -- mtime + size 一起当"没变"的判据
+  updated_at INTEGER NOT NULL,
+  UNIQUE(root, rel)
+);
+
+CREATE TABLE IF NOT EXISTS doc_chunks (
+  id          INTEGER PRIMARY KEY,
+  doc_id      INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+  line_from   INTEGER NOT NULL,                -- 1-based：回答"在哪一行"
+  line_to     INTEGER NOT NULL,
+  text        TEXT NOT NULL,
+  text_bigram TEXT,                            -- 中文 bigram（与 notes/pages 同一套）
+  built_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_doc_chunks_doc ON doc_chunks(doc_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(
+  text, text_bigram, content='doc_chunks', content_rowid='id',
+  tokenize="unicode61 remove_diacritics 0"
+);
+
+DROP TRIGGER IF EXISTS doc_chunks_ai;
+DROP TRIGGER IF EXISTS doc_chunks_ad;
+CREATE TRIGGER doc_chunks_ai AFTER INSERT ON doc_chunks BEGIN
+  INSERT INTO doc_chunks_fts(rowid, text, text_bigram) VALUES (new.id, new.text, new.text_bigram);
+END;
+CREATE TRIGGER doc_chunks_ad AFTER DELETE ON doc_chunks BEGIN
+  INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, text, text_bigram)
+    VALUES ('delete', old.id, old.text, old.text_bigram);
+END;
+-- 与 events/notes/pages 同一条教训：external content 的 FTS5 必须有 UPDATE 触发器，
+-- 否则改文本（`mnemo redact --apply` 打码存量凭据）后索引与表不一致 —— 明文还在索引里。
+DROP TRIGGER IF EXISTS doc_chunks_au;
+CREATE TRIGGER doc_chunks_au AFTER UPDATE OF text, text_bigram ON doc_chunks BEGIN
+  INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, text, text_bigram)
+    VALUES ('delete', old.id, old.text, old.text_bigram);
+  INSERT INTO doc_chunks_fts(rowid, text, text_bigram) VALUES (new.id, new.text, new.text_bigram);
+END;
+
+
+-- ============ 会话卡（cards）—— 会话级召回单元 ============
+-- 零模型从 events/sessions 算出来的"一眼摘要"：title + 结论 + 文件 + 命令。
+CREATE TABLE IF NOT EXISTS cards (
+  id          INTEGER PRIMARY KEY,
+  session_id  TEXT NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE,
+  project     TEXT NOT NULL DEFAULT '',
+  title       TEXT NOT NULL DEFAULT '',
+  digest      TEXT NOT NULL DEFAULT '',
+  -- lead 注入首屏那一句（只服务 cardLine 的 120 rune 窗口；不进 FTS、不参与召回）
+  lead        TEXT NOT NULL DEFAULT '',
+  keywords    TEXT NOT NULL DEFAULT '',
+  text        TEXT NOT NULL,
+  text_bigram TEXT NOT NULL,
+  events_n    INTEGER NOT NULL DEFAULT 0,
+  last_event  INTEGER NOT NULL DEFAULT 0,
+  ts          INTEGER NOT NULL,
+  built_at    INTEGER NOT NULL
+);
+-- ============ 会话标题伪文档（session_titles）—— v9 ============
+-- 复述类召回的第三条路：只放**标题**（+ bigram），不塞 digest/keywords/正文 ——
+-- 实测塞得越多 idf 越钝、复述越差（见 schema_v9.sql 顶部）。
+CREATE TABLE IF NOT EXISTS session_titles (
+  session_id   TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  title        TEXT NOT NULL DEFAULT '',
+  title_bigram TEXT NOT NULL DEFAULT '',
+  built_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS session_titles_fts USING fts5(
+  title, title_bigram, content='session_titles', content_rowid='rowid',
+  tokenize="unicode61 remove_diacritics 0"
+);
+DROP TRIGGER IF EXISTS session_titles_ai;
+DROP TRIGGER IF EXISTS session_titles_ad;
+DROP TRIGGER IF EXISTS session_titles_au;
+CREATE TRIGGER session_titles_ai AFTER INSERT ON session_titles BEGIN
+  INSERT INTO session_titles_fts(rowid, title, title_bigram)
+  VALUES (new.rowid, new.title, new.title_bigram);
+END;
+CREATE TRIGGER session_titles_ad AFTER DELETE ON session_titles BEGIN
+  INSERT INTO session_titles_fts(session_titles_fts, rowid, title, title_bigram)
+  VALUES ('delete', old.rowid, old.title, old.title_bigram);
+END;
+CREATE TRIGGER session_titles_au AFTER UPDATE ON session_titles BEGIN
+  INSERT INTO session_titles_fts(session_titles_fts, rowid, title, title_bigram)
+  VALUES ('delete', old.rowid, old.title, old.title_bigram);
+  INSERT INTO session_titles_fts(rowid, title, title_bigram)
+  VALUES (new.rowid, new.title, new.title_bigram);
+END;
+
+CREATE INDEX IF NOT EXISTS ix_cards_project ON cards(project, ts DESC);
+CREATE INDEX IF NOT EXISTS ix_cards_last_event ON cards(last_event);
+CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
+  text, text_bigram, content='cards', content_rowid='id',
+  tokenize="unicode61 remove_diacritics 0"
+);
+DROP TRIGGER IF EXISTS cards_ai;
+DROP TRIGGER IF EXISTS cards_ad;
+DROP TRIGGER IF EXISTS cards_au;
+CREATE TRIGGER cards_ai AFTER INSERT ON cards BEGIN
+  INSERT INTO cards_fts(rowid, text, text_bigram) VALUES (new.id, new.text, new.text_bigram);
+END;
+CREATE TRIGGER cards_ad AFTER DELETE ON cards BEGIN
+  INSERT INTO cards_fts(cards_fts, rowid, text, text_bigram) VALUES ('delete', old.id, old.text, old.text_bigram);
+END;
+CREATE TRIGGER cards_au AFTER UPDATE ON cards BEGIN
+  INSERT INTO cards_fts(cards_fts, rowid, text, text_bigram) VALUES ('delete', old.id, old.text, old.text_bigram);
+  INSERT INTO cards_fts(rowid, text, text_bigram) VALUES (new.id, new.text, new.text_bigram);
+END;
+
+-- ============ 评测成绩落库（doctor 拿它和现状对照） ============
+CREATE TABLE IF NOT EXISTS bench_results (
+  id          INTEGER PRIMARY KEY,
+  set_path    TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  n           INTEGER NOT NULL,
+  hit1        INTEGER NOT NULL,
+  hit3        INTEGER NOT NULL,
+  hit8        INTEGER NOT NULL,
+  mrr         REAL NOT NULL,
+  fp          INTEGER NOT NULL,
+  p50_ms      INTEGER NOT NULL,
+  p95_ms      INTEGER NOT NULL,
+  tier        TEXT NOT NULL DEFAULT 'base',
+  mode        TEXT,
+  sessions_at INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_bench_results_set ON bench_results(set_path, tier);
+
+-- 深挖重排的离线缓存（v10）：键是 (查询, 候选集)，库一增量索引就自动失效。
+-- 只是缓存：DROP 掉最多让下一次 deep 慢 16 s（见 schema_v10.sql 的说明）。
+CREATE TABLE IF NOT EXISTS deep_cache (
+  qhash     TEXT NOT NULL,
+  cand_hash TEXT NOT NULL,
+  q_norm    TEXT NOT NULL DEFAULT '',
+  ranked    TEXT NOT NULL,
+  model     TEXT NOT NULL DEFAULT '',
+  built_at  INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (qhash, cand_hash)
+);
+CREATE INDEX IF NOT EXISTS ix_deep_cache_built ON deep_cache(built_at);
+
+-- 事实层（v11）：同 (project, subject) 的新事实会取代旧事实（superseded）。
+-- 与 notes 的分工见 schema_v11.sql 顶部；不建 FTS（只有几百条，reflect 里按重合度排）。
+CREATE TABLE IF NOT EXISTS facts (
+  id            INTEGER PRIMARY KEY,
+  project       TEXT NOT NULL DEFAULT '',
+  subject       TEXT NOT NULL,
+  subject_raw   TEXT NOT NULL DEFAULT '',
+  claim         TEXT NOT NULL,
+  state         TEXT NOT NULL DEFAULT 'active',
+  session_id    TEXT,
+  event_ids     TEXT NOT NULL DEFAULT '',
+  superseded_by INTEGER,
+  built_at      INTEGER NOT NULL DEFAULT 0,
+  model         TEXT NOT NULL DEFAULT '',
+  -- 双时间轴（v12）：valid_at = 事实成立时间，invalid_at = 失效时间（0 = 仍有效）。
+  -- 有它才能回答"三月份的时候这个决定是什么"——superseded 只说"现在不是它"，说不出区间。
+  valid_at      INTEGER NOT NULL DEFAULT 0,
+  invalid_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_facts_key ON facts(project, subject, state);
+CREATE INDEX IF NOT EXISTS ix_facts_session ON facts(session_id);
+CREATE INDEX IF NOT EXISTS ix_facts_window ON facts(project, subject, valid_at, invalid_at);
+
+-- 笔记之间的边（v12）：零模型算（bigram 重合 + 同项目/同 kind 加权），
+-- 建在维护期批量。**默认不参与召回** —— 先让通道存在，涨分不涨分要拿八套集量。
+CREATE TABLE IF NOT EXISTS note_links (
+  src       INTEGER NOT NULL,
+  dst       INTEGER NOT NULL,
+  kind      TEXT NOT NULL DEFAULT 'related',  -- related | duplicates | contradicts
+  weight    REAL NOT NULL DEFAULT 0,
+  built_at  INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (src, dst, kind)
+);
+CREATE INDEX IF NOT EXISTS ix_note_links_dst ON note_links(dst, weight DESC);
+
+-- ============ 版本与初始元信息（schema_version=12：未发布前 squash 过一次） ============
+-- v2（2026-11-25）：events_trgm 只索引「≤500 字符 ∪ kind='tool_result'」（0 召回损失，省 101 MB）。
+-- v3（2026-11-25）：events_trgm 改 detail=column（不存位置，再省 96 MB），查询侧改用
+--                   "三元组 AND + instr 逐字校验"。老库分别走 schema_v2.sql / schema_v3.sql。
+-- v10（2026-11-28）：加 deep_cache（深挖重排的离线缓存）。
+-- v11（2026-11-28）：加 facts（事实层：同 subject 的新事实取代旧事实）。
+-- v12（2026-11-28）：facts 双时间轴（valid_at/invalid_at）+ note_links（笔记之间的边）+ notes.importance。
+-- v13（2026-11-29）：sessions.facts_at（事实层"这轮跑过了"，抽出 0 条也算 —— 防队列空转）。
+PRAGMA user_version = 13;
+INSERT INTO meta(key, value) VALUES
+  ('schema_version', '13'),
+  ('text_norm_version', '6'),
+  ('tier', 'base'),
+  ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)
+ON CONFLICT(key) DO NOTHING;

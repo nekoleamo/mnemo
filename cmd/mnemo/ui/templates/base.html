@@ -1,0 +1,35 @@
+{{define "layout"}}<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · mnemo</title>
+{{if gt .AutoRefresh 0}}<meta http-equiv="refresh" content="{{.AutoRefresh}}">{{end}}
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/">mnemo</a>
+  <nav>
+    <a href="/"{{if eq .Nav "overview"}} class="on"{{end}}>总览</a>
+    <a href="/sessions"{{if eq .Nav "sessions"}} class="on"{{end}}>会话</a>
+    <a href="/notes"{{if eq .Nav "notes"}} class="on"{{end}}>笔记</a>
+    <a href="/pages"{{if eq .Nav "pages"}} class="on"{{end}}>页</a>
+    <a href="/cards"{{if eq .Nav "cards"}} class="on"{{end}}>卡</a>
+    <a href="/facts"{{if eq .Nav "facts"}} class="on"{{end}}>事实</a>
+    <a href="/docs"{{if eq .Nav "docs"}} class="on"{{end}}>文档</a>
+    <a href="/timeline"{{if eq .Nav "timeline"}} class="on"{{end}}>时间线</a>
+    <a href="/recall"{{if eq .Nav "recall"}} class="on"{{end}}>召回</a>
+    <a href="/trend"{{if eq .Nav "trend"}} class="on"{{end}}>趋势</a>
+    <a href="/model"{{if eq .Nav "model"}} class="on"{{end}}>模型</a>
+  </nav>
+  <span class="muted">本机 · 写操作需确认</span>
+</header>
+<main>
+{{if .Flash}}<p class="flash">{{.Flash}}</p>{{end}}
+{{template "content" .}}
+</main>
+<script src="/static/app.js" defer></script>
+</body>
+</html>
+{{end}}

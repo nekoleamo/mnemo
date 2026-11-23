@@ -1,0 +1,103 @@
+{{define "content"}}
+{{with .Data}}
+<h1>评测趋势</h1>
+<p class="muted">
+  两个来源：<b>落库成绩</b>（`bench eval --save`，每套集每档位只留最近一次）与
+  <b>历史趋势</b>（每次 `bench eval --save` 追加一行，画成 hit@1 走势）。
+  {{.VerdictNote}}
+</p>
+
+<h2>跑一次</h2>
+{{if .Sets}}
+<p class="muted">
+  在后台跑一套评测并落库（白名单 = <span class="mono">bench/golden/*.jsonl</span>）；
+  档位跟着界面进程走（<span class="mono">--tier</span> 起的是哪档就跑哪档）。
+  界面<b>不等结果</b>：点了之后这一页只显示状态。
+  <br><span class="muted">注：<span class="mono">slices</span> / <span class="mono">inject-notes</span> 是别的子命令用的集，
+  跑 eval 只会得到"跳过 N 条没有真值"或不属于 hit@k 的数字 —— 别拿它们当基线。</span>
+</p>
+<p class="actions">
+  {{range .Sets}}<a class="mono" href="{{.Confirm}}">跑 {{.Short}} →</a> {{end}}
+</p>
+{{end}}
+{{if .BenchNote}}<p class="{{if eq .BenchKind "stuck"}}warn{{else}}muted{{end}}">{{.BenchNote}}</p>{{end}}
+{{if not .Sets}}<p class="muted">没有可跑的套集：先在本机生成评测集（<span class="mono">mnemo bench needles</span> 等），或在仓库根目录起界面。</p>{{end}}
+
+<h2>最新成绩（落库）</h2>
+{{if .Rows}}
+<table>
+  <tr><th>集</th><th>hit@1/3/8</th><th>n</th><th>MRR</th><th>p50/p95</th><th>跑于</th><th>状态</th></tr>
+  {{range .Rows}}
+  <tr data-row data-id="{{.Name}}">
+    <td class="mono nw">{{.Name}}</td>
+    <td class="mono nw">{{.Hit1}}/{{.Hit3}}/{{.Hit8}}</td>
+    <td class="muted">{{.N}}</td>
+    <td class="muted">{{printf "%.3f" .MRR}}</td>
+    <td class="muted nw">{{.P50MS}}/{{.P95MS}} ms</td>
+    <td class="muted nw">{{.When}}<br>{{.SessionsAt}} 会话</td>
+    <td>{{if eq .Level "gap"}}<span class="warn">语料已变</span>{{else if eq .Level "age"}}<span class="warn">太旧</span>{{else}}<span class="muted">可用</span>{{end}}
+      <br><span class="muted">{{.Note}}</span></td>
+  </tr>
+  {{end}}
+</table>
+<p class="muted">
+  当前库里 {{.SessionsNow}} 个会话。重跑一次：
+  <span class="mono">mnemo bench eval --set bench/golden/needles-950.jsonl --save</span>
+（两档各跑一次：<span class="mono">--tier base</span> 与 <span class="mono">--tier pro</span>）
+</p>
+{{else}}
+<p class="empty">
+  库里没有落库成绩。跑一次 <span class="mono">mnemo bench eval --set bench/golden/needles-950.jsonl --save</span>
+  就能被这里（和 <span class="mono">mnemo doctor</span>）对上。
+</p>
+{{end}}
+
+<h2>hit@1 走势</h2>
+{{if .Sparks}}
+<p class="muted">
+  ▁ 低 → █ 高，<b>每组按自身最小/最大归一</b>：看方向，别跨集比高低 —— 所以每行都给出真实跨度。
+  来源：<span class="mono">{{.HistoryPath}}</span>
+  {{if .HistoryNote}}· <span class="warn">{{.HistoryNote}}</span>{{end}}
+</p>
+<table>
+  <tr><th>集</th><th>base</th><th>pro</th><th>点</th></tr>
+  {{range .Sparks}}
+  <tr data-row data-id="{{.Name}}">
+    <td class="mono nw">{{.Name}}</td>
+    <td><span class="mono spark">{{if .BaseSpark}}{{.BaseSpark}}{{else}}—{{end}}</span>
+      {{if .BaseLast}}<span class="muted">{{.BaseLast}}（跨度 {{.BaseSpan}}）</span>{{end}}</td>
+    <td><span class="mono spark">{{if .ProSpark}}{{.ProSpark}}{{else}}—{{end}}</span>
+      {{if .ProLast}}<span class="muted">{{.ProLast}}（跨度 {{.ProSpan}}）</span>{{end}}</td>
+    <td class="muted">{{.Points}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">
+  还没有历史趋势：每跑一次 <span class="mono">bench eval --save</span> 会往
+  <span class="mono">{{.HistoryPath}}</span> 追加一行。
+</p>
+{{end}}
+
+<h2>历史成绩</h2>
+{{if .History}}
+<table>
+  <tr><th>时间</th><th>集</th><th>档位</th><th>hit@1/3/8</th><th>条数</th><th>MRR</th><th>当时会话数</th></tr>
+  {{range .History}}
+  <tr>
+    <td class="muted nw">{{.At}}</td>
+    <td class="mono nw">{{.Set}}</td>
+    <td class="muted">{{.Tier}}</td>
+    <td class="mono">{{.Score}}</td>
+    <td class="muted">{{.N}}</td>
+    <td class="mono">{{printf "%.2f" .MRR}}</td>
+    <td class="muted">{{.Sessions}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">还没有历史成绩（跑一次 <span class="mono">bench eval --save</span> 就有了）。</p>
+{{end}}
+
+{{end}}
+{{end}}

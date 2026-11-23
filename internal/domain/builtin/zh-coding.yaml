@@ -1,0 +1,59 @@
+name: zh-coding
+apiVersion: 1
+description: 中文 coding agent 会话（默认包；标记词来自笔记转正的实战经验）
+language: zh
+
+# 结论标记：weight 越高越像"该记下来的结论"；kind 必须在 kinds 里
+extract:
+  markers:
+    - weight: 1.0
+      kind: gotcha
+      words: [根因, 原因是, 因为]
+    - weight: 0.9
+      kind: convention
+      words: [教训, 不要再, 以后, 一律, 必须, 禁止, 不能]
+    - weight: 0.8
+      kind: decision
+      words: [已修复, 已解决, 修好了, 已改, 已确认]
+    - weight: 0.8
+      kind: decision
+      words: [决定, 结论, 方案定为, 拍板, 就用, 改成]
+    - weight: 0.7
+      kind: gotcha
+      words: [注意, 坑, 踩到, 坑点, 陷阱]
+    - weight: 0.6
+      kind: convention
+      words: [默认, 约定, 规范, 口径]
+    - weight: 0.4
+      kind: todo
+      words: [待办, TODO, 下一步要做, 还没做]
+  # 反信号：出现这些就不当结论（问句、过程描述）
+  # 注意 YAML 里 `?` 是语法字符，必须加引号
+  negatives:
+    - "？"
+    - "?"
+    - 吗
+    - 要不要
+    - 是不是
+    - 可以吗
+    - 我来
+    - 我来做
+    - 让我
+    - 接下来我
+    - 现在开始
+  # 自包含性判据用的代词/指示词（去指代后还能不能独立理解）
+  pronouns: [它, 这个, 那个, 这, 那, 其, 该]
+  kinds: [decision, gotcha, convention, fact, todo, rejected]
+
+# 评测集 needle 模板（P1-5 用；这五类是 coding 域的"可核对片段"）
+needles:
+  templates: [path, error, cmd, title, nohit]
+
+# 文档层收录的扩展名（P2 用）
+docs:
+  extensions: [.md, .go, .py, .ts, .js, .rs, .java, .yaml, .yml, .json, .toml, .sh]
+
+# 合成问的门槛（替换原来的"≥6 汉字或 ≥2 英文词"）
+synth:
+  minTokens: 6
+  minWords: 2

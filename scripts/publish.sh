@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# 发布（维护者用）：建远端仓库 → 推 main 与 tag → 上传 dist 产物做成 release。
+#
+# **默认是干跑**：不带 --yes 只打印将要执行的命令，不做任何远端操作。
+# 原因很直白——这条链一步走错就是「不可逆的公开」：推上去的提交与产物会留在别人的缓存里。
+#
+# 用法：
+#   scripts/package.sh v0.0.1          # 先打产物与校验和（必需）
+#   scripts/publish.sh v0.0.1          # 干跑：看要执行什么
+#   scripts/publish.sh v0.0.1 --yes    # 真发
+#
+# 环境：
+#   gh 已登录（GitHub）→ 用它建仓库与 release；或自备 origin（git remote add）。
+#   要发 Gitee，先配好 origin 再跑本脚本（建仓库这一步不代劳，Gitee 的令牌走仓库外的入口注入）。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+tag="${1:-}"
+if [ -z "$tag" ]; then
+  echo "用法：scripts/publish.sh <vX.Y.Z> [--yes]" >&2
+  exit 2
+fi
+yes=0
+[ "${2:-}" = "--yes" ] && yes=1
+
+dist="dist/${tag}"
+[ -d "$dist" ] || { echo "找不到产物目录 ${dist}，先跑 scripts/package.sh ${tag}" >&2; exit 1; }
+[ -f "${dist}/SHA256SUMS" ] || { echo "缺 ${dist}/SHA256SUMS" >&2; exit 1; }
+git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || { echo "本地没有 tag ${tag}" >&2; exit 1; }
+[ -z "$(git status --porcelain)" ] || { echo "工作树不干净，先提交或 stash" >&2; exit 1; }
+
+remote_url="$(git remote get-url origin 2>/dev/null || true)"
+repo_slug=""
+if [ -n "$remote_url" ]; then
+  # git@github.com:owner/name.git 或 https://host/owner/name.git → owner/name
+  repo_slug="$(echo "$remote_url" | sed -E 's#^.*[:/]([^/]+/[^/]+?)(\.git)?$#\1#')"
+fi
+
+run() {
+  if [ "$yes" = 1 ]; then
+    echo "+ $*"
+    "$@"
+  else
+    echo "  $*"
+  fi
+}
+
+echo "版本   ${tag}"
+echo "产物   $(ls -1 "${dist}" | tr '\n' ' ')"
+echo "远端   ${remote_url:-<无 origin>}"
+echo
+
+if [ -z "$repo_slug" ]; then
+  if command -v gh >/dev/null; then
+    slug="$(gh api user -q .login)/$(basename "$PWD")"
+    echo "步骤 1/3 建仓库 ${slug}（public）"
+    run gh repo create "$slug" --public --source=. --remote=origin --description "本地优先的 agent 记忆层"
+    repo_slug="$slug"
+  else
+    echo "既没有 origin，也没有 gh：先 git remote add origin <url>" >&2
+    exit 1
+  fi
+else
+  echo "步骤 1/3 远端已存在：${repo_slug}"
+fi
+
+echo "步骤 2/3 推 main 与 ${tag}"
+run git push -u origin main
+run git push origin "${tag}"
+
+echo "步骤 3/3 建 release 并上传产物"
+if command -v gh >/dev/null 2>&1; then
+  if [ "$yes" = 1 ]; then
+    gh release create "${tag}" "${dist}"/*.tar.gz "${dist}/SHA256SUMS" \
+      --title "mnemo ${tag}" --notes-file /dev/stdin <<'NOTE'
+详见 docs/ 与 README。产物为纯静态二进制，解包后 `./mnemo init && ./mnemo index` 即可。
+NOTE
+  else
+    echo "  gh release create ${tag} ${dist}/*.tar.gz ${dist}/SHA256SUMS --title \"mnemo ${tag}\" --notes-file <...>"
+  fi
+else
+  echo "  没有 gh：到托管平台手动建 release ${tag}，上传 ${dist}/*.tar.gz 与 SHA256SUMS"
+fi
+
+if [ "$yes" = 0 ]; then
+  echo
+  echo "（干跑结束。确认无误后加 --yes 再执行一次。）"
+fi

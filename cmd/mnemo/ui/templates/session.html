@@ -1,0 +1,45 @@
+{{define "content"}}
+{{with .Data}}
+{{with .Meta}}
+<h1>会话 {{.Short}}</h1>
+<p class="muted">
+  {{.When}} · {{.Project}} · {{.Harness}} · {{.Events}} 个事件 · {{.Turns}} 轮
+  <br><span class="mono">{{.ID}}</span>
+</p>
+{{if .Title}}<p><b>{{.Title}}</b></p>{{end}}
+{{end}}
+
+{{if .Files}}
+<h2>涉及文件</h2>
+<ul class="files">
+  {{range .Files}}<li class="mono">{{.}}</li>{{end}}
+</ul>
+{{end}}
+
+<h2>事件流</h2>
+<p class="muted">共 {{.EventN}} 条 · 第 {{.Page}}/{{.Pages}} 页（每页 {{.PageSize}} 条，按写入顺序）</p>
+
+{{range .Events}}
+<article class="ev" data-row>
+  <header>
+    <span class="tag">{{.Role}}</span>
+    {{if .Kind}}<span class="muted">{{.Kind}}</span>{{end}}
+    {{if .Tool}}<span class="mono">{{.Tool}}</span>{{end}}
+    <span class="muted">· 第 {{.Turn}} 轮 · #{{.ID}} · {{.When}}</span>
+  </header>
+  <details data-key="ev-{{.ID}}"{{if .Full}}{{else}} open{{end}}>
+    <summary>正文</summary>
+    <pre>{{.Text}}</pre>
+  </details>
+  {{if .Full}}<p class="muted">正文已截断（只显示前一段）→ <a href="{{.Href}}">读全文</a></p>{{end}}
+</article>
+{{else}}
+<p class="empty">这个会话没有事件。</p>
+{{end}}
+
+<nav class="pager">
+  {{if .PrevHref}}<a href="{{.PrevHref}}">← 上一页</a>{{end}}
+  {{if .NextHref}}<a href="{{.NextHref}}">下一页 →</a>{{end}}
+</nav>
+{{end}}
+{{end}}

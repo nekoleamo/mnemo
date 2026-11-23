@@ -1,0 +1,12 @@
+[
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|1|1789000001000|user|turn|把构建脚本改成增量索引|||-999",
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|1|1789000002000|assistant|tool_call|{\"command\":\"cat build.sh\"}|bash||-999",
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|1|1789000002000|assistant|turn|先看 build.sh|||-999",
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|1|1789000003000|tool|tool_result|#!/bin/sh\necho hi|bash||0",
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|2|1767856687000|user|turn|老格式的纯字符串内容|||-999",
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|2|1789000005000|assistant|turn|老格式的助手回复|||-999",
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|2|1789000006000|tool|tool_result|boom|bash||1",
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|2|1789000007000|tool|tool_result|denied|bash||2",
+  "E|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|2|1789000010000|assistant|tool_call|{}|bash||-999",
+  "S|01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee|pi|pi|/tmp/proj|/tmp/proj|1789000000000|1789000010000|2|把构建脚本改成增量索引"
+]

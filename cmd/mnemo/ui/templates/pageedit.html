@@ -1,0 +1,33 @@
+{{define "content"}}
+{{with .Data}}
+{{with .Page}}
+<h1>编辑页 #{{.ID}}</h1>
+<p class="muted">
+  当前 rev {{.Revision}} · {{.Project}}{{if .Folder}} {{.Folder}}{{end}} · 正文 {{.ContentN}} / {{$.Data.MaxBytes}} 字节上限
+  · <a href="/pages/{{.ID}}/revisions">历史版本 / diff</a>
+</p>
+{{end}}
+
+<form class="editor" method="post" action="{{.PostTo}}">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="rev" value="{{.Rev}}">
+  <label>标题（页的身份）
+    <input type="text" name="question" value="{{.Page.Question}}" required>
+  </label>
+  <label>正文（Markdown）
+    <textarea name="content" rows="18" required>{{.Page.ContentMD}}</textarea>
+  </label>
+  <label>关键词（空格或逗号分隔）
+    <input type="text" name="keywords" value="{{.Page.Keywords}}">
+  </label>
+  <label>成员会话（会话 id，逗号或空格分隔；留空 = 清空成员，会话本身不动）
+    <input type="text" name="sessions" value="{{range .Page.Sessions}}{{.}} {{end}}">
+  </label>
+  <p class="muted">{{.Rule}}</p>
+  <div class="filters">
+    <button type="submit">保存</button>
+    <a class="muted" href="{{.Back}}">取消</a>
+  </div>
+</form>
+{{end}}
+{{end}}

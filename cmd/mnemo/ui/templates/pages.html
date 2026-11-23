@@ -1,0 +1,41 @@
+{{define "content"}}
+{{with .Data}}
+<h1>页</h1>
+
+<form class="filters" method="get" action="/pages">
+  <input type="text" name="project" value="{{.Project}}" placeholder="项目（子串）" aria-label="项目">
+  <button type="submit">筛选</button>
+  {{if .Project}}<a class="muted" href="/pages">清空</a>{{end}}
+</form>
+
+<p class="muted">
+  {{.Total}} 页{{if .Stale}} · <span class="warn">{{.Stale}} 页 stale（成员会话变了，需要重建）</span>{{end}}{{if .Pinned}} · {{.Pinned}} 页被人工锁定{{end}}
+</p>
+
+{{if .Rows}}
+<table>
+  <tr><th>#</th><th>标题（页的身份）</th><th>项目</th><th>目录</th><th>rev</th><th>成员</th><th>更新</th></tr>
+  {{range .Rows}}
+  <tr>
+    <td class="mono nw">{{.ID}}</td>
+    <td>
+      <a href="/pages/{{.ID}}">{{.Question}}</a>
+      {{if .Stale}}<span class="tag warn">⚠️stale</span>{{end}}
+      {{if .Pinned}}<span class="tag">📌</span>{{end}}
+    </td>
+    <td class="muted ell">{{.Project}}</td>
+    <td class="muted nw">{{.Folder}}</td>
+    <td class="muted nw">{{.Revision}}</td>
+    <td class="muted nw">{{.SessionsN}}</td>
+    <td class="muted nw">{{.When}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">
+  没有页。页是「一个问题的答案」（零模型聚类的结论），用
+  <span class="mono">mnemo page build</span> 从会话派生，或 <span class="mono">mnemo page add</span> 手写。
+</p>
+{{end}}
+{{end}}
+{{end}}

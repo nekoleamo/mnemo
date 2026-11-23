@@ -1,0 +1,397 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/nekoleamo/mnemo/internal/extract"
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// noteProposeCmd 零模型抽取笔记候选（给笔记转正用）。
+//
+// 为什么是"候选"而不是"自动写"：抽取出来的句子脱离上下文常常"对但不完整"，
+// 直接进 accepted 会污染召回（笔记权重 0.4，比事件高）。所以默认落 pending，
+// 人一条条 `mnemo note accept <id>`。`--accept` 是给"我信这批"的场景留的快捷方式。
+func noteProposeCmd() *cobra.Command {
+	var dbPath, since, kinds, profile string
+	var limit, maxPerSession int
+	var dry, accept bool
+	var format string
+	c := &cobra.Command{
+		Use:   "propose",
+		Short: "零模型从会话里抽取笔记候选（默认落 pending，人工 accept）",
+		Long: `从最近的会话事件里按"结论标记 + 结构信号"抽候选，不调用任何模型。
+
+产出的笔记是 state=pending（不参与召回），需要人工确认：
+  mnemo note propose                 # 看候选并写入 pending
+  mnemo note propose --dry           # 只看不写
+  mnemo note ls --state pending      # 攒着的一批
+  mnemo note accept 12 13 14         # 接受（→ accepted，立即参与召回）
+  mnemo note rm 12                   # 不要就删
+
+判据（实测见 docs/bench-tuning.md §36）：命中率靠"人 accept 的比例"，不靠机器自评。`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			cut, err := parseSince(since)
+			if err != nil {
+				return err
+			}
+			if !extract.ValidProfile(profile) {
+				return fmt.Errorf("--profile %q 不合法，可选 %s", profile,
+					strings.Join(extract.ProfileNames(), "/"))
+			}
+			cands, err := extract.Scan(db, extract.Opt{
+				Since: cut, Limit: limit, MaxPerSession: maxPerSession, Profile: profile,
+			})
+			if err != nil {
+				return err
+			}
+			if kinds != "" {
+				want := map[string]bool{}
+				for _, k := range strings.Split(kinds, ",") {
+					want[strings.TrimSpace(k)] = true
+				}
+				var kept []extract.Candidate
+				for _, c := range cands {
+					if want[c.Kind] {
+						kept = append(kept, c)
+					}
+				}
+				cands = kept
+			}
+
+			out := cmd.OutOrStdout()
+			if format == "json" {
+				if !dry && !accept && len(cands) > 0 {
+					ids, err := writePending(db, cands)
+					if err != nil {
+						return err
+					}
+					return json.NewEncoder(out).Encode(map[string]any{"candidates": cands, "ids": ids})
+				}
+				return json.NewEncoder(out).Encode(cands)
+			}
+			if len(cands) == 0 {
+				fmt.Fprintln(out, "没有找到新的候选（试试 --since 放宽时间窗口，或先把已有笔记删掉一些）")
+				return nil
+			}
+			fmt.Fprintf(out, "候选 %d 条：\n\n", len(cands))
+			for i, c := range cands {
+				fmt.Fprintf(out, "  %2d. [%s %.2f] %s\n", i+1, c.Kind, c.Score, oneLine(c.Text, 150))
+				fmt.Fprintf(out, "      来源 %s · 命中 %s\n", shortID(c.SessionID), c.WhyText())
+			}
+			if dry {
+				fmt.Fprintln(out, "\n（--dry：未写入）")
+				return nil
+			}
+			ids, err := writePending(db, cands)
+			if err != nil {
+				return err
+			}
+			acc, prov, pend := 0, 0, 0
+			for _, c := range cands {
+				switch noteTier(c.Score) {
+				case "accepted":
+					acc++
+				case "provisional":
+					prov++
+				default:
+					pend++
+				}
+			}
+			fmt.Fprintf(out, "\n已写入 %d 条笔记（#%v）：accepted %d · provisional %d · pending %d\n",
+				len(ids), ids, acc, prov, pend)
+			if prov+pend > 0 {
+				fmt.Fprintln(out, "provisional 已参与召回（权重减半）；pending 需要人确认：")
+				fmt.Fprintln(out, "  mnemo note ls --state pending  然后  mnemo note accept <id...>")
+			}
+			if accept {
+				n, err := acceptNotes(db, ids)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "已把全部 %d 条升为 accepted\n", n)
+			}
+			return nil
+		},
+	}
+	f := c.Flags()
+	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	f.StringVar(&since, "since", "", "只看这之后的会话（2006-01-02 或 7d/24h 形式的时间点）；默认全库")
+	f.IntVar(&limit, "limit", 20, "最多几条候选")
+	f.IntVar(&maxPerSession, "max-per-session", 2, "单个会话最多贡献几条")
+	f.StringVar(&kinds, "kinds", "", "只保留这些类型（decision,gotcha,convention,fact,todo 逗号分隔）")
+	f.StringVar(&profile, "profile", "", "语言包/域包（默认 zh-coding；换语言用 en-coding，mnemo note propose --help 看全部）")
+	f.BoolVar(&dry, "dry", false, "只看不写")
+	f.BoolVar(&accept, "accept", false, "写完直接接受（跳过人工复核，慎用）")
+	f.StringVar(&format, "format", "text", "输出格式：text|json")
+	return c
+}
+
+// 候选落库的三档阈值（按抽取分）。
+//
+// 为什么不用"全进 accepted"或"全进 pending"：前者让一句"对但不完整"的机器结论
+// 跟人确认过的结论同权重（笔记权重 0.4，比事件高），后者让零介入变成零收益——
+// 没人会每天去 `note accept` 十几条。三档把置信度变成了权重。
+const (
+	noteAutoAcceptScore = 0.9 // ≥ 这分直接 accepted（带 auto 标记，便于事后抽查）
+	noteProvisionalMin  = 0.7 // ≥ 这分进 provisional（权重减半参与召回）
+)
+
+// noteTier 抽取分 → 笔记状态。
+func noteTier(score float64) string {
+	switch {
+	case score >= noteAutoAcceptScore:
+		return "accepted"
+	case score >= noteProvisionalMin:
+		return "provisional"
+	default:
+		return "pending"
+	}
+}
+
+// writePending 把候选写成笔记，状态按分数分档（accepted / provisional / pending）。
+func writePending(db *store.DB, cands []extract.Candidate) ([]int64, error) {
+	var ids []int64
+	for _, c := range cands {
+		project := c.Project
+		if project == "" {
+			project = "*"
+		}
+		state := noteTier(c.Score)
+		tags := `["proposed"]`
+		if state != "pending" {
+			// auto = 机器定档，没经过人眼；抽查时 `note ls --tag auto` 一把筛出来
+			tags = `["proposed","auto"]`
+		}
+		id, err := db.AddNote(store.Note{
+			Project: project, Scope: "local", Kind: c.Kind, State: state,
+			Text: c.Text, Tags: tags, SourceSession: c.SessionID,
+		})
+		if err != nil {
+			return ids, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+// acceptNotes 把 pending 笔记改成 accepted。
+func acceptNotes(db *store.DB, ids []int64) (int, error) {
+	n := 0
+	for _, id := range ids {
+		ok, err := db.UpdateNote(id, store.NotePatch{State: "accepted"})
+		if err != nil {
+			return n, err
+		}
+		if ok {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// rejectNotes 批量拒绝（→ rejected：留着但不参与召回）。与 acceptNotes 成对，
+// CLI 的 `note reject` 与 GUI 的确认按钮共用这一份（改口径只改这里）。
+func rejectNotes(db *store.DB, ids []int64) (int, error) {
+	n := 0
+	for _, id := range ids {
+		ok, err := db.UpdateNote(id, store.NotePatch{State: "rejected"})
+		if err != nil {
+			return n, err
+		}
+		if ok {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// noteAcceptCmd 接受 pending 笔记（`--all` 接受全部 pending）。
+func noteAcceptCmd() *cobra.Command {
+	var dbPath string
+	var all bool
+	c := &cobra.Command{
+		Use:   "accept <id...>",
+		Short: "接受 pending 笔记（→ accepted，开始参与召回）",
+		Args:  cobra.ArbitraryArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			var ids []int64
+			for _, a := range args {
+				var id int64
+				if _, err := fmt.Sscan(a, &id); err != nil {
+					return fmt.Errorf("笔记 id 必须是数字：%s", a)
+				}
+				ids = append(ids, id)
+			}
+			if all {
+				pend, err := db.ListNotes("", "", "pending", 5000)
+				if err != nil {
+					return err
+				}
+				for _, n := range pend {
+					ids = append(ids, n.ID)
+				}
+			}
+			if len(ids) == 0 {
+				return fmt.Errorf("没有指定笔记 id（或当前没有 pending 笔记）")
+			}
+			n, err := acceptNotes(db, ids)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已接受 %d 条\n", n)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().BoolVar(&all, "all", false, "接受全部 pending")
+	return c
+}
+
+// noteRejectCmd 拒绝 pending 笔记（→ rejected，保留记录但不参与召回）。
+func noteRejectCmd() *cobra.Command {
+	var dbPath string
+	c := &cobra.Command{
+		Use:   "reject <id...>",
+		Short: "拒绝 pending 笔记（→ rejected，保留但不参与召回）",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			var ids []int64
+			for _, a := range args {
+				var id int64
+				if _, err := fmt.Sscan(a, &id); err != nil {
+					return fmt.Errorf("笔记 id 必须是数字：%s", a)
+				}
+				ids = append(ids, id)
+			}
+			n, err := rejectNotes(db, ids)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已拒绝 %d 条\n", n)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	return c
+}
+
+// noteReviewCmd 交互式过一遍 pending（y=接受 / n=拒绝 / s=跳过 / q=退出）。
+//
+// 批处理接口（accept/reject）已经够用，但"过一遍"才是这个功能的真实使用方式：
+// 一条条看、顺手改一个字再接受。所以给一个最小的交互壳，不引入 TUI 依赖。
+func noteReviewCmd() *cobra.Command {
+	var dbPath string
+	c := &cobra.Command{
+		Use:   "review",
+		Short: "逐条过 pending 笔记（y 接受 / n 拒绝 / s 跳过 / q 退出）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			pend, err := db.ListNotes("", "", "pending", 200)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if len(pend) == 0 {
+				fmt.Fprintln(out, "没有 pending 笔记")
+				return nil
+			}
+			sc := bufio.NewScanner(cmd.InOrStdin())
+			var accepted, rejected int
+			for i, n := range pend {
+				fmt.Fprintf(out, "\n[%d/%d] #%d [%s] %s\n", i+1, len(pend), n.ID, n.Kind, oneLine(n.Text, 300))
+				if n.SourceSession != "" {
+					fmt.Fprintf(out, "      来源 %s\n", shortID(n.SourceSession))
+				}
+				// 被 LLM 改写过的（prev_text 有值）要让人看见改了什么 ——
+				// 否则 accept 等于盲签一个不可见的数据修改。
+				if n.PrevText != "" {
+					printDiff(out, n.PrevText, n.Text)
+				}
+				fmt.Fprint(out, "  y=接受 n=拒绝 s=跳过 q=退出 > ")
+				if !sc.Scan() {
+					break
+				}
+				switch strings.ToLower(strings.TrimSpace(sc.Text())) {
+				case "y", "yes":
+					if _, err := db.UpdateNote(n.ID, store.NotePatch{State: "accepted"}); err != nil {
+						return err
+					}
+					accepted++
+				case "n", "no":
+					if _, err := db.UpdateNote(n.ID, store.NotePatch{State: "rejected"}); err != nil {
+						return err
+					}
+					rejected++
+				case "q", "quit", "":
+					fmt.Fprintf(out, "\n接受 %d、拒绝 %d、其余保持 pending\n", accepted, rejected)
+					return nil
+				}
+			}
+			fmt.Fprintf(out, "\n接受 %d、拒绝 %d\n", accepted, rejected)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	return c
+}
+
+// noteProposeStats 把"候选命中率"记下来：propose 过多少、accept 多少。
+// 这是唯一能证明"这一步有用"的数字（不是机器自评的置信度）。
+func noteProposeStats(db *store.DB) (proposed, accepted, rejected int, err error) {
+	rows, err := queryRows(db, `SELECT state, COUNT(*) FROM notes
+		WHERE tags_json LIKE '%proposed%' GROUP BY state`)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state string
+		var n int
+		if err := rows.Scan(&state, &n); err != nil {
+			return 0, 0, 0, err
+		}
+		switch state {
+		case "accepted":
+			accepted = n
+		case "rejected":
+			rejected = n
+		case "pending":
+			proposed = n
+		}
+	}
+	return proposed, accepted, rejected, nil
+}
+
+// sqlRows 薄包装，避免在多个函数里重复引入 database/sql。
+type sqlRows interface {
+	Next() bool
+	Scan(...any) error
+	Close() error
+}
+
+func queryRows(db *store.DB, q string) (sqlRows, error) { return db.R().Query(q) }

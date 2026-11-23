@@ -1,0 +1,34 @@
+{{define "content"}}
+{{with .Data}}
+<h1>{{.Heading}}</h1>
+<p>{{.Detail}}</p>
+{{if .Subject}}<p class="mono">{{.Subject}}</p>{{end}}
+{{with .Note}}
+<article class="ev">
+  <pre>{{.Text}}</pre>
+</article>
+<p class="muted">#{{.ID}} · {{.Kind}} / {{.State}} · {{.Project}} · 更新于 {{.When}}</p>
+{{end}}
+<p class="muted">{{.Effect}}</p>
+
+{{with .Notes}}
+<table>
+  <tr><th>#</th><th>类型 / 状态</th><th>正文</th></tr>
+  {{range .}}
+  <tr>
+    <td class="mono nw">{{.ID}}</td>
+    <td class="nw">{{.Kind}} / {{.State}}</td>
+    <td class="clip">{{.Text}}</td>
+  </tr>
+  {{end}}
+</table>
+{{end}}
+
+<form class="filters" method="post" action="{{.PostTo}}">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  {{range .IDs}}<input type="hidden" name="ids" value="{{.}}">{{end}}
+  <button type="submit">确认{{if eq .Action "accept"}}接受{{else if eq .Action "reject"}}拒绝{{else}}执行{{end}}</button>
+  <a class="muted" href="{{.Back}}">取消</a>
+</form>
+{{end}}
+{{end}}

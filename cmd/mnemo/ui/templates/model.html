@@ -1,0 +1,69 @@
+{{define "content"}}
+{{with .Data}}
+{{$csrf := .CSRF}}
+<h1>模型与能力</h1>
+<p class="muted">
+  档位 <b>{{.Tier}}</b> · 需要模型的能力默认<b>关</b>（开了才会在对应路径上真发请求）·
+  环境变量永远压过这里的开关与配置
+</p>
+{{range .EnvTips}}<p class="warn">{{.}}</p>{{end}}
+
+<h2>能力</h2>
+<table>
+  <tr><th>能力</th><th>状态</th><th>缺配置</th><th>操作</th></tr>
+  {{range .Caps}}
+  <tr data-row data-id="{{.Key}}">
+    <td>{{.Name}}<br><span class="mono muted">{{.Key}}</span>{{if .Note}}<br><span class="muted">{{.Note}}</span>{{end}}</td>
+    <td class="nw">
+      {{if .Enabled}}<b>开</b>{{else}}关{{end}}
+      {{if not .Available}}<br><span class="warn">当前档位不可用</span>{{end}}
+    </td>
+    <td class="muted">{{range .Missing}}<span class="mono">{{.}}</span> {{end}}</td>
+    <td class="nw">
+      {{if .EnvLocked}}
+        <span class="muted">被 {{.EnvName}} 钉住</span>
+      {{else if not .Available}}
+        <span class="muted">—</span>
+      {{else}}
+      <form method="post" action="{{.PostTo}}">
+        <input type="hidden" name="csrf" value="{{$csrf}}">
+        {{if .Enabled}}<button type="submit" name="state" value="off">关掉</button>
+        {{else}}<button type="submit" name="state" value="on">开启</button>{{end}}
+      </form>
+      {{end}}
+      {{if .CanTest}}
+      <br><a class="mono" href="{{.TestTo}}">探活</a>
+      {{if .HasTest}}<br>{{if .TestOK}}<span class="muted">✓ {{.TestWhen}}：{{.TestMsg}}</span>{{else}}<span class="warn">✗ {{.TestWhen}}：{{.TestMsg}}</span>{{end}}{{end}}
+      {{end}}
+    </td>
+  </tr>
+  {{end}}
+</table>
+
+<h2>配置项</h2>
+<table>
+  <tr><th>项</th><th>当前值</th><th>设置</th></tr>
+  {{range .Fields}}
+  <tr>
+    <td><span class="mono">{{.Key}}</span><br><span class="muted">{{.Note}}</span></td>
+    <td class="mono">
+      {{if .Value}}{{.Value}}{{else}}<span class="muted">（未设）</span>{{end}}
+      {{if .EnvOvr}}<br><span class="muted">覆盖变量 {{.EnvOvr}}</span>{{end}}
+    </td>
+    <td>
+      {{if .Editable}}
+      <form class="inline" method="post" action="/model/set">
+        <input type="hidden" name="csrf" value="{{$csrf}}">
+        <input type="hidden" name="key" value="{{.Key}}">
+        <input type="text" name="value" value="{{.Value}}" placeholder="留空 = 清除">
+        <button type="submit">保存</button>
+      </form>
+      {{else}}
+      <span class="muted">只存变量名（值永不入库）：用 <span class="mono">mnemo model set {{.Key}} &lt;变量名&gt;</span></span>
+      {{end}}
+    </td>
+  </tr>
+  {{end}}
+</table>
+{{end}}
+{{end}}

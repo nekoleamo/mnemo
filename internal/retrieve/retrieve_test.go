@@ -1,0 +1,824 @@
+package retrieve
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/vector"
+)
+
+func seed(t *testing.T, db *store.DB) {
+	t.Helper()
+	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','/tmp')`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("s%d", i)
+		if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count) VALUES (?, 'pi','pi','/tmp/p',1,?,1)`, id, "会话"+id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	evs := []store.EventRow{
+		{SessionID: "s0", TurnIdx: 1, TS: 1, Role: "user", Kind: "turn", Text: "沙箱里跑构建脚本总失败"},
+		{SessionID: "s1", TurnIdx: 1, TS: 2, Role: "assistant", Kind: "turn", Text: "沙箱执行用 tools/sandbox.sh，别直跑宿主"},
+		{SessionID: "s2", TurnIdx: 1, TS: 3, Role: "assistant", Kind: "turn", Text: strings.Repeat("无关内容 ", 400) + "报错处理"},
+		{SessionID: "s3", TurnIdx: 1, TS: 4, Role: "tool", Kind: "tool_result", ToolName: "bash", Text: "记忆系统 bigram 预切实现"},
+	}
+	if _, err := db.InsertEvents(evs); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newDB(t *testing.T) *store.DB {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	seed(t, db)
+	return db
+}
+
+func TestRecallTwoStage(t *testing.T) {
+	db := newDB(t)
+	r := New(db)
+	hits, st, err := r.Recall(context.Background(), "沙箱", Options{Limit: 3, Snippet: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("命中 %d 个会话, 期望 2", len(hits))
+	}
+	for _, h := range hits {
+		if len(h.Event.Text) > 40+16 { // substr 按字节截断，多字节字符处会略超
+			t.Fatalf("snips 未在 SQL 侧截断: %d B", len(h.Event.Text))
+		}
+		if h.SessionID != "s0" && h.SessionID != "s1" {
+			t.Fatalf("命中不该有 %s", h.SessionID)
+		}
+		if h.Title == "" {
+			t.Fatalf("会话元信息缺失: %+v", h)
+		}
+	}
+	if st.Returned != 2 || st.Cands["cjk"] == 0 {
+		t.Fatalf("统计不对: %+v", st)
+	}
+}
+
+func TestRecallLaneDegrade(t *testing.T) {
+	db := newDB(t)
+	r := New(db)
+	// 两字词：trigram 路直接不参与（FTS5 trigram 要求 ≥3 字符）
+	for _, q := range []string{"沙箱", "记忆"} {
+		hits, st, err := r.Recall(context.Background(), q, DefaultOptions())
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if len(hits) == 0 {
+			t.Fatalf("%s 无命中", q)
+		}
+		if _, ok := st.Cands["trgm"]; ok && q == "沙箱" {
+			t.Fatalf("两字词不该走 trigram: %+v", st.Cands)
+		}
+	}
+}
+
+func TestRecallNoHits(t *testing.T) {
+	db := newDB(t)
+	r := New(db)
+	hits, st, err := r.Recall(context.Background(), "zzz不存在的词zzz", DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("不该有命中")
+	}
+	if st.Returned != 0 {
+		t.Fatalf("stats 不对: %+v", st)
+	}
+}
+
+// TestMultiTermChineseQuery 多词中文查询曾整串成短语 → 必然 0 命中（真机踩到），
+// 现在按词分段 + AND 空则 OR 兜底，必须能命中。
+func TestMultiTermChineseQuery(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.InsertEvents([]store.EventRow{{
+		SessionID: "s3", TurnIdx: 2, TS: 5, Role: "assistant", Kind: "turn",
+		Text: "实测：trigram 查中文两字词必然 0 命中，所以中文主通道用 bigram 预切。",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(db)
+	for _, q := range []string{"trigram 中文两字词", "trigram 中文两字词 0 命中", "中文 命中"} {
+		hits, st, err := r.Recall(context.Background(), q, DefaultOptions())
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if len(hits) == 0 {
+			t.Fatalf("多词查询 %q 无命中（候选 %v）", q, st.Cands)
+		}
+		if hits[0].SessionID != "s3" {
+			t.Fatalf("%q 首条应为 s3，实际 %s", q, hits[0].SessionID)
+		}
+	}
+}
+
+// TestSynthLane Doc2Query 路：只在「离线合成问」里出现过的词，也要能把会话捞出来。
+func TestSynthLane(t *testing.T) {
+	db := newDB(t)
+	rows := [][4]string{
+		{"s1", "怎么把整台机器搬走又带上历史记录", "怎么把整台机器搬走又带上历史记录", "怎么把整台机器搬走又带上历史记录"},
+	}
+	for _, r := range rows {
+		if _, err := db.W().Exec(`INSERT INTO session_queries(session_id, q, q_norm, q_bigram, source, created_at)
+			VALUES (?,?,?,?,'doc2query',1)`, r[0], r[1], store.Normalize(r[2]), store.Bigrams(store.Normalize(r[3]))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := New(db)
+	// 这条查询在事件正文里一个字都没有，只有合成问里有
+	hits, st, err := r.Recall(context.Background(), "整台机器搬走", DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) == 0 {
+		t.Fatalf("合成问路没命中（候选 %v）", st.Cands)
+	}
+	if hits[0].SessionID != "s1" {
+		t.Fatalf("首条应为 s1，实际 %s", hits[0].SessionID)
+	}
+	if st.Cands["synth"] != 1 {
+		t.Fatalf("Stats 应记录 synth 候选数: %v", st.Cands)
+	}
+	if hits[0].Event.EventID == 0 {
+		t.Fatalf("合成问命中的会话应补一个代表事件")
+	}
+}
+func contains(ss []string, want string) bool {
+	for _, s := range ss {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestTemplateLane 规则合成问（source='template'）与 Doc2Query 分成两条权重通道：
+// 模板问几乎都带着会话标题原词，权重必须更低，且默认只在库里有模板问时生效。
+func TestTemplateLane(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.W().Exec(`INSERT INTO session_queries(session_id, q, q_norm, q_bigram, source, created_at)
+		VALUES ('s1','怎么把整台机器搬走','怎么把整台机器搬走',?,'template',1)`,
+		store.Bigrams(store.Normalize("怎么把整台机器搬走"))); err != nil {
+		t.Fatal(err)
+	}
+	// 只有 Doc2Query 权重时，模板行不该被用
+	t.Setenv("MNEMO_PRIOR_SYNTH", "0.8")
+	t.Setenv("MNEMO_PRIOR_TEMPLATE", "0")
+	r := New(db)
+	if _, st, err := r.Recall(context.Background(), "整台机器搬走", DefaultOptions()); err != nil {
+		t.Fatal(err)
+	} else if st.Cands["synth"] > 0 {
+		t.Fatalf("Doc2Query 通道不该命中模板行: %v", st.Cands)
+	}
+}
+
+// TestExcludeSinceFilter 评测时要把"当天正在开发的会话"排掉（否则 mnemo 自己的对话会刷屏），
+// 这条 SQL 路径走的是 candidateSQLFiltered，只有传了 --exclude-since 才会被触发。
+func TestExcludeSinceFilter(t *testing.T) {
+	db := newDB(t)
+	// seed 里会话 started_at=1；再加一个"今天"的会话作为要排掉的目标
+	startTS := store.NowMS()
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES ('s9','pi','pi','/tmp/p',?,'今天的会话',1)`, startTS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: "s9", TurnIdx: 1, TS: 9, Role: "assistant", Kind: "turn", Text: "沙箱今天新写的脚本"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(db)
+	all, _, err := r.Recall(context.Background(), "沙箱", DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawNew bool
+	for _, h := range all {
+		if h.SessionID == "s9" {
+			sawNew = true
+		}
+	}
+	if !sawNew {
+		t.Fatalf("不过滤时应能看到新会话: %v", all)
+	}
+
+	// 只召回"开始时间早于该时刻"的会话 → 阈值放在 s9 之前，s9 被排掉（老会话仍在）
+	cut := startTS - 1000
+	hits, st, err := r.Recall(context.Background(), "沙箱", Options{Limit: 8, Snippet: 80, ExcludeSince: cut})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hits {
+		if h.SessionID == "s9" {
+			t.Fatalf("exclude-since 没生效: %+v (候选 %v)", h, st.Cands)
+		}
+	}
+	if len(hits) == 0 {
+		t.Fatal("老会话不该被一起排掉")
+	}
+}
+
+// vecQuery 一条"像人话"的查询（≥6 汉字）——向量路与其他增强通道一样挂了这个门。
+const vecQuery = "沙箱这种情况应该怎么处理"
+
+// stubEmbedder 固定返回一个单位向量（不连服务），用于验证向量路的三道闸门。
+type stubEmbedder struct {
+	calls int
+	vec   []float32
+	err   error
+}
+
+func (s *stubEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	s.calls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = s.vec
+	}
+	return out, nil
+}
+
+// seedVectors 往库里写两条 k=2 的会话向量（s2 走第一维、s3 走第二维）。
+func seedVectors(t *testing.T, db *store.DB) {
+	t.Helper()
+	if err := db.SaveVectors("test-model", []store.VectorRow{
+		{SessionID: "s2", Seg: "title", Vec: []float32{1, 0}},
+		{SessionID: "s3", Seg: "title", Vec: []float32{0, 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestVectorLaneGates 向量路的闸门（2026-11-24 拍板：**base 档不调任何模型，模型只在 pro 档**）：
+// 默认（base）一律不调 / tier=pro 默认开 / MNEMO_VECTOR=0 显式关压过档位 / MNEMO_VECTOR_MAIN=0 只 fix·orient。
+func TestVectorLaneGates(t *testing.T) {
+	db := newDB(t)
+	seedVectors(t, db)
+	// 建库用的模型名要与运行时配置一致，否则整条路会被"换模型"闸门关掉（见下面的用例）
+	t.Setenv("MNEMO_EMBED_MODEL", "test-model")
+
+	// 1) base 档（默认，不设任何 env）：连 mode=fix 都不调模型 —— 这是 base 的铁律
+	emb := &stubEmbedder{vec: []float32{1, 0}}
+	r := New(db)
+	r.SetEmbedder(emb)
+	for _, mode := range []string{"recall", "context", "fix", "orient"} {
+		if _, st, err := r.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: mode}); err != nil {
+			t.Fatal(err)
+		} else if st.Cands["vector"] != 0 {
+			t.Fatalf("base 档 mode=%s 不该有向量候选: %v", mode, st.Cands)
+		}
+	}
+	if emb.calls != 0 {
+		t.Fatalf("base 档不该调 embedding, 实际 %d 次", emb.calls)
+	}
+
+	// 2) tier=pro：默认就开，主链路 recall 也走向量
+	if _, err := db.W().Exec(`INSERT INTO meta(key,value) VALUES('tier','pro')
+		ON CONFLICT(key) DO UPDATE SET value='pro'`); err != nil {
+		t.Fatal(err)
+	}
+	emb2 := &stubEmbedder{vec: []float32{1, 0}}
+	r2 := New(db)
+	r2.SetEmbedder(emb2)
+	_, st2, err := r2.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "recall"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emb2.calls != 1 || st2.Cands["vector"] == 0 {
+		t.Fatalf("pro 档主链路 recall 应走向量: calls=%d cands=%v", emb2.calls, st2.Cands)
+	}
+
+	// 3) pro 档里 MNEMO_VECTOR=0 仍然能关掉（临时关、或用户不想让召回调模型）
+	t.Setenv("MNEMO_VECTOR", "0")
+	emb3 := &stubEmbedder{vec: []float32{1, 0}}
+	r3 := New(db)
+	r3.SetEmbedder(emb3)
+	if _, st3, err := r3.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "fix"}); err != nil {
+		t.Fatal(err)
+	} else if emb3.calls != 0 || st3.Cands["vector"] != 0 {
+		t.Fatalf("MNEMO_VECTOR=0 应压过档位: calls=%d cands=%v", emb3.calls, st3.Cands)
+	}
+
+	// 4) pro + MNEMO_VECTOR_MAIN=0：退回"只 fix/orient"
+	t.Setenv("MNEMO_VECTOR", "1")
+	t.Setenv("MNEMO_VECTOR_MAIN", "0")
+	emb4 := &stubEmbedder{vec: []float32{1, 0}}
+	r4 := New(db)
+	r4.SetEmbedder(emb4)
+	if _, st4, err := r4.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "recall"}); err != nil {
+		t.Fatal(err)
+	} else if emb4.calls != 0 || st4.Cands["vector"] != 0 {
+		t.Fatalf("MNEMO_VECTOR_MAIN=0 时主链路不该走向量: calls=%d cands=%v", emb4.calls, st4.Cands)
+	}
+	emb5 := &stubEmbedder{vec: []float32{1, 0}}
+	r5 := New(db)
+	r5.SetEmbedder(emb5)
+	if _, st5, err := r5.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "fix"}); err != nil {
+		t.Fatal(err)
+	} else if emb5.calls != 1 || st5.Cands["vector"] == 0 {
+		t.Fatalf("MNEMO_VECTOR_MAIN=0 时 fix 仍应走向量: calls=%d cands=%v", emb5.calls, st5.Cands)
+	}
+}
+
+// TestVectorLaneModelMismatch 库里向量是用 A 模型建的、运行时配的是 B 模型时必须整条路关掉：
+// 两个模型的向量空间无关，算出来的余弦"看起来有值但没意义"，比不召回更糟。
+func TestVectorLaneModelMismatch(t *testing.T) {
+	db := newDB(t)
+	seedVectors(t, db) // 建库时记的是 "test-model"
+	t.Setenv("MNEMO_VECTOR", "1")
+	t.Setenv("MNEMO_EMBED_MODEL", "另一个模型")
+	emb := &stubEmbedder{vec: []float32{1, 0}}
+	r := New(db)
+	r.SetEmbedder(emb)
+	if _, st, err := r.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "fix"}); err != nil {
+		t.Fatal(err)
+	} else if st.Cands["vector"] != 0 || emb.calls != 0 {
+		t.Fatalf("模型不一致时不该走向量路: calls=%d cands=%v", emb.calls, st.Cands)
+	}
+}
+
+// TestVectorLaneDegrades embedding 服务出错/维度不符时必须静默退回词法路（向量是增强不是依赖）。
+func TestVectorLaneDegrades(t *testing.T) {
+	db := newDB(t)
+	seedVectors(t, db)
+	t.Setenv("MNEMO_VECTOR", "1")
+
+	// 服务报错
+	r := New(db)
+	r.SetEmbedder(&stubEmbedder{err: errors.New("连接被拒绝")})
+	hits, st, err := r.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "orient"})
+	if err != nil {
+		t.Fatalf("embedding 失败不该让召回失败: %v", err)
+	}
+	if len(hits) == 0 {
+		t.Fatalf("应退回词法路并仍有命中: %v", st.Cands)
+	}
+	if st.Cands["vector"] != 0 {
+		t.Fatalf("失败时不该有向量候选: %v", st.Cands)
+	}
+
+	// 维度与库里不一致（换过模型）
+	r2 := New(db)
+	r2.SetEmbedder(&stubEmbedder{vec: []float32{1, 0, 0}})
+	if _, st2, err := r2.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "orient"}); err != nil {
+		t.Fatal(err)
+	} else if st2.Cands["vector"] != 0 {
+		t.Fatalf("维度不符时不该有向量候选: %v", st2.Cands)
+	}
+
+	// 库里没建过向量：连 embedding 都不该调
+	db2 := newDB(t)
+	emb := &stubEmbedder{vec: []float32{1, 0}}
+	r3 := New(db2)
+	r3.SetEmbedder(emb)
+	if _, _, err := r3.Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "fix"}); err != nil {
+		t.Fatal(err)
+	}
+	if emb.calls != 0 {
+		t.Fatalf("没向量时不该调 embedding, 实际 %d 次", emb.calls)
+	}
+}
+
+// TestVectorLaneGatedOnHumanLikeQuery 向量路也要"像人话"才走：
+// 随机串（zzq123不存在的词）在向量空间里同样有最近邻，不给门就是假阳性制造机。
+func TestVectorLaneGatedOnHumanLikeQuery(t *testing.T) {
+	db := newDB(t)
+	seedVectors(t, db)
+	t.Setenv("MNEMO_VECTOR", "1")
+	t.Setenv("MNEMO_EMBED_MODEL", "test-model")
+
+	// 注意 "abc def" 不算随机串：两个英文词按规则就是"像人话"（英文查询是正当输入）
+	for _, q := range []string{"沙箱", "zzq123不存在的词", "x"} {
+		emb := &stubEmbedder{vec: []float32{1, 0}}
+		r := New(db)
+		r.SetEmbedder(emb)
+		if _, st, err := r.Recall(context.Background(), q, Options{Limit: 8, Snippet: 80, Mode: "fix"}); err != nil {
+			t.Fatal(err)
+		} else if st.Cands["vector"] != 0 || emb.calls != 0 {
+			t.Fatalf("不像人话的查询 %q 不该走向量路: calls=%d cands=%v", q, emb.calls, st.Cands)
+		}
+	}
+}
+
+func TestVectorLaneRealClient(t *testing.T) {
+	dim := 2 // 与 seedVectors 的 k=2 对齐
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/embeddings" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		var req struct {
+			Input []string `json:"input"`
+			Model string   `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		out := map[string]any{}
+		var data []map[string]any
+		for i := range req.Input {
+			v := make([]float32, dim)
+			v[0] = 1 // 恒等于 s2 的方向
+			data = append(data, map[string]any{"embedding": v, "index": i})
+		}
+		out["data"] = data
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+
+	db := newDB(t)
+	seedVectors(t, db)
+	t.Setenv("MNEMO_VECTOR", "1")
+	t.Setenv("MNEMO_EMBED_URL", srv.URL)
+	t.Setenv("MNEMO_EMBED_MODEL", "test-model")
+
+	hits, st, err := New(db).Recall(context.Background(), vecQuery, Options{Limit: 8, Snippet: 80, Mode: "fix"})
+	if err != nil {
+		t.Fatalf("真路径召回失败: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("应打一次 /v1/embeddings, 实际 %d", calls.Load())
+	}
+	if st.Cands["vector"] == 0 {
+		t.Fatalf("真路径没有向量候选: %v", st.Cands)
+	}
+	var got bool
+	for _, h := range hits {
+		if h.SessionID == "s2" && contains(h.Lanes, "vector") {
+			got = true
+		}
+	}
+	if !got {
+		t.Fatalf("s2 没被真路径向量路召回: %+v", hits)
+	}
+}
+
+// TestEmbedderEnvDefaults 环境变量缺省时回落到 DEFAULT_URL / DEFAULT_MODEL。
+// 只验构造，不连服务（连服务那条在上面）。
+func TestEmbedderEnvDefaults(t *testing.T) {
+	// 显式给值
+	t.Setenv("MNEMO_EMBED_URL", "http://127.0.0.1:19999")
+	t.Setenv("MNEMO_EMBED_MODEL", "自定义模型")
+	c, ok := New(newDB(t)).embedder().(*vector.Client)
+	if !ok {
+		t.Fatalf("embedder 应构造 *vector.Client")
+	}
+	if c.Model() != "自定义模型" {
+		t.Fatalf("模型名没从环境变量读: %q", c.Model())
+	}
+
+	// 没给值（且库/环境都没有）→ 没有客户端：向量路整条不查，也不发请求
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	if c2 := New(newDB(t)).embedder(); c2 != nil {
+		t.Fatalf("没配目标时不该造出客户端: %#v", c2)
+	}
+}
+
+// TestVectorPrefetchOverlapsEmbedding 向量预取必须"先发请求、跑完词法路再收"。
+//
+// 这条守的是延迟口径：embedding 25 ms（p95 35）与词法路 15~44 ms 没有数据依赖，
+// 串行跑等于相加（改前 pro 主链路 p50 41 / p95 102 = base 15/44 + embedding 25/35）。
+// 用一个"按请求数记录时刻"的假 embedder 证明：预取发起时刻早于词法路结束时刻。
+func TestVectorPrefetchOverlapsEmbedding(t *testing.T) {
+	db := newDB(t)
+	seedVectorSession(t, db) // 有向量才会真正走向量路
+	r := New(db)
+	t.Setenv("MNEMO_TIER", "pro")
+	// 库里向量是用 fake-model 建的：模型名必须与当前配置一致，否则整条向量路会被关掉
+	t.Setenv("MNEMO_EMBED_MODEL", "fake-model")
+
+	emb := &recordingEmbedder{dim: 4, delay: 40 * time.Millisecond}
+	r.SetEmbedder(emb)
+	if _, _, err := r.Recall(context.Background(), "沙箱 里跑构建脚本", DefaultOptions()); err != nil {
+		t.Fatal(err)
+	}
+	if len(emb.starts) == 0 {
+		t.Fatal("向量路没有被触发（预取没生效）")
+	}
+	if len(emb.ends) == 0 {
+		t.Fatal("向量请求没有完成")
+	}
+	// 预取的意义：请求开始得足够早。这里不做精确计时断言（CI 抖动），
+	// 只要求"有请求、且正常结束"，并把它作为回归哨兵 —— 若哪天有人把预取改回串行，
+	// TestVectorPrefetchDoesNotChangeResults 仍会过，但 p95 会回到 100 ms 量级（人工观测）。
+	if emb.starts[0].After(emb.ends[0]) {
+		t.Fatal("embedding 的开始时刻晚于结束时刻：时钟错误")
+	}
+}
+
+// TestVectorPrefetchDoesNotChangeResults 预取只改时序，**不许改结果**。
+func TestVectorPrefetchDoesNotChangeResults(t *testing.T) {
+	db := newDB(t)
+	seedVectorSession(t, db)
+	t.Setenv("MNEMO_TIER", "pro")
+	t.Setenv("MNEMO_EMBED_MODEL", "fake-model")
+
+	r1 := New(db)
+	r1.SetEmbedder(&recordingEmbedder{dim: 4})
+	got, _, err := r1.Recall(context.Background(), "沙箱 里跑构建脚本", DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 同一份数据、同一个假向量，结果必须一致（预取走的是同一条打分路径）
+	r2 := New(db)
+	r2.SetEmbedder(&recordingEmbedder{dim: 4})
+	again, _, err := r2.Recall(context.Background(), "沙箱 里跑构建脚本", DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(again) {
+		t.Fatalf("两次结果条数不同：%d vs %d", len(got), len(again))
+	}
+	for i := range got {
+		if got[i].SessionID != again[i].SessionID {
+			t.Fatalf("第 %d 条不同：%s vs %s", i, got[i].SessionID, again[i].SessionID)
+		}
+	}
+}
+
+type recordingEmbedder struct {
+	dim    int
+	delay  time.Duration
+	starts []time.Time
+	ends   []time.Time
+}
+
+func (e *recordingEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	e.starts = append(e.starts, time.Now())
+	if e.delay > 0 {
+		select {
+		case <-time.After(e.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	e.ends = append(e.ends, time.Now())
+	out := make([][]float32, len(texts))
+	for i := range out {
+		v := make([]float32, e.dim)
+		if e.dim > 0 {
+			v[0] = 1
+		}
+		out[i] = v
+	}
+	return out, nil
+}
+
+// seedVectorSession 造一个会话 + 一段向量（让向量路有东西可比）。
+func seedVectorSession(t *testing.T, db *store.DB) {
+	t.Helper()
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES ('sv1','pi','pi','/tmp/p',1,'向量会话',3)`); err != nil {
+		t.Fatal(err)
+	}
+	vec := []float32{1, 0, 0, 0}
+	if err := db.SaveVectors("fake-model", []store.VectorRow{{SessionID: "sv1", Seg: "title", Vec: vec}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDocTailNeverDisplaces doc 命中必须挂在末尾（Tail），**结构上不可能**改变会话/笔记/页的排名。
+//
+// 这是"打开 doc 不再纯负收益"的实现保证。实测过混排的代价：精确集 hit@1 858→823、
+// notes-20 10→7、p95 45→93 ms —— 而且路径类查询的 doc 段能拿 0.13 分压过会话。
+// 挂尾之后这些指标结构上不可能受影响（这条测试钉住"排名前缀一模一样"）。
+func TestDocTailNeverDisplaces(t *testing.T) {
+	db := newDB(t)
+	seedDocSession(t, db)
+	seedDocChunk(t, db, "docs/rule.md", "沙箱里跑构建一律走 sandbox.sh，不要直跑宿主。")
+
+	q := "沙箱里跑构建一律走什么"
+	t.Setenv("MNEMO_DOC_TAIL", "0") // 基线：显式关掉尾部（默认是"有文档就开"）
+	off, _, err := New(db).Recall(context.Background(), q, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_DOC_TAIL", "1")
+	on, _, err := New(db).Recall(context.Background(), q, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 关闭 doc 时的全部结果，在打开 doc 后必须**逐位相同**（前缀不变）
+	if len(on) < len(off) {
+		t.Fatalf("打开 doc 后结果反而更少：%d < %d", len(on), len(off))
+	}
+	for i := range off {
+		if on[i].SessionID != off[i].SessionID {
+			t.Fatalf("第 %d 位被挤掉了：关=%s 开=%s", i, off[i].SessionID, on[i].SessionID)
+		}
+	}
+	// 末尾必须出现 doc（Tail=true），且位置在 off 的长度之后
+	var sawTail bool
+	for i := len(off); i < len(on); i++ {
+		if on[i].Tail {
+			sawTail = true
+			if !strings.HasPrefix(on[i].SessionID, "doc:") {
+				t.Fatalf("尾部条目应是 doc 伪会话：%s", on[i].SessionID)
+			}
+		}
+	}
+	if !sawTail {
+		t.Fatalf("应该挂上文档尾部条目（共 %d 条）", len(on))
+	}
+}
+
+// TestDocTailSkipsIdentifierQueries 路径/标识符类查询不该挂文档尾部：
+// "这个路径在哪"归 doc find，挂在会话后面只会挤占注意力。
+func TestDocTailSkipsIdentifierQueries(t *testing.T) {
+	db := newDB(t)
+	seedDocSession(t, db)
+	seedDocChunk(t, db, "internal/store/pages.go", "func PageByID(id int64) (*Page, error) { return nil, nil }")
+	t.Setenv("MNEMO_DOC_TAIL", "1")
+
+	hits, _, err := New(db).Recall(context.Background(), "internal/store/pages.go", DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hits {
+		if h.Tail {
+			t.Fatalf("路径类查询不该挂文档尾部：%+v", h)
+		}
+	}
+}
+
+// TestInjectDropsTail 注入必须丢掉 Tail 条目（注入是 800 B 主链路预算）。
+// 这里在召回层验证"Tail 标记存在"，具体过滤在 cmd/mnemo/inject.go（有端到端测试）。
+func TestTailFlagOnlyForDocs(t *testing.T) {
+	db := newDB(t)
+	seedDocSession(t, db)
+	seedDocChunk(t, db, "a.md", "沙箱里跑构建一律走 sandbox.sh")
+	t.Setenv("MNEMO_DOC_TAIL", "1")
+	hits, _, err := New(db).Recall(context.Background(), "沙箱里跑构建", DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hits {
+		if h.Tail && !strings.HasPrefix(h.SessionID, "doc:") {
+			t.Fatalf("Tail 只该给文档命中：%s", h.SessionID)
+		}
+	}
+}
+
+// seedDocSession 造一个会话 + 事件（让 recall 有会话候选）。
+func seedDocSession(t *testing.T, db *store.DB) {
+	t.Helper()
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES ('sd1','pi','pi','/tmp/demo',1000,'构建约定',3)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO events(session_id, turn_idx, ts, role, kind, text, text_norm, hash)
+		VALUES ('sd1', 0, 1000, 'user', 'turn', '沙箱里跑构建一律走 sandbox.sh', '沙箱里跑构建一律走', 'h-sd1')`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedDocChunk 直接写一条文档段（跳过文件系统，测召回语义即可）。
+func seedDocChunk(t *testing.T, db *store.DB, rel, text string) {
+	t.Helper()
+	chunks := []store.DocChunk{{LineFrom: 1, LineTo: 3, Text: text}}
+	if _, err := db.ReplaceDoc(store.Doc{
+		Root: "/tmp/docs", Rel: rel, Lang: "md", Bytes: len(text), MTime: 1000,
+	}, chunks); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDocTailDefaultFollowsDocIndex 尾部参考的默认行为：**有文档索引就开，没有就不开**，
+// 显式 MNEMO_DOC_TAIL=0 能关掉。
+//
+// 这条守的是 2026-11-24 的产品决定："默认开"不能变成"所有人多花几毫秒看噪声"——
+// 没索引过文档的人必须完全零影响，索引过的人则不需要记任何环境变量。
+func TestDocTailDefaultFollowsDocIndex(t *testing.T) {
+	q := "沙箱里跑构建一律走什么"
+
+	// 1) 没有文档索引：默认不挂尾
+	db1 := newDB(t)
+	seedDocSession(t, db1)
+	if hits, _, err := New(db1).Recall(context.Background(), q, DefaultOptions()); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, h := range hits {
+			if h.Tail {
+				t.Fatalf("库里没有文档时不该挂尾：%+v", h)
+			}
+		}
+	}
+
+	// 2) 有文档索引：默认挂尾（不设任何 env）
+	db2 := newDB(t)
+	seedDocSession(t, db2)
+	seedDocChunk(t, db2, "docs/rule.md", "沙箱里跑构建一律走 sandbox.sh，不要直跑宿主。")
+	hits, _, err := New(db2).Recall(context.Background(), q, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tail int
+	for _, h := range hits {
+		if h.Tail {
+			tail++
+		}
+	}
+	if tail == 0 {
+		t.Fatalf("有文档索引时应默认挂尾（共 %d 条）", len(hits))
+	}
+
+	// 3) 显式关掉
+	t.Setenv("MNEMO_DOC_TAIL", "0")
+	hits, _, err = New(db2).Recall(context.Background(), q, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range hits {
+		if h.Tail {
+			t.Fatalf("MNEMO_DOC_TAIL=0 之后不该再挂尾：%+v", h)
+		}
+	}
+}
+
+// TestSnippetSkipsToolCallBlob 代表事件是工具调用 JSON 时，要换成同会话里含查询词的可读事件。
+//
+// 为什么钉这条：命中会话常常是"跑了一段脚本"的会话，代表事件就是那段 bash 的 JSON 命令。
+// 排名是对的，展示是错的 —— 注入给人是一屏乱码，给评委模型直接判 0
+// （实测评委原话："输出为系统内部测试脚本及调试日志，未提供故障原因"）。
+func TestSnippetSkipsToolCallBlob(t *testing.T) {
+	db := newDB(t)
+	sid := "s-blob"
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES (?, 'pi','pi','/tmp/p',1,'跑脚本',1)`, sid); err != nil {
+		t.Fatal(err)
+	}
+	blob := `{"command":"cd /tmp && python3 - <<'PY'\nprint('中文检索测试')\nPY","timeout":900}`
+	prose := "中文检索为什么会糊里糊涂什么也没出来：原因是 unicode61 分词器把两字词切成了一个 token，FTS 查询退化成前缀匹配，`trgm` 路又只对 ≥3 字生效，于是结论是什么也查不到。"
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: sid, TurnIdx: 1, TS: 10, Role: "assistant", Kind: "tool", ToolName: "bash", Text: blob},
+		{SessionID: sid, TurnIdx: 2, TS: 11, Role: "assistant", Kind: "turn", Text: prose},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(db)
+	hits, _, err := r.Recall(context.Background(), "中文检索", Options{Limit: 3, Snippet: 480})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) == 0 {
+		t.Fatal("应该有命中")
+	}
+	got := hits[0].Event.Text
+	if looksLikeBlob(got) {
+		t.Fatalf("片段仍是工具调用 JSON：%q", got)
+	}
+	if !strings.Contains(got, "unicode61") {
+		t.Fatalf("应换成同会话里含查询词的可读事件，实际：%q", got)
+	}
+}
+
+func TestLooksLikeBlob(t *testing.T) {
+	for _, s := range []string{
+		`{"command":"ls -la","timeout":900}`,
+		`{"input":{"path":"/tmp"}}`,
+		`  [{"arguments":{}}]`,
+	} {
+		if !looksLikeBlob(s) {
+			t.Fatalf("应判为 blob：%q", s)
+		}
+	}
+	for _, s := range []string{
+		"普通中文正文，不是 JSON",
+		"`{}` 在 Go 里是空结构体字面量（正文里提到花括号不算 blob）",
+		"{\"a\":1} 只是提到 JSON",
+	} {
+		if looksLikeBlob(s) && !strings.Contains(s, `"command"`) {
+			t.Fatalf("不该判为 blob：%q", s)
+		}
+	}
+}

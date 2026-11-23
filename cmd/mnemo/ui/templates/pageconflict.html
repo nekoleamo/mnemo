@@ -1,0 +1,28 @@
+{{define "content"}}
+{{with .Data}}
+<h1>{{.Heading}}</h1>
+<p>{{.Detail}}</p>
+
+{{if or .Add .Del}}
+<h2>差异（<span class="diff-add">+{{.Add}}</span> <span class="diff-del">−{{.Del}}</span>）</h2>
+<p class="muted">
+  <span class="diff-del">−</span> 现在的正文里有、你这次提交里没有；
+  <span class="diff-add">+</span> 你这次提交里有、现在的正文里没有。
+</p>
+<pre class="diff">{{range .Diff}}<span class="{{if eq .Op "+"}}diff-add{{else if eq .Op "-"}}diff-del{{else}}diff-same{{end}}">{{.Op}} {{.Text}}</span>
+{{end}}</pre>
+{{else}}
+<p class="empty">正文没冲突（问题/关键词/成员会话里有改动冲突），但版本号对不上，所以没有保存。</p>
+{{end}}
+
+<p class="actions">
+  <a href="{{.EditHref}}">基于当前版重新编辑</a>
+  · <a href="{{.ViewHref}}">看这一页现在的样子</a>
+  · <a class="muted" href="{{.Back}}">回列表</a>
+</p>
+<p class="muted">
+  不提供「强制覆盖」按钮：页正文是长期资产，把"丢数据的决定"做成一个按钮不合适。
+  确实要覆盖，就在编辑页把内容贴回去再保存（那时基线就是最新版了）。
+</p>
+{{end}}
+{{end}}

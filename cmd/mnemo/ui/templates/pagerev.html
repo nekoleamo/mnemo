@@ -1,0 +1,29 @@
+{{define "content"}}
+{{with .Data}}
+{{with .Page}}
+<h1>rev {{$.Data.Rev.Revision}} · #{{.ID}}</h1>
+<p class="muted">
+  {{.Question}} · 当前 rev {{.Revision}}
+  · 这一版：{{$.Data.Rev.Author}} · {{$.Data.Rev.When}} · {{$.Data.Rev.SizeText}}
+  · <a href="/pages/{{.ID}}/revisions">全部历史</a> · <a href="/pages/{{.ID}}">回这一页</a>
+</p>
+{{end}}
+
+<h2>与当前版的差异（<span class="diff-add">+{{.Add}}</span> <span class="diff-del">−{{.Del}}</span>）</h2>
+<p class="muted">
+  左边是 <span class="mono">{{.Side}}</span>（这一版），右边是当前版：
+  <span class="diff-del">−</span> 只在旧版里有，<span class="diff-add">+</span> 只在当前版里有。
+</p>
+{{if or .Add .Del}}
+<pre class="diff">{{range .Diff}}<span class="{{if eq .Op "+"}}diff-add{{else if eq .Op "-"}}diff-del{{else}}diff-same{{end}}">{{.Op}} {{.Text}}</span>
+{{end}}</pre>
+{{else}}
+<p class="empty">这一版与当前版完全一致。</p>
+{{end}}
+
+<h2>这一版正文</h2>
+<article class="ev"><pre>{{.Content}}</pre></article>
+
+<p class="muted"><a href="{{.Back}}">← 回历史列表</a></p>
+{{end}}
+{{end}}

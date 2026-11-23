@@ -1,0 +1,58 @@
+name: release
+
+# 打 tag（v0.1.0 这种）就出产物：多平台 tar.gz + SHA256SUMS，挂到 GitHub Release。
+# 产物由 scripts/package.sh 生成（本地跑同一条命令得到同样的字节），CI 只负责搬运。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # 建 release 需要
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # package.sh 用 git describe 取版本
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 打产物
+        run: |
+          chmod +x scripts/package.sh
+          ./scripts/package.sh "${GITHUB_REF_NAME}"
+
+      - name: 自检（产物里有二进制与校验和）
+        run: |
+          ver="${GITHUB_REF_NAME}"
+          ls -1sh "dist/${ver}"
+          tar tzf "dist/${ver}/mnemo_${ver}_linux_amd64.tar.gz" | head -5
+          unzip -l "dist/${ver}/mnemo_${ver}_windows_amd64.zip"
+          ( cd "dist/${ver}" && shasum -a 256 -c SHA256SUMS )
+
+      - name: 安装脚本自检（语法 + 不联网的静态路径）
+        run: |
+          sh -n dist/${{ github.ref_name }}/install.sh
+          sh dist/${{ github.ref_name }}/install.sh --help
+
+      - name: 分发清单（homebrew / scoop 模板渲染）
+        run: bash scripts/gen-packaging.sh "${GITHUB_REF_NAME}"
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/${{ github.ref_name }}/*.tar.gz
+            dist/${{ github.ref_name }}/*.zip
+            dist/${{ github.ref_name }}/SHA256SUMS
+            dist/${{ github.ref_name }}/install.sh
+            dist/${{ github.ref_name }}/install.ps1
+            dist/${{ github.ref_name }}/packaging/mnemo.rb
+            dist/${{ github.ref_name }}/packaging/mnemo.json

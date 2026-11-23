@@ -1,0 +1,64 @@
+{{define "content"}}
+{{with .Data}}
+<h1>总览</h1>
+<p class="muted">
+  库 <span class="mono">{{.DB}}</span> · schema v{{.Schema}} · 档位 <b>{{.Tier}}</b>{{if .TierOverridden}}（被 MNEMO_TIER 覆盖）{{end}}
+</p>
+
+<h2>数据量</h2>
+<table class="counts">
+  <tr>
+    <td><a href="/sessions"><b>{{.Counts.Sessions}}</b><br><span class="muted">会话</span></a></td>
+    <td><b>{{.Counts.Events}}</b><br><span class="muted">事件</span></td>
+    <td><a href="/notes"><b>{{.Counts.Notes}}</b><br><span class="muted">笔记</span></a>{{if .Counts.Pending}}<br><span class="warn">待定 {{.Counts.Pending}}</span>{{end}}</td>
+    <td><a href="/pages"><b>{{.Counts.Pages}}</b><br><span class="muted">页</span></a>{{if .Counts.PagesStale}}<br><span class="warn">stale {{.Counts.PagesStale}}</span>{{end}}</td>
+    <td><a href="/docs"><b>{{.Counts.Docs}}</b><br><span class="muted">文档</span></a><br><span class="muted">{{.Counts.DocChunks}} 段</span></td>
+    <td><b>{{.Counts.Vectors}}</b><br><span class="muted">向量</span></td>
+  </tr>
+</table>
+
+<h2>保鲜</h2>
+{{if .Maintenance.Status}}<p>{{.Maintenance.Status}}</p>{{else}}<p class="muted">（没有保鲜记录）</p>{{end}}
+{{if .Maintenance.LastNote}}<p class="muted">上次结果：<span class="mono">{{.Maintenance.LastNote}}</span></p>{{end}}
+<p class="muted">
+  开关 {{if .Maintenance.Enabled}}开{{else}}关{{end}} · 间隔 {{.Maintenance.IntervalS}} 秒
+  · <a href="/maintain/confirm">立即维护</a>
+  {{if .Maintenance.Due}}· <span class="warn">该跑了：{{.Maintenance.Reason}}</span>{{end}}
+</p>
+
+<h2>健康</h2>
+<p>
+  {{if .Health.Problems}}<span class="warn"><b>{{.Health.Problems}}</b> 个问题</span>{{else}}<b>0</b> 个问题{{end}}
+  · {{.Health.OK}} 项通过
+  <span class="muted">（与 mnemo doctor、config dump 同一批判断）</span>
+</p>
+{{if .Health.Problems}}
+<table class="checks">
+  {{range .Health.Checks}}{{if eq .Level "warn"}}
+  <tr class="warn"><td>{{.Marker}}</td><td>{{.Text}}</td></tr>
+  {{end}}{{end}}
+</table>
+{{end}}
+
+<p class="muted"><a href="/recall">召回调试台 →</a> 问一句，看每一路交了多少候选、为什么排成这样。</p>
+
+<h2>最近会话</h2>
+{{if .Recent}}
+<table>
+  <tr><th>id</th><th>时间</th><th>项目</th><th>标题</th><th>事件</th></tr>
+  {{range .Recent}}
+  <tr>
+    <td><a class="mono" href="/sessions/{{.ID}}">{{.Short}}</a></td>
+    <td class="muted">{{.When}}</td>
+    <td class="muted">{{.Project}}</td>
+    <td>{{.Title}}</td>
+    <td class="muted">{{.Events}}</td>
+  </tr>
+  {{end}}
+</table>
+<p class="muted"><a href="/sessions">看全部会话 →</a></p>
+{{else}}
+<p class="empty">库里还没有会话。先 <span class="mono">mnemo init</span> + <span class="mono">mnemo index</span>。</p>
+{{end}}
+{{end}}
+{{end}}

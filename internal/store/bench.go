@@ -1,0 +1,131 @@
+package store
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// BenchResult 一次评测的落库结果（每套集一行）。
+//
+// 为什么落库而不是只写文档：文档里的成绩会慢慢和机器现状脱钩 ——
+// 库重建过、通道删过、权重改过，而文档还留着旧数字。"体检时能对上"比"文档写得好"重要。
+type BenchResult struct {
+	Set        string  `json:"set"`
+	Kind       string  `json:"kind"` // 分类（needles/paraphrase/... 或 合计）
+	N          int     `json:"n"`
+	Hit1       int     `json:"hit1"`
+	Hit3       int     `json:"hit3"`
+	Hit8       int     `json:"hit8"`
+	MRR        float64 `json:"mrr"`
+	FP         int     `json:"fp"`
+	P50MS      int     `json:"p50_ms"`
+	P95MS      int     `json:"p95_ms"`
+	Tier       string  `json:"tier"`
+	Mode       string  `json:"mode,omitempty"`
+	SessionsAt int     `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
+	CreatedAt  int64   `json:"created_at"`
+}
+
+// SaveBenchResults 覆盖式写入"某套集 + 档位"的最新结果（同一 set 只留最近一次）。
+//
+// 只留最新：这些数字的用途是"体检时和现状对照"，不是历史档案 ——
+// 历史另存一行到 $MNEMO_HOME/trend/bench.jsonl（`AppendBenchTrend`，每次 --save 追加）。
+// 留全量会让 doctor 读得越来越慢，而那点历史只有趋势页要。
+func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessionsAt int) error {
+	tx, err := d.w.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM bench_results WHERE set_path = ? AND tier = ? AND COALESCE(mode,'') = ?`,
+		set, tier, mode); err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	for _, r := range rows {
+		if _, err := tx.Exec(`INSERT INTO bench_results
+			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// BenchTrend 一条历史趋势记录（每次 `bench eval --save` 追加一行）。
+//
+// 为什么单独一个文件而不是查 bench_results：那张表只留最新一次（doctor 要读得快），
+// 而"这一路是怎么走的"需要历史。文件是追加写、坏了就跳过的弱结构 —— 它是给界面画火花线用的，
+// 不是账本。
+type BenchTrend struct {
+	At       string  `json:"at"`   // 本地时间 "2006-01-02T15:04"
+	Set      string  `json:"set"`  // basename
+	Tier     string  `json:"tier"` // base / pro
+	Mode     string  `json:"mode,omitempty"`
+	Score    string  `json:"score"` // "hit1/hit3/hit8" 三元组
+	N        int     `json:"n"`
+	MRR      float64 `json:"mrr"`
+	Sessions int     `json:"sessions"`
+}
+
+// AppendBenchTrend 往 $MNEMO_HOME/trend/bench.jsonl 追加一行（O_APPEND，崩溃最多留半行）。
+func AppendBenchTrend(home string, t BenchTrend) error {
+	if home == "" {
+		return nil
+	}
+	dir := filepath.Join(home, "trend")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, err := json.Marshal(t)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "bench.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(append(b, '\n'))
+	return err
+}
+
+// LatestBenchResults 每套集的最新一行（按 set 聚合，含"合计"行）。
+func (d *DB) LatestBenchResults() ([]BenchResult, error) {
+	rows, err := d.r[0].Query(`SELECT set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms,
+		tier, COALESCE(mode,''), sessions_at, created_at
+		FROM bench_results ORDER BY set_path, tier, kind`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BenchResult
+	for rows.Next() {
+		var r BenchResult
+		if err := rows.Scan(&r.Set, &r.Kind, &r.N, &r.Hit1, &r.Hit3, &r.Hit8, &r.MRR, &r.FP,
+			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// BenchResultAge 某套集最近一次评测距今多久（毫秒）；没跑过返回 -1。
+//
+// 为什么按 set 单独问：`mnemo bench schedule --set X` 只关心 X 该不该重跑，
+// 而 LatestBenchResults 是"全部套集"的视图（doctor 用）。
+func (d *DB) BenchResultAge(set string) (int64, error) {
+	var at int64
+	err := d.r[0].QueryRow(`SELECT COALESCE(MAX(created_at),0) FROM bench_results WHERE set_path = ?1`, set).Scan(&at)
+	if err != nil {
+		return -1, err
+	}
+	if at == 0 {
+		return -1, nil
+	}
+	return NowMS() - at, nil
+}

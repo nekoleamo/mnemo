@@ -1,0 +1,51 @@
+{{define "content"}}
+{{with .Data}}
+<h1>文档</h1>
+
+<form class="filters" method="get" action="/docs">
+  <input type="text" name="root" value="{{.Root}}" placeholder="根目录（空 = 全部）" aria-label="根目录">
+  <button type="submit">筛选</button>
+  {{if .Root}}<a class="muted" href="/docs">清空</a>{{end}}
+</form>
+
+<p class="muted">
+  {{.Docs}} 个文件 · {{.Chunks}} 段 · {{.BytesText}} · 最后一次索引 {{.Updated}}
+  （增量由 <span class="mono">mnemo maintain</span> 按根目录整块重建）
+</p>
+
+{{if .Roots}}
+<h2>根目录</h2>
+<table>
+  <tr><th>根目录</th><th>文件</th><th>段</th></tr>
+  {{range .Roots}}
+  <tr>
+    <td class="mono"><a href="/docs?root={{.Root}}">{{.Root}}</a></td>
+    <td class="muted nw">{{.Docs}}</td>
+    <td class="muted nw">{{.Chunks}}</td>
+  </tr>
+  {{end}}
+</table>
+{{end}}
+
+{{if .Rows}}
+<h2>文件</h2>
+<table>
+  <tr><th>文件</th><th>语言</th><th>段</th><th>体积</th><th>修改</th></tr>
+  {{range .Rows}}
+  <tr>
+    <td class="mono ell" title="{{.Root}}/{{.Rel}}">{{.Rel}}</td>
+    <td class="muted nw">{{.Lang}}</td>
+    <td class="muted nw">{{.Chunks}}</td>
+    <td class="muted nw">{{.SizeText}}</td>
+    <td class="muted nw">{{.When}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">
+  没有索引到文档。登记目录：<span class="mono">mnemo doc index --root ~/Documents/notes</span>
+  （登记过的目录由 <span class="mono">mnemo maintain</span> 顺手增量索引）。
+</p>
+{{end}}
+{{end}}
+{{end}}

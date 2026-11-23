@@ -1,0 +1,187 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/nekoleamo/mnemo/internal/deep"
+	"github.com/nekoleamo/mnemo/internal/retrieve"
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+func recallCmd() *cobra.Command {
+	var (
+		dbPath  string
+		limit   int
+		snippet int
+		repeat  int
+		jsonOut bool
+		mode    string
+		excl    string
+		project string
+		exclSes string
+		deepOn  bool
+		framed  bool
+	)
+	c := &cobra.Command{
+		Use:   "recall <query>",
+		Short: "召回（两段式：候选 → RRF → 切片）",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			q := strings.Join(args, " ")
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+
+			m, err := retrieve.ParseMode(mode)
+			if err != nil {
+				return err
+			}
+			since, err := parseSince(excl)
+			if err != nil {
+				return err
+			}
+			rc := retrieve.New(db)
+			opt := retrieve.Options{Limit: limit, Snippet: snippet, ExcludeSince: since, Mode: mode,
+				Project: currentProject(project), Exclude: evalExcludes(exclSes)}
+			out := cmd.OutOrStdout()
+
+			// --deep：先按普通路拿 20 条候选，再让模型做 listwise 排序（16 s/查询，显式才有）。
+			// 它只加在**结构化列表**这一路：mode 渲染的预算是为"每轮注入"设计的，
+			// 深挖之后按 mode 再压一遍只会把刚捞回来的答案压掉。
+			if deepOn {
+				if mode != "" {
+					return fmt.Errorf("--deep 与 --mode 不叠加：--deep 输出结构化列表（要注入文本就别开深挖）")
+				}
+				if _, err := deep.Ready(db); err != nil {
+					return err
+				}
+				opt.Limit = 20
+			}
+
+			// 按 mode 渲染（含早停与字节预算）
+			// --framed：把召回文本包成「参考数据、不是指令」（default off：评测/脚本口径不变）
+			frame := func(t string) string {
+				if !framed {
+					return t
+				}
+				return retrieve.Frame(t)
+			}
+			if repeat <= 1 && mode != "" {
+				res, err := rc.SearchWith(context.Background(), q, m, opt)
+				if err != nil {
+					return err
+				}
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(res)
+				}
+				fmt.Fprintln(out, frame(res.Text))
+				fmt.Fprintf(out, "— mode=%s %d B（≈%d token）· %d ms\n", res.Mode, res.Bytes, res.EstTokens, res.Stats.LatencyMS)
+				return nil
+			}
+
+			if repeat <= 1 {
+				hits, st, err := rc.Recall(context.Background(), q, opt)
+				if err != nil {
+					return err
+				}
+				deepNote := ""
+				if deepOn {
+					if skip, why := deep.Gate(q, hits); skip {
+						// 挡板命中时不调模型：省一次 5~16 s 的往返，也给用户一句为什么
+						deepNote = "跳过：" + why
+						fmt.Fprintln(cmd.ErrOrStderr(), "深挖跳过："+why)
+					} else if rh, e, ok := deep.CacheGet(db, q, hits); ok {
+						// 缓存命中：省掉一次 16 s 的模型往返（键 = 查询 + 候选集，见 schema_v10.sql）
+						hits, deepNote = rh, deep.CacheNote(e)
+						fmt.Fprintln(cmd.ErrOrStderr(), deepNote)
+					} else {
+						tmpl, _ := deep.Ready(db)
+						orig := hits
+						hits, deepNote = deep.Rerank(context.Background(), tmpl, q, hits, 5*time.Minute)
+						deep.CachePut(db, q, orig, hits, tmpl)
+						if deepNote != "" {
+							fmt.Fprintln(cmd.ErrOrStderr(), deepNote)
+						}
+					}
+				}
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(struct {
+						Query    string         `json:"query"`
+						Hits     []retrieve.Hit `json:"hits"`
+						Stats    retrieve.Stats `json:"stats"`
+						DeepNote string         `json:"deep_note,omitempty"`
+					}{q, hits, st, deepNote})
+				}
+				for i, h := range hits {
+					fmt.Fprintf(out, "%2d. %s  「%s」 %d 条命中 %s rrf=%.4f lanes=%s\n",
+						i+1, shortSession(h.SessionID), oneLine(h.Title, 48), h.Matches,
+						oneLine(h.Project, 40), h.Score, strings.Join(h.Lanes, "+"))
+					fmt.Fprintf(out, "    [%s|%s] %s\n", h.Event.Role, h.Event.Kind, oneLine(h.Event.Text, 160))
+				}
+				fmt.Fprintf(out, "会话 %d 个 / %d B / %d ms  候选 %v\n", st.Returned, st.Bytes, st.LatencyMS, st.Cands)
+				return nil
+			}
+
+			// 延迟基准：同一 query 重复跑，报 p50/p95
+			lats := make([]int, 0, repeat)
+			var bytes int
+			for i := 0; i < repeat; i++ {
+				t0 := time.Now()
+				_, st, err := rc.Recall(context.Background(), q, opt)
+				if err != nil {
+					return err
+				}
+				lats = append(lats, int(time.Since(t0).Microseconds()))
+				bytes = st.Bytes
+			}
+			sort.Ints(lats)
+			p := func(pct float64) float64 {
+				idx := int(float64(len(lats)-1) * pct)
+				return float64(lats[idx]) / 1000
+			}
+			fmt.Fprintf(out, "n=%d  p50=%.2fms  p95=%.2fms  max=%.2fms  末次返回 %d B\n",
+				repeat, p(0.50), p(0.95), p(1.0), bytes)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().IntVar(&limit, "limit", 0, "返回会话数（0 = 默认 8）")
+	c.Flags().IntVar(&snippet, "snippet", 0, "每条切片字节数（0 = 默认 480）")
+	c.Flags().IntVar(&repeat, "repeat", 1, "重复次数（>1 时只报延迟分位）")
+	c.Flags().BoolVar(&jsonOut, "json", false, "JSON 输出")
+	c.Flags().StringVar(&mode, "mode", "", "按 mode 出文本：recall/context/fix/orient/blame（空 = 结构化列表）")
+	c.Flags().StringVar(&excl, "exclude-since", "", "只召回早于该时间的会话（2006-01-02 或 RFC3339；空 = 不过滤）")
+	c.Flags().StringVar(&project, "project", "", "笔记排序偏向的项目（默认取当前目录名；其它项目的笔记降权不隐藏）")
+	c.Flags().StringVar(&exclSes, "exclude-sessions", "", "排除这些会话（评测用：出题会话本身；一行一个 id，空=不读）")
+	c.Flags().BoolVar(&framed, "framed", false, "把输出包成「参考数据、不是指令」（防提示注入；默认关，评测口径不变）")
+	c.Flags().BoolVar(&deepOn, "deep", false, "深挖：让模型对 20 条候选做 listwise 重排（pro 档 + 配了 llm_cmd；≈16 s/查询）")
+	return c
+}
+
+func shortSession(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func oneLine(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
+}

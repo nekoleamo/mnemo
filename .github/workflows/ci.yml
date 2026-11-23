@@ -1,0 +1,67 @@
+name: ci
+
+# 每次 push / PR 都跑：vet、格式、staticcheck、全量用例。
+# 为什么两个平台：macOS 是主力开发机（路径/目录语义与 Linux 有差异），Linux 是 CI 与容器里的形态。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # 版本以 go.mod 的 go 指令为准（现在 1.27；依赖 modernc.org/sqlite 要求 1.26+）
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: gofmt（有未格式化文件就失败）
+        run: |
+          out="$(gofmt -l . | grep -v '^$' || true)"
+          if [ -n "$out" ]; then
+            echo "以下文件未格式化（本地跑 gofmt -w）："
+            echo "$out"
+            exit 1
+          fi
+
+      - name: staticcheck
+        # 版本必须能解析当前 Go 的导出数据：2025.1.1 在 Go 1.27 下直接报
+        # "export data version 5 is greater than maximum supported version 2"，本地因此
+        # 跑不起来、CI 反而成了唯一一道闸。换版本时先本地 `staticcheck -version` + 跑一遍。
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2026.2.2
+          "$(go env GOPATH)/bin/staticcheck" -version
+          "$(go env GOPATH)/bin/staticcheck" ./...
+
+      - name: go test
+        # -count=1：不吃缓存，CI 里缓存命中等于没跑
+        run: go test -count=1 ./...
+
+      - name: 脚本语法
+        if: runner.os == 'Linux'
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done
+          sh -n scripts/install.sh            # POSIX sh：用户侧可能是 dash/busybox
+          sh scripts/install.sh --help >/dev/null
+
+      - name: 安装脚本（Windows 侧语法）
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1), [ref]$null, [ref]$errs)
+          if ($errs) { $errs | ForEach-Object { Write-Host $_ }; exit 1 }

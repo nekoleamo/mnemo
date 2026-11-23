@@ -1,0 +1,280 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"path/filepath"
+	"time"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// benchFreshCheck 体检里的「评测成绩是否还对得上现状」。
+//
+// 为什么需要（P1 第 9 项）：全量评测集的数字长期只活在 docs/bench-*.md 里，而库会被重建、
+// 通道会被删、权重会被改 —— 文档还留着旧数字，后来人拿它当"现状"。落库之后可以直说：
+// 「最近一次是 3 天前跑的，那时 470 个会话，现在 482 个（+2.6%）」。
+//
+// 三条判定（与信噪比有关，不是拍脑袋）：
+//   - 没有成绩：info（不算问题 —— 大多数人没跑过评测）
+//   - 会话数变化 > gap：warn（语料变了，旧分数不再代表现状）
+//   - 超过 stale：warn（权重/通道改动不一定伴随会话数变化）
+func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
+	db *store.DB, total int, gap float64, stale time.Duration) {
+	scores, err := benchScores(db)
+	if err != nil || len(scores) == 0 {
+		fmt.Fprintf(out, "· 评测成绩：库里没有落库记录（跑一次 mnemo bench eval --save 就能被体检对上）\n")
+		return
+	}
+	now := time.Now().UnixMilli()
+	for _, sc := range scores {
+		score := sc.Line()
+		level, note := sc.Stale(total, gap, stale, now)
+		switch level {
+		case "gap":
+			warn("评测成绩可能过期：%s —— %s", score, note)
+		case "age":
+			warn("评测成绩过期：%s —— %s", score, note)
+		default:
+			ok("评测成绩：%s（%s）", score, note)
+		}
+	}
+}
+
+// benchScore 一条「某套集 + 某档位」的最新成绩（只看"合计"行，分类行是它的拆分）。
+//
+// 为什么抽成类型而不是直接写在 benchFreshCheck 里：界面（/trend）要显示同一批判定，
+// 口径分两处写就迟早出现"体检说过期、页面上还是绿的"。
+type benchScore struct {
+	Set        string            `json:"set"`
+	Tier       string            `json:"tier"`
+	Tot        store.BenchResult `json:"total"`
+	CreatedAt  int64             `json:"created_at"`
+	SessionsAt int               `json:"sessions_at"`
+}
+
+// Name 显示名：needles-950.jsonl[pro]（集合名取 basename，现场跑临时集也能看懂）。
+func (b benchScore) Name() string {
+	n := filepath.Base(b.Set)
+	if b.Tier != "" {
+		n += "[" + b.Tier + "]"
+	}
+	return n
+}
+
+// Line 一行成绩的紧凑写法：needles-950.jsonl[base] 655/660/660（n=707, 11/51 ms）。
+func (b benchScore) Line() string {
+	return fmt.Sprintf("%s %d/%d/%d（n=%d, %d/%d ms）", b.Name(),
+		b.Tot.Hit1, b.Tot.Hit3, b.Tot.Hit8, b.Tot.N, b.Tot.P50MS, b.Tot.P95MS)
+}
+
+// Stale 这条成绩"还代表不代表现状"。返回等级与人话：
+//
+//	"gap" —— 语料变了（会话数涨超 gap），旧分数不再代表现状
+//	"age" —— 太旧了（权重/通道改动不一定伴随会话数变化）
+//	""    —— 还行，返回一句"X 前跑的，当时 N 个会话"
+//
+// 两个阈值都由调用方给（doctor 的 derivedGap / derivedStaleHours），
+// 这样界面和体检用的是同一套数字，不用在两处各写一遍。
+func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now int64) (string, string) {
+	age := time.Duration(now-b.CreatedAt) * time.Millisecond
+	if total > 0 && b.SessionsAt > 0 {
+		pct := float64(total-b.SessionsAt) / float64(b.SessionsAt) * 100
+		if pct/100 > gap {
+			return "gap", fmt.Sprintf("跑的时候 %d 个会话，现在 %d 个（%+.1f%%），重跑：mnemo bench eval --set %s --save",
+				b.SessionsAt, total, pct, b.Set)
+		}
+	}
+	if age > staleFor {
+		return "age", fmt.Sprintf("%s前跑的，重跑：mnemo bench eval --set %s --save", humanAge(age), b.Set)
+	}
+	return "", fmt.Sprintf("%s前跑的，当时 %d 个会话", humanAge(age), b.SessionsAt)
+}
+
+// benchScores 按 set + 档位聚合最新成绩（每组只取"合计"行，顺序跟着 LatestBenchResults）。
+//
+// 为什么要按档位分：同一套集可以有 base 与 pro 两份成绩（两档各跑一次），
+// 以前只按 set 聚合 → 后写入的那份把另一份盖掉，体检里永远只看到一个档位。
+func benchScores(db *store.DB) ([]benchScore, error) {
+	res, err := db.LatestBenchResults()
+	if err != nil {
+		return nil, err
+	}
+	idx := map[string]int{}
+	var out []benchScore
+	for _, r := range res {
+		k := r.Set + "\x00" + r.Tier
+		i, seen := idx[k]
+		if !seen {
+			i = len(out)
+			idx[k] = i
+			out = append(out, benchScore{Set: r.Set, Tier: r.Tier})
+		}
+		b := &out[i]
+		if r.Kind == "合计" {
+			b.Tot = r
+		}
+		if r.CreatedAt > b.CreatedAt {
+			b.CreatedAt = r.CreatedAt
+		}
+		if r.SessionsAt > 0 {
+			b.SessionsAt = r.SessionsAt
+		}
+	}
+	// 没有"合计"行的组（写库时被打断）不显示：一个没有合计的成绩只会让人误读
+	kept := out[:0]
+	for _, b := range out {
+		if b.Tot.N > 0 {
+			kept = append(kept, b)
+		}
+	}
+	return kept, nil
+}
+
+// injectFreshCheck 体检里的「注入质量有没有在变差」。
+//
+// 为什么要单独一条（§P1）：注入是每轮都付的成本，但它的质量长期零测量 ——
+// 召回有 needles/复述/评委分，注入连一个数都没有，改卡摘要/笔记优先/字节裁剪全靠手感。
+// 现在 bench inject --save 会落一条快照，这里报「现在多少 + 比同套集上次好还是差」。
+//
+// 判定（只在**同一套集**之间比，换集不谈趋势）：
+//   - 没记录：info（不算问题，大多数人没跑过）
+//   - 事实命中率比上次低 ≥ 5 个百分点：warn（注入变差了，最值得抓的回归）
+//   - 会话命中率掉了：warn（期望会话根本没进注入块）
+func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB) {
+	hist, err := db.InjectHistory()
+	if err != nil || len(hist) == 0 {
+		fmt.Fprintf(out, "· 注入基线：库里没有记录（跑一次 mnemo bench inject --save 就能被体检对上）\n")
+		return
+	}
+	// **每套集×档位各报一行**（最新那次）：周跑会同时写 base/pro（数值差很远，混着比就是假趋势），
+	// 只报"最后一条"还会让另一套在体检里彻底消失（而它恰恰是趋势断点）。
+	keyOf := func(r store.InjectRecord) string {
+		k := r.Set
+		if r.Tier != "" {
+			k += "|" + r.Tier
+		}
+		return k
+	}
+	order := []string{}
+	lastOf := map[string]int{}
+	for i, r := range hist {
+		k := keyOf(r)
+		if _, seen := lastOf[k]; !seen {
+			order = append(order, k)
+		}
+		lastOf[k] = i
+	}
+	for _, key := range order {
+		i := lastOf[key]
+		last := hist[i]
+		name := filepath.Base(last.Set)
+		if last.Tier != "" {
+			name += "[" + last.Tier + "]"
+		} else {
+			name += "[档位未知]" // 单档时代的老记录：只报数，不拿来跟分档的新记录比
+		}
+		line := fmt.Sprintf("注入基线（%s）：会话命中 %s · 事实命中 %s · %.0f B / %.1f 条（%s前跑的）",
+			name,
+			countPct(last.SessionHit, last.SessionN), countPct(last.FactHit, last.FactN),
+			float64(last.AvgBytes), last.AvgItems,
+			humanAge(time.Duration(time.Now().UnixMilli()-last.CreatedAt)*time.Millisecond))
+		if last.Runs > 1 {
+			line += fmt.Sprintf("（%d 次中位）", last.Runs)
+		}
+		var prev *store.InjectRecord
+		for j := i - 1; j >= 0; j-- {
+			// **只跟同档位比**：base 与 pro 的注入数值差一截（32/60 vs 43/60），
+			// 混着比就是必报警的假趋势。档位未知的老记录也单独一组。
+			if hist[j].Set != last.Set || hist[j].Tier != last.Tier {
+				continue
+			}
+			prev = &hist[j]
+			break
+		}
+		if prev == nil {
+			ok("%s（首次记录，没有对比）", line)
+			continue
+		}
+		// 分母变了就先说清口径：摘掉 label_issue、改评测集、换排除表之后，
+		// "会话命中少 11 条"是分母变化，不是退化 —— 按条数比会天天报假警
+		// （2026-11-28 清完口径第一次跑就撞上：needles 660 → 643，doctor 报"少 11 条"）。
+		if prev.SessionN != last.SessionN || prev.FactN != last.FactN {
+			ok("%s —— 分母变了（会话 %d→%d · 事实 %d→%d），比率 %s → %s（不可按条数比）",
+				line, prev.SessionN, last.SessionN, prev.FactN, last.FactN,
+				countPct(prev.SessionHit, prev.SessionN), countPct(last.SessionHit, last.SessionN))
+			continue
+		}
+		// 噪声带宽（§68）：这套度量本身会抖 —— pro 档走向量路，向量超时（默认 300 ms）会让
+		// 个别查询静默降级，同一份库同一份代码实测 43/60 与 41/60 都出现过。
+		// 所以单条差异不当回归：两个指标都按**条数**算带宽，单次快照容忍 ±2 条，
+		// 双方都是多次取中位的才收紧到 ±1。
+		noise := 2
+		if last.Runs > 1 && prev.Runs > 1 {
+			noise = 1
+		}
+		if prev.FactN > 0 && last.FactN > 0 && prev.FactHit-last.FactHit > noise {
+			delta := float64(last.FactHit)/float64(last.FactN)*100 - float64(prev.FactHit)/float64(prev.FactN)*100
+			warn("%s —— 事实命中比上次低 %.0f 个百分点（%d 条；上次 %s）", line, -delta,
+				prev.FactHit-last.FactHit, countPct(prev.FactHit, prev.FactN))
+			continue
+		}
+		if prev.SessionN > 0 && last.SessionN > 0 && prev.SessionHit-last.SessionHit > noise {
+			warn("%s —— 会话命中比上次少 %d 条（上次 %s）", line, prev.SessionHit-last.SessionHit,
+				countPct(prev.SessionHit, prev.SessionN))
+			continue
+		}
+		ok("%s", line)
+	}
+}
+
+// countPct "7/10（70%）"；分母 0 时给 "-"（评测集没带这个字段）。
+func countPct(a, b int) string {
+	if b == 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%d/%d（%.0f%%）", a, b, float64(a)/float64(b)*100)
+}
+
+// dbSizeCheck 体检里的「库该不该压实」。
+//
+// 为什么要有这条：召回除外的第二大成本是磁盘，而 SQLite 的 DELETE（forget --hard、
+// 派生层重建、doc 重索引）只把页丢进 freelist，**文件不会缩**。项目里从来没有一条
+// 提示告诉用户"该 vacuum 了"，于是库只涨不缩（本机 1.0 GB、trgm 324 MB）。
+//
+// 判据只认"能回收的比例"：freelist 占 page_count 的 10% 以上才提示（低于这个数
+// 跑 VACUUM 是白折腾：1 GB 库要重写一遍，几十秒到几分钟）。
+func dbSizeCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB) {
+	var freelist, pages, pageSize int64
+	if err := db.R().QueryRow(`PRAGMA freelist_count`).Scan(&freelist); err != nil {
+		return // 拿不到就当没这项检查，别在体检里造假问题
+	}
+	if err := db.R().QueryRow(`PRAGMA page_count`).Scan(&pages); err != nil || pages == 0 {
+		return
+	}
+	if err := db.R().QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil || pageSize == 0 {
+		return
+	}
+	size := float64(pages) * float64(pageSize)
+	reclaim := float64(freelist) / float64(pages)
+	if reclaim > 0.10 {
+		warn("库 %.1f GB，其中约 %.0f%% 是可回收空洞（已删数据不缩文件）→ mnemo db compact --vacuum（大库要几十秒，先备份）",
+			size/(1<<30), reclaim*100)
+		return
+	}
+	ok("库 %.1f GB（可回收空洞 %.0f%%，无需压实）", size/(1<<30), reclaim*100)
+	// 外置正文：召回不读（用 events.text 的 2 KB 前缀），只有 `mnemo blob` 会读 ——
+	// 但它能占库 1/7（本机 81 MB / 26.5k 行，30 天前的占 75%）。压缩等级已无油水
+	//（default 41% / better 41% / best 39%），唯一杠杆是按龄裁剪，所以只给提示不动数据。
+	if st, err := db.BlobStatsOf(time.Now().AddDate(0, 0, -30).UnixMilli()); err == nil && st.Bytes > 0 {
+		share := float64(st.Bytes) / size
+		// ⚠ 这一项**不建议动**：裁 blob 是有损的（删掉老事件的完整原文），本项目口径是
+		// "只在保证质量的前提下压缩" —— 所以这里只报事实，既不报警也不怂恿。
+		// 无损手段都量过：去重只省 1%、zstd best 只从 41% 降到 39%。
+		if st.Rows > 0 {
+			fmt.Fprintf(out, "· 外置正文 %d 行 / %.0f MB（占库 %.0f%%，30 天前的 %.0f MB）：召回不读，只服务 mnemo blob；\n"+
+				"  无损压缩已无空间（去重 1%% / zstd best 39%%），裁老的是**有损**操作，默认不做（要用：mnemo db prune --blobs-older 30 --dry）\n",
+				st.Rows, float64(st.Bytes)/(1<<20), share*100, float64(st.OldBytes)/(1<<20))
+		}
+	}
+}

@@ -1,0 +1,37 @@
+# Claude Code（~/.claude/projects/**/*.jsonl）
+#
+# 记录形状：扁平记录，{"type":"user"|"assistant","sessionId","cwd","timestamp",
+# "message":{"role","content"}}；user 行的 content 里可能夹着 tool_result 分片，
+# assistant 行里是 text / tool_use 分片。
+id: claude
+label: Claude Code
+kind: jsonl
+root: ~/.claude/projects
+env: MNEMO_CLAUDE_ROOT
+suffix: .jsonl
+
+session:
+  id: [sessionId]
+  started_at: [timestamp]
+  cwd: [cwd]
+  filename_id: '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+
+ts: [timestamp]
+ended_at: max
+key: [type]
+path_keys: [file_path, path, filePath, notebook_path]
+
+cases:
+  user:
+    from: message.content
+    parts:
+      # 工具结果分片属于上一轮（先于正文产出，且不 ++turn）
+      tool_result: {role: tool, kind: tool_result, text: [content]}
+      text: {role: user, kind: turn, text: [text], turn: true, group: true, order: end}
+    string_emit: {role: user, kind: turn, text: [message.content], turn: true}
+  assistant:
+    from: message.content
+    parts:
+      text: {role: assistant, kind: turn, text: [text]}
+      tool_use: {role: assistant, kind: tool_call, text: [input], tool: [name], args: [input], json: true}
+    string_emit: {role: assistant, kind: turn, text: [message.content]}

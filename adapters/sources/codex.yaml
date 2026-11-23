@@ -1,0 +1,52 @@
+# Codex CLI（~/.codex/sessions/**/*.jsonl）
+#
+# 格式来源：openai/codex 的 rollout 写入端（codex-rs/history/src/rollout_payload.rs），
+# 不是猜的。每行是 {"timestamp","type","payload"}：
+#   {"type":"session_meta","payload":{"session_id","id","timestamp","cwd"}}
+#   {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"…"}]}}
+#   {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"…"}]}}
+#   {"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{…}","call_id":"…"}}
+#   {"type":"response_item","payload":{"type":"function_call_output","call_id":"…","output":"…"}}
+# 其余 type（turn_context / world_state / event_msg / compacted / reasoning）不产出事件。
+#
+# 为什么忽略 event_msg：现行 rollout 会把每一轮同时写进 response_item 与 event_msg，
+# 两边都读会双份。event_msg 只在「老会话完全没有 response_item」时才有独有内容——
+# 这种会话会采不到正文（已知缺口，宁可少采也不重复记）。
+id: codex
+label: Codex CLI
+kind: jsonl
+root: ${CODEX_HOME:-~/.codex}/sessions
+env: MNEMO_CODEX_ROOT
+suffix: .jsonl
+
+session:
+  require: {type: session_meta}
+  id: [payload.session_id, payload.id]
+  started_at: [payload.timestamp, timestamp]
+  cwd: [payload.cwd]
+  # 文件名形如 rollout-2026-10-15T11-41-45-<uuid>.jsonl
+  filename_id: '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+
+ts: [timestamp]
+ended_at: max
+only_types: [response_item]
+key: [payload.role, payload.type]
+path_keys: [path, file_path, filePath]
+
+cases:
+  user:
+    turn: true
+    emit: {role: user, kind: turn, text: [payload.content, payload.message]}
+  assistant:
+    emit: {role: assistant, kind: turn, text: [payload.content, payload.message]}
+  function_call:
+    emit: {role: assistant, kind: tool_call, text: [payload.arguments], tool: [payload.name], args: [payload.arguments]}
+  custom_tool_call:
+    emit: {role: assistant, kind: tool_call, text: [payload.input], tool: [payload.name], args: [payload.input]}
+  function_call_output:
+    emit: {role: tool, kind: tool_result, text: [payload.output], tool: [payload.name]}
+  # 老版本 Codex 用它代替 function_call（action 里是 {type:exec,command:[...]}）
+  local_shell_call:
+    emit: {role: assistant, kind: tool_call, text: [payload.action], args: [payload.action]}
+  custom_tool_call_output:
+    emit: {role: tool, kind: tool_result, text: [payload.output], tool: [payload.name]}

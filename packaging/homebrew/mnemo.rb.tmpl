@@ -1,0 +1,48 @@
+# mnemo 的 Homebrew formula 模板（由 scripts/gen-packaging.sh 渲染，别直接手改）。
+#
+# 落点二选一：
+#   A. 自建 tap（推荐先走这条）：nekoleamo/homebrew-tap 仓库里放 Formula/mnemo.rb
+#      用户：brew install nekoleamo/tap/mnemo
+#   B. 进 homebrew-core：需要 ≥75 star、≥30 天、无下载二进制硬依赖等硬门槛，晚点再说
+#
+# 渲染占位（实际替换见 scripts/gen-packaging.sh）：版本号与四个平台的 sha256。占位符故意不在本注
+# 释里重复写 —— 写了也会被 sed 替换掉，读的人反而看不到占位符本来叫什么。
+class Mnemo < Formula
+  desc "Local-first memory layer for coding agents (single SQLite file, zero model at runtime)"
+  homepage "https://github.com/nekoleamo/mnemo"
+  version "@@VERSION@@"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/nekoleamo/mnemo/releases/download/v#{version}/mnemo_v#{version}_darwin_arm64.tar.gz"
+      sha256 "@@SHA_DARWIN_ARM64@@"
+    end
+    on_intel do
+      url "https://github.com/nekoleamo/mnemo/releases/download/v#{version}/mnemo_v#{version}_darwin_amd64.tar.gz"
+      sha256 "@@SHA_DARWIN_AMD64@@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/nekoleamo/mnemo/releases/download/v#{version}/mnemo_v#{version}_linux_arm64.tar.gz"
+      sha256 "@@SHA_LINUX_ARM64@@"
+    end
+    on_intel do
+      url "https://github.com/nekoleamo/mnemo/releases/download/v#{version}/mnemo_v#{version}_linux_amd64.tar.gz"
+      sha256 "@@SHA_LINUX_AMD64@@"
+    end
+  end
+
+  def install
+    # 产物里的目录名带版本与平台（mnemo_vX.Y.Z_darwin_arm64/mnemo），所以不写死路径
+    bin.install Dir["*/mnemo"].first
+    # 安装脚本一起给出去：brew 装的人在离线/内网里仍能用同一套入口
+    pkgshare.install "install.sh", "install.ps1" if Dir["install.sh"].any?
+  end
+
+  test do
+    assert_match "mnemo", shell_output("#{bin}/mnemo version")
+  end
+end

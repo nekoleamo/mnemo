@@ -1,0 +1,50 @@
+name: en-coding
+apiVersion: 1
+description: English coding-agent sessions (English issues, PR discussion, commit summaries)
+language: en
+
+extract:
+  markers:
+    - weight: 1.0
+      kind: gotcha
+      words: [root cause, because, caused by]
+    - weight: 0.9
+      kind: convention
+      words: [lesson, never, always, must, do not, avoid]
+    - weight: 0.8
+      kind: decision
+      words: [fixed, resolved, confirmed]
+    - weight: 0.8
+      kind: decision
+      words: [decided, conclusion, settled on, switched to]
+    - weight: 0.7
+      kind: gotcha
+      words: [gotcha, pitfall, trap, watch out]
+    - weight: 0.6
+      kind: convention
+      words: [by default, convention, standard, policy]
+    - weight: 0.4
+      kind: todo
+      words: [todo, later, not done yet]
+  # `?` 是 YAML 语法字符，必须加引号
+  negatives:
+    - "?"
+    - should we
+    - can we
+    - shall i
+    - let me
+    - "i'll"
+    - i will
+    - next i
+  pronouns: [it, this, that, these, those, they]
+  kinds: [decision, gotcha, convention, fact, todo, rejected]
+
+needles:
+  templates: [path, error, cmd, title, nohit]
+
+docs:
+  extensions: [.md, .go, .py, .ts, .js, .rs, .java, .yaml, .yml, .json, .toml, .sh]
+
+synth:
+  minTokens: 6
+  minWords: 2

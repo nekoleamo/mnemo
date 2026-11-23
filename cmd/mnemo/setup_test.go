@@ -1,0 +1,242 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// TestMergeMCPConfig MCP 配置合并的四种情形：新建 / 已有别家条目 / 幂等 / 坏 JSON 不动。
+func TestMergeMCPConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg := harnessConfig{Label: "t", Path: filepath.Join(dir, "mcp-adapter.json")}
+
+	// 1) 文件不存在 → 新建
+	res := mergeMCPConfig(cfg, "/usr/local/bin/mnemo", "/x/mnemo.db", false)
+	if res.Err != nil || !res.Changed {
+		t.Fatalf("应新建：%+v", res)
+	}
+	var got struct {
+		MCPServers map[string]struct {
+			Command string   `json:"command"`
+			Args    []string `json:"args"`
+		} `json:"mcpServers"`
+	}
+	raw, _ := os.ReadFile(cfg.Path)
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("写出来的不是合法 JSON: %v\n%s", err, raw)
+	}
+	if s := got.MCPServers["mnemo"]; s.Command != "/usr/local/bin/mnemo" ||
+		strings.Join(s.Args, " ") != "mcp --db /x/mnemo.db" {
+		t.Fatalf("条目内容不对：%+v", s)
+	}
+
+	// 2) 再跑一次 → 幂等（不改、不写备份）
+	before, _ := os.ReadFile(cfg.Path)
+	res = mergeMCPConfig(cfg, "/usr/local/bin/mnemo", "/x/mnemo.db", false)
+	if res.Err != nil || res.Changed {
+		t.Fatalf("同样的配置不该重写：%+v", res)
+	}
+	if after, _ := os.ReadFile(cfg.Path); string(after) != string(before) {
+		t.Fatal("幂等失败：文件内容变了")
+	}
+
+	// 3) 已有别家条目 + 库路径变了 → 只改 mnemo，别家不能丢
+	if err := os.WriteFile(cfg.Path, []byte(`{"mcpServers":{"dbx":{"command":"dbx-mcp"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = mergeMCPConfig(cfg, "/usr/local/bin/mnemo", "/y/mnemo.db", false)
+	if res.Err != nil || !res.Changed {
+		t.Fatalf("应更新：%+v", res)
+	}
+	if res.Backup == "" {
+		t.Fatal("改文件前必须备份")
+	}
+	if _, err := os.Stat(res.Backup); err != nil {
+		t.Fatalf("备份文件不在：%v", err)
+	}
+	raw, _ = os.ReadFile(cfg.Path)
+	got = struct {
+		MCPServers map[string]struct {
+			Command string   `json:"command"`
+			Args    []string `json:"args"`
+		} `json:"mcpServers"`
+	}{}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.MCPServers["dbx"]; !ok {
+		t.Fatalf("别家条目被删了：%s", raw)
+	}
+	if strings.Join(got.MCPServers["mnemo"].Args, " ") != "mcp --db /y/mnemo.db" {
+		t.Fatalf("mnemo 条目没更新：%s", raw)
+	}
+
+	// 4) 坏 JSON：一个字节都不动
+	broken := []byte(`{"mcpServers": {`)
+	if err := os.WriteFile(cfg.Path, broken, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res = mergeMCPConfig(cfg, "/usr/local/bin/mnemo", "/z/mnemo.db", false)
+	if res.Err == nil || res.Changed {
+		t.Fatalf("坏 JSON 应该报错且不改：%+v", res)
+	}
+	if after, _ := os.ReadFile(cfg.Path); string(after) != string(broken) {
+		t.Fatal("坏 JSON 文件被改动了")
+	}
+}
+
+// TestSetupCommand 一条命令装好：登记源 → 首索引 → 写 MCP → 报告；重复跑幂等。
+func TestSetupCommand(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_AUTODETECT", "1")
+
+	sessDir := filepath.Join(home, ".pi", "agent", "sessions", "--tmp-proj--")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sess := filepath.Join(sessDir, "2026-09-01T00-00-00-000Z_01cli0000-aaaa-bbbb-cccc-dddddddddddd.jsonl")
+	if err := os.WriteFile(sess, []byte(cliFixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(home, "db", "mnemo.db")
+
+	out, err := runCLI(t, "setup", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("setup: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "登记采集源：pi") || !strings.Contains(out, "会话 1") {
+		t.Fatalf("setup 输出不对：\n%s", out)
+	}
+	cfgPath := filepath.Join(home, ".pi", "agent", "mcp-adapter.json")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("MCP 配置没写：%v", err)
+	}
+	if !strings.Contains(string(raw), `"mnemo"`) || !strings.Contains(string(raw), dbPath) {
+		t.Fatalf("MCP 配置内容不对：\n%s", raw)
+	}
+
+	// 第二次：源已登记、配置没变 → 不重复写
+	out, err = runCLI(t, "setup", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("setup2: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "登记采集源：") {
+		t.Fatalf("重复 setup 不该重复登记源：\n%s", out)
+	}
+	if !strings.Contains(out, "已有 mnemo 条目，未改") {
+		t.Fatalf("重复 setup 不该重写 MCP 配置：\n%s", out)
+	}
+	// 已登记的源也不能丢
+	if !strings.Contains(out, "会话 1") {
+		t.Fatalf("第二次 setup 后会话数不该变：\n%s", out)
+	}
+}
+
+// TestSetupNoMCP --no-mcp 时一个配置文件都不碰。
+func TestSetupNoMCP(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_AUTODETECT", "1")
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(home, "db", "mnemo.db")
+	out, err := runCLI(t, "setup", "--db", dbPath, "--no-mcp")
+	if err != nil {
+		t.Fatalf("setup: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "mcp-adapter.json")); !os.IsNotExist(err) {
+		t.Fatalf("--no-mcp 不该写配置：%v", err)
+	}
+}
+
+// TestSetupProEmbeddingFlags pro 档的 embedding 目标必须能由 setup 一条命令配完。
+//
+// 2026-11-28 修的两件事：
+//  1. setup 的 Long 示例写着 --embed-url / --embed-model，但只有 init 有这两个 flag ——
+//     照抄文档直接 `unknown flag`；
+//  2. `setup --tier pro` 只写一行 meta 就结束，pro 档真正依赖的 embedding 目标一字不提
+//     （默认指向本机 18201 + Qwen3-Embedding-0.6B，本机没这个服务就静默退化成 base）。
+func TestSetupProEmbeddingFlags(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_AUTODETECT", "0")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	dbPath := filepath.Join(home, "db", "mnemo.db")
+
+	// 1) 显式配线上：flag 可用、写进 meta、输出里能看到
+	out, err := runCLI(t, "setup", "--db", dbPath, "--no-mcp", "--no-hook",
+		"--tier", "pro", "--embed-url", "https://api.example.com/v1", "--embed-model", "bge-m3")
+	if err != nil {
+		t.Fatalf("setup --embed-url 不该失败（曾报 unknown flag）：%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "embedding：线上 https://api.example.com/v1 · bge-m3") {
+		t.Fatalf("输出里应回显 embedding 目标：\n%s", out)
+	}
+	if !strings.Contains(out, "key **未设置**") {
+		t.Fatalf("线上服务缺 key 要提示：\n%s", out)
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if v, _ := db.MetaGet("embed_url"); v != "https://api.example.com/v1" {
+		t.Fatalf("embed_url 没写进 meta：%q", v)
+	}
+	if v, _ := db.MetaGet("embed_model"); v != "bge-m3" {
+		t.Fatalf("embed_model 没写进 meta：%q", v)
+	}
+	if v, _ := db.MetaGet("tier"); v != "pro" {
+		t.Fatalf("tier 没写进 meta：%q", v)
+	}
+
+	// 2) 只切档、不配目标：必须把"默认指向谁"和"下一步"说出来，而不是静默
+	home2 := t.TempDir()
+	t.Setenv("HOME", home2)
+	dbPath2 := filepath.Join(home2, "db", "mnemo.db")
+	out, err = runCLI(t, "setup", "--db", dbPath2, "--no-mcp", "--no-hook", "--tier", "pro")
+	if err != nil {
+		t.Fatalf("setup --tier pro: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "还没配（没有内置默认值）") || !strings.Contains(out, "mnemo model set embed_url") {
+		t.Fatalf("没配目标时要明说没有默认值并给出改法：\n%s", out)
+	}
+	if !strings.Contains(out, "mnemo vector build") {
+		t.Fatalf("要给出建向量的下一步：\n%s", out)
+	}
+}
+
+// TestDoctorWarnsProEmbeddingUnreachable pro 档但服务连不通 = 召回静默退化，doctor 必须报。
+func TestDoctorWarnsProEmbeddingUnreachable(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_AUTODETECT", "0")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	dbPath, _ := fixtureDB(t)
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{"tier": "pro", "embed_url": "http://127.0.0.1:1/v1", "embed_model": "m"} {
+		if err := db.MetaSet(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	if !strings.Contains(out, "pro 档 embedding 不可用") {
+		t.Fatalf("pro 档连不通 embedding 要报警：\n%s", out)
+	}
+}

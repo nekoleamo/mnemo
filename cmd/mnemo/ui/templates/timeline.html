@@ -1,0 +1,39 @@
+{{define "content"}}
+{{with .Data}}
+<h1>时间线</h1>
+
+<form class="filters" method="get" action="/timeline">
+  <select name="since" aria-label="区间">
+    {{range .SinceChoices}}<option value="{{.}}"{{if eq . $.Data.SinceChoice}} selected{{end}}>{{.}}</option>{{end}}
+  </select>
+  <input type="text" name="project" value="{{.Project}}" placeholder="项目（子串）" aria-label="项目">
+  <input type="number" name="per" value="{{.Per}}" min="1" max="200" style="width:5em" aria-label="每类条数">
+  <button type="submit">看</button>
+  {{if .Project}}<a class="muted" href="/timeline">清空</a>{{end}}
+</form>
+
+<p class="muted">
+  {{.Since}} → {{.Until}} · {{.Total}} 条（笔记 / 会话 / 页各最多 {{.Per}} 条）
+  {{if .Note}}<br><span class="warn">{{.Note}}</span>{{end}}
+</p>
+
+{{range .Days}}
+<h2>{{.Day}}
+  <span class="muted" style="font-weight:normal;font-size:.85em">
+    {{with .Count}}笔记 {{index . "note"}} · 会话 {{index . "session"}} · 页 {{index . "page"}}{{end}}
+  </span>
+</h2>
+<table>
+  {{range .Rows}}
+  <tr data-row data-id="{{.ID}}">
+    <td class="muted nw">{{.At}}</td>
+    <td class="nw">{{.Label}}</td>
+    <td class="clip">{{if .Href}}<a href="{{.Href}}">{{.Title}}</a>{{else}}{{.Title}}{{end}}</td>
+    <td class="muted nw">{{.Meta}}</td>
+    <td class="muted nw">{{.Project}}</td>
+  </tr>
+  {{end}}
+</table>
+{{end}}
+{{end}}
+{{end}}

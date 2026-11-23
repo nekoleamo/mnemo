@@ -1,0 +1,83 @@
+{{define "content"}}
+{{with .Data}}
+{{$kind := .Kind}}{{$state := .State}}
+<h1>笔记</h1>
+
+<form class="filters" method="get" action="/notes">
+  <select name="kind" aria-label="类型">
+    <option value="">全部类型</option>
+    {{range .Kinds}}<option value="{{.}}"{{if eq . $kind}} selected{{end}}>{{.}}</option>{{end}}
+  </select>
+  <select name="state" aria-label="状态">
+    <option value="">全部状态</option>
+    {{range .States}}<option value="{{.}}"{{if eq . $state}} selected{{end}}>{{.}}</option>{{end}}
+  </select>
+  <input type="text" name="project" value="{{.Project}}" placeholder="项目（子串）" aria-label="项目">
+  <button type="submit">筛选</button>
+  {{if or $kind $state .Project}}<a class="muted" href="/notes">清空</a>{{end}}
+</form>
+
+<p class="muted">
+  {{.Total}} 条{{if .Pending}} · <span class="warn">{{.Pending}} 条待定（pending 置顶）</span>{{end}}
+  · 写入口：<span class="mono">mnemo note add</span>
+</p>
+
+{{$r := .Refine}}
+{{if $r.Available}}
+<h2>改写（离线两段式，mnemo 不发模型请求）</h2>
+<p class="muted">
+  导出 → 用你自己的批处理跑一遍 → 把结果传回来。CLI 等价：<span class="mono">mnemo note refine --export/--import</span>。
+  <br>
+  导出：<a href="/notes/refine/export?state=provisional&limit=50">provisional（{{$r.ProvisN}} 条）</a>
+  · <a href="/notes/refine/export?state=pending&limit=50">pending（{{$r.PendingN}} 条）</a>
+</p>
+<form method="post" action="/notes/refine/import" enctype="multipart/form-data" class="filters">
+  <input type="hidden" name="csrf" value="{{$r.CSRF}}">
+  <input type="file" name="file" accept=".jsonl,application/jsonl,text/plain" required aria-label="改写结果 JSONL">
+  <label class="muted"><input type="checkbox" name="accept" value="1"> 直接转 accepted（否则保持原状态，走人工确认）</label>
+  <button type="submit">导入改写结果</button>
+</form>
+{{else}}
+<p class="muted">笔记改写不可用：{{$r.Reason}}。</p>
+{{end}}
+
+{{if .Rows}}
+<table>
+  <tr><th></th><th>#</th><th>类型 / 状态</th><th>项目</th><th>正文</th><th>更新</th><th>操作</th></tr>
+  {{range .Rows}}
+  <tr data-row data-id="{{.ID}}"{{if or (eq .State "pending") (eq .State "provisional")}} class="pending"{{end}}>
+    <td><input type="checkbox" name="ids" value="{{.ID}}" form="batch" aria-label="选中笔记 {{.ID}}"></td>
+    <td class="mono nw">{{.ID}}</td>
+    <td class="nw">
+      {{.Kind}} / {{.State}}
+      {{if eq .Scope "repo"}}<span class="tag">repo</span>{{end}}
+      {{if .Pinned}}<span class="tag">📌</span>{{end}}
+    </td>
+    <td class="muted ell">{{.Project}}</td>
+    <td class="clip">{{.Text}}</td>
+    <td class="muted nw">{{.When}}</td>
+    <td class="nw">
+      <a href="/notes/{{.ID}}/edit">编辑</a>
+      {{if or (eq .State "pending") (eq .State "provisional")}}
+      · <a href="/notes/{{.ID}}/confirm?action=accept">接受</a>
+      · <a href="/notes/{{.ID}}/confirm?action=reject">拒绝</a>
+      {{end}}
+    </td>
+  </tr>
+  {{end}}
+</table>
+<form id="batch" method="get" action="/notes/batch/confirm">
+  <p class="muted">
+    勾选后批量处理（会自动跳到确认页，确认页会列出正文）：
+    <button type="submit" name="action" value="accept">接受选中</button>
+    <button type="submit" name="action" value="reject">拒绝选中</button>
+  </p>
+</form>
+{{else}}
+<p class="empty">
+  没有笔记。笔记是「定下了什么」（一句结论），与会话原文分开存 —— 写一条：
+  <span class="mono">mnemo note add --kind decision -- "结论"</span>
+</p>
+{{end}}
+{{end}}
+{{end}}

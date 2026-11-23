@@ -1,0 +1,46 @@
+# pi（~/.pi/agent/sessions/**/*.jsonl）
+#
+# 记录形状：首行 {"type":"session","id","timestamp","cwd"}，之后每行
+# {"type":"message","message":{"role","timestamp","content","toolName","isError","details"}}。
+id: pi
+label: pi
+kind: jsonl
+root: ~/.pi/agent/sessions
+env: MNEMO_PI_ROOT
+suffix: .jsonl
+
+session:
+  require: {type: session}
+  id: [id]
+  started_at: [timestamp]
+  cwd: [cwd]
+  # 文件名形如 2026-09-01T00-00-00-000Z_<uuid>.jsonl
+  filename_id: '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
+
+ts: [message.timestamp, timestamp]
+ended_at: tail8          # 用最后 8 条消息的 ts 当 ended_at（比全局 max 更贴近「这次开到哪」）
+only_types: [message]
+key: [message.role]
+path_keys: [path, file_path, filePath]
+
+cases:
+  user:
+    turn: true
+    emit: {role: user, kind: turn, text: [message.content]}
+  assistant:
+    from: message.content
+    # content 是纯字符串（老会话）时走这条
+    string_emit: {role: assistant, kind: turn, text: [message.content]}
+    parts:
+      text: {role: assistant, kind: turn, text: [text]}
+      # 空入参的工具调用不落库：空文本事件的 hash 全局唯一，会跨会话去重串号
+      toolCall: {role: assistant, kind: tool_call, text: [arguments], tool: [name], args: [arguments], json: true}
+      # thinking 不落库：噪声大且含未验证推测
+  toolResult:
+    emit:
+      role: tool
+      kind: tool_result
+      text: [message.content]
+      tool: [message.toolName]
+      error: [message.isError]
+      exit: [message.details.exitCode, message.details.exit_code, message.details.code]

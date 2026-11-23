@@ -1,0 +1,44 @@
+# 评测集说明（为什么仓库里没有 .jsonl）
+
+本机这个目录放着七套自带真值的评测集（`eval-sets.txt` 是权威列表），但**它们不入库**（`.gitignore` 里排除了 `*.jsonl`）：
+
+| 文件 | 条数 | 由谁生成 | 内容 |
+|---|---|---|---|
+| `needles-950.jsonl` | 950 | `mnemo bench needles` | 从历史事件里抽「只被一个会话碰过的路径 / 标题 / 报错关键行 / 命令」，每条自带真值 |
+| `paraphrase-60.jsonl` | 60 | 手工改写（标题 → 换说法的人话问句） | 复述类，考"换了说法还能不能找到" |
+| `xling-69.jsonl` | 69 | 手工挑 + 回填真值 | 中文提问 ↔ 英文标识符的交叉语言查询 |
+| `queries.jsonl` + `slices.jsonl` | 30 + 40 | 手工整理 | 最早的人工基线，`verify_golden.py` 自检用。**2026-11-29 起退出 `eval-sets.txt`**：30 条里 27 条真值不唯一（"记忆""构建"这类 2 字题面，档案自己写着"42/109 匹配"），hit@1 结构性无意义；文件留着当延迟样本，但不再计入分母 |
+| `en-80.jsonl` | 60 | `scripts/gen-en-set.py`（免费通道生成英文提问） | 英文复述类，考"跨语言：中文记忆 + 英文提问" |
+| `en-holdout.jsonl` | 60 | 同上 + `--facts`（问句用 Spark，关键词用 GLM，模型/风格/画像都错开） | 样本外验证：会话与 en-80 不重叠，带 `expect_facts` 量注入事实命中 |
+
+**不发布的原因**：这些集合是从真实会话里生成的，query 文本里带着个人绝对路径、会话标题（也就是你在做什么），
+而 `expect_session` 是本机会话 id——对别人来说既无法复现，又把你自己的历史公开了。发布评测数据没有隐私豁免。
+
+`exclude-sessions.txt` 同理**不入库**（含 42 个真实会话 id）：它是"出题/分析会话本身"的排除名单，
+一行一个 session id 或 8 位前缀，`#` 开头是注释。判据是"这些会话的正文里逐字出现过至少两条评测问题"——
+它们会把题面当语料带进召回，历史上造成过假反转。**自己的名单自己攒**：
+
+```bash
+./bin/mnemo bench contaminate --db ./mnemo.db --set bench/golden/queries-v2.jsonl \
+  --exclude-file bench/golden/exclude-sessions.txt   # 报出"该加进名单"的会话
+```
+
+## 怎么得到你自己的评测集
+
+```bash
+# 1. 造主评测集（path/title/error/cmd 四类真值 + nohit 假阳性检查）
+./bin/mnemo bench needles --db ~/.mnemo/mnemo.db --out /tmp/my-needles.jsonl
+
+# 2. 跑
+./bin/mnemo bench eval --db ~/.mnemo/mnemo.db --set /tmp/my-needles.jsonl
+
+# 3. 人工基线（session_id 是否真实存在、slice 是否真出自该会话）
+python3 bench/golden/verify_golden.py --help
+```
+
+`bench needles` 的原理：**只取真值唯一的样本**——某个路径只被一个会话碰过、某句报错只在一次会话里出现，
+这样"命中它"就等于"找对了会话"，不需要人工标注。这是我们能在不等真实使用的情况下做调参的原因，
+也是 `docs/方法-评测与调参.md` 里所有调参纪律的来源。
+
+换成你自己语料后，绝对数值会不同（语料规模、中英比例、命名习惯都会影响），
+但文档里的**相对结论**（哪条路有效、哪条路零收益）才是要参考的部分。

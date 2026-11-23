@@ -1,0 +1,63 @@
+{{define "content"}}
+{{with .Data}}
+{{$csrf := .CSRF}}
+{{with .Page}}
+<h1>{{.Question}}</h1>
+<p class="muted">
+  #{{.ID}} · {{.Project}}{{if .Folder}} {{.Folder}}{{end}} · rev {{.Revision}} · 来源 {{.Source}}
+  {{if .Stale}}<span class="tag warn">⚠️stale</span>{{end}}
+  {{if .Pinned}}<span class="tag">📌 人工锁定</span>{{end}}
+  · 更新于 {{.When}}
+</p>
+{{if .Keywords}}<p class="muted">关键词：<span class="mono">{{.Keywords}}</span></p>{{end}}
+
+<p class="actions">
+  <a href="/pages/{{.ID}}/edit">编辑这一页</a>
+  · <a href="/pages/{{.ID}}/revisions">历史版本 / diff</a>
+  ·
+  <form method="post" action="/pages/{{.ID}}/pin">
+    <input type="hidden" name="csrf" value="{{$csrf}}">
+    {{if .Pinned}}<button type="submit" name="state" value="off">解除锁定</button>
+    {{else}}<button type="submit" name="state" value="on">锁定（防模型覆盖）</button>{{end}}
+  </form>
+  · <a class="warn" href="/pages/{{.ID}}/delete">删除这一页</a>
+  · <a href="/pages">回列表</a>
+</p>
+
+<article class="ev">
+  <pre>{{.ContentMD}}</pre>
+</article>
+{{end}}
+
+{{if .Members}}
+<h2>成员会话（{{len .Members}}）</h2>
+<table>
+  <tr><th>会话</th><th>时间</th><th>标题</th></tr>
+  {{range .Members}}
+  <tr data-row data-id="{{.ID}}">
+    <td class="mono nw"><a href="/sessions/{{.ID}}">{{.Short}}</a></td>
+    <td class="muted nw">{{.Date}}</td>
+    <td class="ell">{{.Title}}</td>
+  </tr>
+  {{end}}
+</table>
+{{end}}
+
+{{if .Revs}}
+<h2>历史版本（最近 {{len .Revs}} 个）</h2>
+<table>
+  <tr><th>版本</th><th>作者</th><th>时间</th><th>正文</th><th>差异</th></tr>
+  {{range .Revs}}
+  <tr>
+    <td class="mono nw">rev {{.Revision}}</td>
+    <td class="muted nw">{{.Author}}</td>
+    <td class="muted nw">{{.When}}</td>
+    <td class="muted nw">{{.SizeText}}</td>
+    <td class="nw"><a href="/pages/{{$.Data.Page.ID}}/revisions/{{.Revision}}">看与当前版的差异</a></td>
+  </tr>
+  {{end}}
+</table>
+<p class="muted"><a href="/pages/{{.Page.ID}}/revisions">全部历史版本 →</a></p>
+{{end}}
+{{end}}
+{{end}}

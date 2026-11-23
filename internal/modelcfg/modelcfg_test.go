@@ -1,0 +1,187 @@
+package modelcfg
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// 这组测试守的是同一件事：**配置优先级**。它是"某个功能悄悄开着在花钱"的唯一防线 ——
+// 优先级写反了（meta 压过环境变量）就会出现"我明明 export 关掉了它还在跑"。
+func testDB(t *testing.T) *store.DB {
+	t.Helper()
+	db, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatalf("建库: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+// TestGetSetPrecedence 环境变量 > meta > 空；Set("") 是清除。
+func TestGetSetPrecedence(t *testing.T) {
+	db := testDB(t)
+	t.Setenv("MNEMO_EMBED_URL", "")
+
+	if got := Get(db, keyEmbedURL); got != "" {
+		t.Fatalf("空库应为空，得到 %q", got)
+	}
+	if err := Set(db, keyEmbedURL, "http://127.0.0.1:18201"); err != nil {
+		t.Fatal(err)
+	}
+	if got := Get(db, keyEmbedURL); got != "http://127.0.0.1:18201" {
+		t.Fatalf("meta 应生效，得到 %q", got)
+	}
+	// 环境变量压过 meta（临时试跑不该改库）
+	t.Setenv("MNEMO_EMBED_URL", "https://example.com/v1")
+	if got := Get(db, keyEmbedURL); got != "https://example.com/v1" {
+		t.Fatalf("环境变量应压过 meta，得到 %q", got)
+	}
+	// 空白的环境变量不算设置（常见于 export X= 的写法）
+	t.Setenv("MNEMO_EMBED_URL", "   ")
+	if got := Get(db, keyEmbedURL); got != "http://127.0.0.1:18201" {
+		t.Fatalf("空白环境变量应回落 meta，得到 %q", got)
+	}
+	// 清除
+	if err := Set(db, keyEmbedURL, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := Get(db, keyEmbedURL); got != "" {
+		t.Fatalf("Set(\"\") 应清除，得到 %q", got)
+	}
+}
+
+// TestSetRejectsUnknownKey 未知配置项必须报错：静默写进 meta 等于"存了一个永远没人读的键"
+// （这正是 bench calibrate 死键那类事故的同族）。
+func TestSetRejectsUnknownKey(t *testing.T) {
+	db := testDB(t)
+	err := Set(db, "embed_url_typo", "x")
+	if err == nil || !strings.Contains(err.Error(), "未知配置项") {
+		t.Fatalf("应报未知配置项：%v", err)
+	}
+	if !strings.Contains(err.Error(), "embed_model") {
+		t.Fatalf("报错应列出可用键：%v", err)
+	}
+	for _, k := range Keys() {
+		if !ValidKey(k) {
+			t.Fatalf("%q 应合法", k)
+		}
+	}
+}
+
+// TestEnabled 开关的三层优先级 + 默认关。
+func TestEnabled(t *testing.T) {
+	db := testDB(t)
+	t.Setenv("MNEMO_VECTOR", "")
+	t.Setenv("MNEMO_DEEP", "")
+
+	// note-refine 没有环境变量开关，默认关（"装了没用"不能悄悄花钱）
+	if Enabled(db, "note-refine") {
+		t.Fatal("note-refine 默认应关")
+	}
+	if err := SetEnabled(db, "note-refine", true); err != nil {
+		t.Fatal(err)
+	}
+	if !Enabled(db, "note-refine") {
+		t.Fatal("写了 meta 应生效")
+	}
+	if err := SetEnabled(db, "note-refine", false); err != nil {
+		t.Fatal(err)
+	}
+	if Enabled(db, "note-refine") {
+		t.Fatal("写 0 应关掉")
+	}
+
+	// 有环境变量开关的能力：0/off/false 都算关，其余非空算开
+	for _, off := range []string{"0", "off", "OFF", "false"} {
+		t.Setenv("MNEMO_VECTOR", off)
+		if Enabled(db, "vector-embed") {
+			t.Fatalf("MNEMO_VECTOR=%q 应关", off)
+		}
+	}
+	t.Setenv("MNEMO_VECTOR", "1")
+	if !Enabled(db, "vector-embed") {
+		t.Fatal("MNEMO_VECTOR=1 应开")
+	}
+	// 环境变量压过 meta
+	if err := SetEnabled(db, "vector-embed", false); err != nil {
+		t.Fatal(err)
+	}
+	if !Enabled(db, "vector-embed") {
+		t.Fatal("环境变量应压过 meta")
+	}
+	t.Setenv("MNEMO_VECTOR", "")
+	if Enabled(db, "vector-embed") {
+		t.Fatal("环境变量清空后应看 meta（此时是 0）")
+	}
+}
+
+// TestCapsAndFields `mnemo model ls` 的两张表：能力排序 + 配置项（key 永不入库）。
+func TestCapsAndFields(t *testing.T) {
+	db := testDB(t)
+	t.Setenv("MNEMO_VECTOR", "")
+	caps := Caps(db)
+	if len(caps) == 0 {
+		t.Fatal("能力表不该为空")
+	}
+	for i := 1; i < len(caps); i++ {
+		if caps[i-1].Key > caps[i].Key {
+			t.Fatalf("能力表应按 key 排序：%s 在 %s 前", caps[i-1].Key, caps[i].Key)
+		}
+	}
+	var found bool
+	for _, c := range caps {
+		if c.Key == "vector-embed" {
+			found = true
+			if len(c.Fields) == 0 || c.Switch != "MNEMO_VECTOR" {
+				t.Fatalf("vector-embed 应带配置项与开关：%+v", c)
+			}
+		}
+		if c.Enabled != Enabled(db, c.Key) {
+			t.Fatalf("%s 的 Enabled 与 Enabled() 不一致", c.Key)
+		}
+	}
+	if !found {
+		t.Fatalf("能力表应含 vector-embed：%+v", caps)
+	}
+
+	// 8 个：embedding 三项 + LLM 五项（批处理命令 / 端点三项 / 每轮调用上限）。
+	// 端点那组是 2026-11-28 加的（方案 C：不想写批处理脚本的人配三条就能用）。
+	fields := Fields(db)
+	if len(fields) != 8 {
+		t.Fatalf("应有 8 个配置项：%+v", fields)
+	}
+	for _, f := range fields {
+		if (f.Key == keyEmbedKeyEnv || f.Key == keyLLMKeyEnv) && !f.Secret {
+			t.Fatalf("%s 必须标 Secret（只存变量名，key 本身永不入库）", f.Key)
+		}
+	}
+	// 端点通道要两条齐了才算可用（空进空出，不许有默认值）
+	if (Endpoint{}).Configured() {
+		t.Fatal("空端点不该判为可用")
+	}
+	if !(Endpoint{URL: "http://x/v1", Model: "m"}).Configured() {
+		t.Fatal("地址+模型都有应判可用")
+	}
+}
+
+// TestRun 批处理命令模板的实例化（{in}/{out} 占位）。
+func TestRun(t *testing.T) {
+	bin, args := Run("python3 batch.py --in {in} --out {out} --n 8", "/tmp/a.jsonl", "/tmp/b.jsonl")
+	if bin != "python3" {
+		t.Fatalf("可执行文件解析错：%q", bin)
+	}
+	want := []string{"batch.py", "--in", "/tmp/a.jsonl", "--out", "/tmp/b.jsonl", "--n", "8"}
+	if strings.Join(args, " ") != strings.Join(want, " ") {
+		t.Fatalf("参数解析错：%v，期望 %v", args, want)
+	}
+	if bin, args := Run("   ", "a", "b"); bin != "" || args != nil {
+		t.Fatalf("空模板应返回空：%q %v", bin, args)
+	}
+	// 没有占位符时原样透传（不是报错）
+	if _, args := Run("llm-cli --flag", "a", "b"); len(args) != 1 || args[0] != "--flag" {
+		t.Fatalf("无占位符应原样透传：%v", args)
+	}
+}

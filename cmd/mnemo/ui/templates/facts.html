@@ -1,0 +1,52 @@
+{{define "content"}}
+{{with .Data}}
+<h1>事实层</h1>
+
+<form class="filters" method="get" action="/facts">
+  <input type="text" name="project" value="{{.Project}}" placeholder="项目（子串）" aria-label="项目">
+  <label class="muted"><input type="checkbox" name="all" value="1"{{if .ShowAll}} checked{{end}}> 含被取代的</label>
+  <button type="submit">筛选</button>
+  {{if .Project}}<a class="muted" href="/facts">清空</a>{{end}}
+</form>
+
+<p class="muted">
+  {{.Total}} 条（active {{.Active}}）· 由 <span class="mono">mnemo fact build</span> 两段式抽取，默认关
+  {{if .NoSession}} · <span class="warn">{{.NoSession}} 条没有来源会话（旧数据或手工写入，核对不了）</span>{{end}}
+</p>
+
+<p class="muted">
+  <strong>这一层只服务 <span class="mono">reflect</span> 的证据段，不参与召回排名</strong> ——
+  换提示词、重跑、换模型都不会改变 hit@k。同主题的新事实会把旧的标成 superseded（勾"含被取代的"能看时间线）。
+</p>
+
+{{if .Rows}}
+<table>
+  <tr><th>#</th><th>主题</th><th>事实</th><th>来源会话</th><th>出处</th><th>状态</th><th>时间</th></tr>
+  {{range .Rows}}
+  <tr data-row data-id="{{.ID}}">
+    <td class="muted nw mono">{{.ID}}</td>
+    <td class="nw ell" title="{{.SubjectRaw}}">{{.SubjectRaw}}</td>
+    <td class="clip">{{.Claim}}</td>
+    <td class="mono nw">
+      {{if .Short}}<a href="/sessions/{{.SessionID}}">{{.Short}}</a>{{else}}<span class="warn">—</span>{{end}}
+    </td>
+    <td class="muted nw">{{len .Events}} 条</td>
+    <td class="nw">{{if eq .State "active"}}<span class="ok">active</span>{{else}}<span class="muted">{{.State}}</span>{{end}}</td>
+    <td class="muted nw">{{.When}}</td>
+  </tr>
+  {{end}}
+</table>
+<p class="muted">
+  核对原文：<span class="mono">mnemo fact show &lt;id&gt;</span>（会定位到 claim 在原文里的那一段）。
+  删一条抽错的：<span class="mono">mnemo fact rm &lt;id&gt;</span>。
+</p>
+{{else}}
+<p class="empty">
+  还没有事实。这一层默认关，且 mnemo 自己不发模型请求：
+  先 <span class="mono">mnemo model on fact-extract</span>，再
+  <span class="mono">mnemo fact build --export /tmp/f.jsonl</span> → llm_cmd 批处理 →
+  <span class="mono">mnemo fact build --import …</span>。
+</p>
+{{end}}
+{{end}}
+{{end}}

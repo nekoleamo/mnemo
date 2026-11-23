@@ -1,0 +1,29 @@
+# 本地数据与产物
+mnemo.db
+mnemo.db-*
+# 维护锁：运行时产物（进程间互斥），不该入库 —— 否则每次 maintain 都是一条脏 diff
+*.maint.lock
+*.db
+*.db-wal
+*.db-shm
+/data/
+/bin/
+/tmp/
+/dist/
+
+# 真机评测集：从**真实会话**生成，含个人路径与会话标题，不入库
+# （生成器在代码里：`mnemo bench needles`；说明见 bench/golden/README.md）
+bench/golden/*.jsonl
+# verify --mark / needles 生成器的备份文件也是本机产物
+bench/golden/*.bak
+
+# 编辑器/系统
+.DS_Store
+feedback.jsonl
+
+# 根目录二进制（历史里曾误入库；发布产物走 dist/ 与 scripts/package.sh）
+/mnemo
+/mnemo.exe
+
+# 评测排除名单：含真实会话 id（本机产物）。格式见 bench/golden/README.md
+bench/golden/exclude-sessions.txt

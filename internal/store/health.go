@@ -1,0 +1,152 @@
+package store
+
+import (
+	"database/sql"
+	"os"
+	"strings"
+)
+
+// SourceHealth 采集源健康度（对应视图 v_source_health）。
+type SourceHealth struct {
+	ID        string
+	Enabled   bool
+	LastOKAt  int64
+	LastError string
+	ErrAt     int64
+	Sessions  int64
+	AvgMS     int64
+	// CursorJSON 用来核对「游标里记的文件是否还在」
+	CursorJSON string
+}
+
+// SourceHealthAll 读全部源的健康度。
+func (d *DB) SourceHealthAll() ([]SourceHealth, error) {
+	rows, err := d.r[0].Query(`SELECT s.id, s.enabled, COALESCE(s.last_ok_at,0), COALESCE(s.last_error,''),
+		COALESCE(s.last_error_at,0), COALESCE(s.avg_interval_ms,0), COALESCE(s.cursor_json,'{}'),
+		(SELECT COUNT(*) FROM sessions x WHERE x.source_id = s.id)
+		FROM sources s ORDER BY s.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SourceHealth
+	for rows.Next() {
+		var h SourceHealth
+		var enabled int
+		if err := rows.Scan(&h.ID, &enabled, &h.LastOKAt, &h.LastError, &h.ErrAt, &h.AvgMS, &h.CursorJSON, &h.Sessions); err != nil {
+			return nil, err
+		}
+		h.Enabled = enabled == 1
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// Counts 库内条数（全表 COUNT 在十几万行上是毫秒级，可接受）。
+type Counts struct {
+	Sessions int64
+	Events   int64
+	Notes    int64
+	Blobs    int64
+}
+
+// CountsNow 取计数。
+func (d *DB) CountsNow() (Counts, error) {
+	var c Counts
+	for _, q := range []struct {
+		sql string
+		dst *int64
+	}{
+		{`SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL`, &c.Sessions},
+		{`SELECT COUNT(*) FROM events WHERE session_id IN (SELECT id FROM sessions WHERE deleted_at IS NULL)`, &c.Events},
+		{`SELECT COUNT(*) FROM notes`, &c.Notes},
+		{`SELECT COUNT(*) FROM event_blobs`, &c.Blobs},
+	} {
+		if err := d.r[0].QueryRow(q.sql).Scan(q.dst); err != nil {
+			return c, err
+		}
+	}
+	return c, nil
+}
+
+// Stat 库文件大小与修改时间。
+func (d *DB) Stat() (size int64, modUnix int64, err error) {
+	fi, err := os.Stat(d.path)
+	if err != nil {
+		return 0, 0, err
+	}
+	return fi.Size(), fi.ModTime().Unix(), nil
+}
+
+// MetaGet 读 meta 表的一个键（不存在返回空串）。
+func (d *DB) MetaGet(key string) (string, error) {
+	var v string
+	err := d.r[0].QueryRow(`SELECT value FROM meta WHERE key = ?1`, key).Scan(&v)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return v, err
+}
+
+// Tier 库的档位（默认 base）。base = 零模型；pro = 允许模型（见 internal/tier 的能力表）。
+//
+// 读失败/空值一律当 base：档位是"允许调模型"的许可证，许可证读不出来时不能默认发证。
+func (d *DB) Tier() string {
+	v, err := d.MetaGet("tier")
+	if err != nil || strings.TrimSpace(v) == "" {
+		return "base"
+	}
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
+// SetTier 改档位（只写 meta，不动数据；已有派生数据保持，切回 base 只是不再调用）。
+func (d *DB) SetTier(t string) error {
+	_, err := d.w.Exec(`INSERT INTO meta(key, value) VALUES('tier', ?1)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, t)
+	return err
+}
+
+// MetaSet 写一个 meta 键（保鲜时间戳这类"运行状态"用它，不建新表）。
+func (d *DB) MetaSet(key, value string) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
+	_, err := d.w.Exec(`INSERT INTO meta(key, value) VALUES(?1, ?2)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
+}
+
+// SourcesAll 列出全部采集源（维护入口用：它需要 kind/root，而 SourceHealth 只带健康度）。
+func (d *DB) SourcesAll() ([]Source, error) {
+	rows, err := d.r[0].Query(`SELECT id, kind, root FROM sources ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Source
+	for rows.Next() {
+		var s Source
+		if err := rows.Scan(&s.ID, &s.Kind, &s.Root); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// SetSourceEnabled 停用/启用一个采集源。
+//
+// 为什么要这个开关（而不是删源）：源退役（换 harness、不再导出）时，
+// 数据要留、游标要留，只是别再让索引/体检去追它 —— doctor 对 enabled=0 的源只说一句"已停用"。
+// 删除源行会被 sessions 的外键挡住（历史会话还指着它），所以"停用"才是退役的正确动作。
+func (d *DB) SetSourceEnabled(id string, on bool) (bool, error) {
+	if d.w == nil {
+		return false, ErrReadOnly
+	}
+	res, err := d.w.Exec(`UPDATE sources SET enabled = ? WHERE id = ?`, boolInt(on), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}

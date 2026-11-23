@@ -1,0 +1,156 @@
+#!/bin/sh
+# mnemo 安装脚本（macOS / Linux）：下载发布产物 → 校验 SHA256 → 装到 PATH。
+#
+#   curl -fsSL https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh | sh
+#
+# 可选参数（也可以走环境变量）：
+#   --version <vX.Y.Z>   装指定版本（默认 GitHub 上的 latest）
+#   --prefix  <目录>     装到哪（默认 /usr/local/bin 可写就用它，否则 ~/.local/bin）
+#   --repo    <a/b>      换仓库（fork 用）
+#
+# 为什么不用 `go install`：这个仓库的发布守门之一是"二进制 ≤20 MB"（`-tags nofips`），
+# 而 `go install` 走默认 tags，装出来的产物与 release 不是同一个东西。
+set -eu
+
+REPO="${MNEMO_REPO:-nekoleamo/mnemo}"
+VERSION="${MNEMO_VERSION:-}"
+PREFIX="${MNEMO_PREFIX:-}"
+
+usage() {
+	cat <<'EOF'
+用法：install.sh [--version vX.Y.Z] [--prefix 目录] [--repo a/b]
+
+  --version vX.Y.Z   装指定版本（默认 GitHub 上的 latest）
+  --prefix 目录      装到哪（默认 /usr/local/bin 可写就用它，否则 ~/.local/bin）
+  --repo a/b         换仓库（fork 用）
+
+也可以用环境变量：MNEMO_VERSION / MNEMO_PREFIX / MNEMO_REPO / MNEMO_BASE（镜像地址）。
+EOF
+	exit 0
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--version | -v) VERSION="${2:?--version 需要值}"; shift 2 ;;
+	--prefix | -p) PREFIX="${2:?--prefix 需要值}"; shift 2 ;;
+	--repo) REPO="${2:?--repo 需要值}"; shift 2 ;;
+	--help | -h) usage ;;
+	*) echo "未知参数：$1（--help 看用法）" >&2; exit 2 ;;
+	esac
+done
+
+# ---- 平台 ----------------------------------------------------------------
+os="$(uname -s)"
+case "$os" in
+Darwin) os=darwin ;;
+Linux) os=linux ;;
+*)
+	echo "✗ 不支持的平台：$os（Windows 用 scripts/install.ps1）" >&2
+	exit 1
+	;;
+esac
+
+arch="$(uname -m)"
+case "$arch" in
+x86_64 | amd64) arch=amd64 ;;
+arm64 | aarch64) arch=arm64 ;;
+*)
+	echo "✗ 不支持的 CPU 架构：$arch（发布产物只有 amd64 / arm64）" >&2
+	exit 1
+	;;
+esac
+
+# ---- 工具（curl 或 wget 任一；sha256 校验也两套）--------------------------
+if command -v curl >/dev/null 2>&1; then
+	fetch() { curl -fsSL "$1" -o "$2"; }
+	fetch_stdout() { curl -fsSL "$1"; }
+elif command -v wget >/dev/null 2>&1; then
+	fetch() { wget -q "$1" -O "$2"; }
+	fetch_stdout() { wget -q -O - "$1"; }
+else
+	echo "✗ 需要 curl 或 wget" >&2
+	exit 1
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+	sha_check() { sha256sum -c "$1"; }
+elif command -v shasum >/dev/null 2>&1; then
+	sha_check() { shasum -a 256 -c "$1"; }
+else
+	echo "✗ 需要 sha256sum 或 shasum 来校验产物" >&2
+	exit 1
+fi
+
+# ---- 版本 ----------------------------------------------------------------
+if [ -z "$VERSION" ]; then
+	# 先问 API（拿得到 tag_name），被限流时退回重定向地址（不花配额）
+	VERSION="$(fetch_stdout "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null |
+		sed -n 's/.*"tag_name" *: *"\([^"]*\)".*/\1/p' | head -1)" || true
+fi
+if [ -z "$VERSION" ]; then
+	VERSION="$(fetch_stdout "https://github.com/${REPO}/releases/latest" 2>/dev/null |
+		sed -e 's|.*/||' | head -1)" || true
+fi
+case "$VERSION" in
+v[0-9]*) ;;
+*)
+	echo "✗ 取不到 latest 版本（网络或 GitHub 限流）。用 --version vX.Y.Z 指定一个试试" >&2
+	exit 1
+	;;
+esac
+
+name="mnemo_${VERSION}_${os}_${arch}"
+# 产物下载根：默认 GitHub Release。MNEMO_BASE 是给镜像/内网用的（也方便本地验脚本）。
+base="${MNEMO_BASE:-https://github.com/${REPO}/releases/download/${VERSION}}"
+
+# ---- 下载 + 校验 ---------------------------------------------------------
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+echo "→ 下载 ${name}.tar.gz（${VERSION}）"
+fetch "${base}/${name}.tar.gz" "$tmp/${name}.tar.gz" || {
+	echo "✗ 下载失败：${base}/${name}.tar.gz" >&2
+	exit 1
+}
+fetch "${base}/SHA256SUMS" "$tmp/SHA256SUMS" || {
+	echo "✗ 下载 SHA256SUMS 失败" >&2
+	exit 1
+}
+# 只挑出本产物的那一行（SHA256SUMS 里带 ./ 前缀，两种写法都认），再在 $tmp 里校验
+awk -v n="${name}.tar.gz" '$2 == n || $2 == "./" n { print }' "$tmp/SHA256SUMS" >"$tmp/sum.txt"
+if [ ! -s "$tmp/sum.txt" ]; then
+	echo "✗ SHA256SUMS 里没有 ${name}.tar.gz（版本可能没有这个平台的产物）" >&2
+	exit 1
+fi
+(cd "$tmp" && sha_check sum.txt) || {
+	echo "✗ 校验失败，产物可能被篡改或下载不完整" >&2
+	exit 1
+}
+
+tar -xzf "$tmp/${name}.tar.gz" -C "$tmp"
+
+# ---- 装 ----------------------------------------------------------------
+if [ -z "$PREFIX" ]; then
+	if [ -w /usr/local/bin ]; then
+		PREFIX=/usr/local/bin
+	else
+		PREFIX="$HOME/.local/bin"
+	fi
+fi
+mkdir -p "$PREFIX"
+cp "$tmp/${name}/mnemo" "$PREFIX/mnemo"
+chmod 0755 "$PREFIX/mnemo"
+
+echo "✓ 已安装 $("$PREFIX/mnemo" version 2>/dev/null | head -1 || echo mnemo) → $PREFIX/mnemo"
+case ":$PATH:" in
+*":$PREFIX:"*) ;;
+*) echo "⚠ $PREFIX 不在 PATH 里，加一句：export PATH=\"$PREFIX:\$PATH\"" >&2 ;;
+esac
+
+cat <<EOF
+
+下一步：
+  mnemo setup                 # 探测采集源 → 首索引 → 写 MCP 配置 → 体检
+  mnemo recall "以前问过的那个问题"
+  mnemo doctor                # 体检（全绿 exit 0）
+EOF

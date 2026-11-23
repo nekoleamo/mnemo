@@ -1,0 +1,40 @@
+{{define "content"}}
+{{with .Data}}
+<h1>会话</h1>
+
+<form class="filters" method="get" action="/sessions">
+  <input type="search" name="q" value="{{.Q}}" placeholder="搜标题 / 项目 / harness" aria-label="搜索">
+  <input type="text" name="project" value="{{.Project}}" placeholder="项目（子串）" aria-label="项目">
+  <button type="submit">筛选</button>
+  {{if or .Q .Project}}<a class="muted" href="/sessions">清空</a>{{end}}
+</form>
+
+<p class="muted">
+  共 {{.Total}} 个会话 · 第 {{.Page}}/{{.Pages}} 页
+  （按开始时间倒序，每页 {{.PageSize}} 条）
+</p>
+
+{{if .Rows}}
+<table>
+  <tr><th>id</th><th>时间</th><th>项目</th><th>harness</th><th>标题</th><th>事件</th></tr>
+  {{range .Rows}}
+  <tr data-row data-id="{{.ID}}">
+    <td><a class="mono" href="/sessions/{{.ID}}">{{.Short}}</a></td>
+    <td class="muted nw">{{.When}}</td>
+    <td class="muted ell">{{.Project}}</td>
+    <td class="muted">{{.Harness}}</td>
+    <td class="ell" title="{{.Title}}">{{.Title}}</td>
+    <td class="muted">{{.Events}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">没有匹配的会话{{if or .Q .Project}}（去掉筛选条件再看看）{{end}}。</p>
+{{end}}
+
+<nav class="pager">
+  {{if .PrevHref}}<a href="{{.PrevHref}}">← 上一页</a>{{end}}
+  {{if .NextHref}}<a href="{{.NextHref}}">下一页 →</a>{{end}}
+</nav>
+{{end}}
+{{end}}

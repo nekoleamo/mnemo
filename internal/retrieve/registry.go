@@ -1,0 +1,175 @@
+package retrieve
+
+// 排序权重与通道开关的**注册表**：回答"这个系统到底有哪些旋钮、默认值是多少、归哪个通道"。
+//
+// 为什么要它（架构 review §P2-1）：环境变量一度是唯一生效途径，数字散在十几个文件里，
+// 文档里"配置三处"这句话直接失真 —— 真实的配置面是 54 个隐式键。
+// 现在键、通道、默认值、说明四件事集中在这里，`mnemo config weights all` 直接打印，
+// 并且有一个测试用 go/ast 扫 `envFloat("…")` 的调用点，保证**注册表与代码不会漂移**
+// （少登记 = 测试失败；登记了但没人用 = 也是测试失败）。
+//
+// 默认值**不在这里重复写数值逻辑**，只写"文档里的那一个数"：真正生效的默认值仍在
+// 各调用点（`envFloat("MNEMO_PRIOR_NOTE", noteDefaultW)`），由测试比对字面量是否一致。
+// 这样"改了调用点忘了改文档"和"改了这个表以为会生效"两种错都会被挡住。
+
+// WeightSpec 一个旋钮。
+type WeightSpec struct {
+	Key     string `json:"key"`
+	Channel string `json:"channel"` // 归哪个通道/子系统
+	Default string `json:"default"` // 文档口径的默认值（字面量；常量见调用点）
+	Doc     string `json:"doc"`
+	Kind    string `json:"kind"` // float | int | string
+}
+
+// calibRanges 可校准旋钮的候选值（不在表里的 = 不参与 bench calibrate）。
+//
+// 为什么放注册表这边而不是继续手写在 cmd/mnemo/calibrate.go：候选值表原本只有 9 个键，
+// 手写让它和注册表**只能"包含"、无法保证一致** —— P0 那次事故（calibrate 里三个键名
+// 全仓无人读）就是两张表漂移的产物。现在候选值跟旋钮放在同一个文件里，加一个可校准
+// 旋钮只改这一处，`TestCalibRangesAreSane` 还会盯着"候选值必须含默认值"。
+var calibRanges = map[string][]float64{
+	"MNEMO_RRF_K":       {20, 40, 60, 80, 120},
+	"MNEMO_PRIOR_SYNTH": {0.4, 0.6, 0.8, 1.0},
+	"MNEMO_PRIOR_NOTE":  {0, 0.15, 0.25, 0.4, 0.55, 0.7},
+	"MNEMO_NOTE_IDENT":  {0.2, 0.35, 0.5, 0.75, 1.0},
+	"MNEMO_PRIOR_PAGE":  {0, 0.1, 0.25, 0.4, 0.55},
+	"MNEMO_PRIOR_DOC":   {0, 0.1, 0.25, 0.4},
+	// 向量路（pro 档）：复述类唯一的真解，但它也是唯一会"把不相干会话拉进前列"的通道，
+	// 所以三个旋钮要一起看 —— 权重、余弦下限、候选数量互相影响。
+	"MNEMO_PRIOR_VECTOR": {1.2, 1.6, 2.0, 2.4, 2.8, 3.2, 4.0},
+	"MNEMO_VECTOR_MIN":   {0.2, 0.35, 0.45, 0.55},
+	"MNEMO_VECTOR_TOP":   {0, 20, 40, 60},
+}
+
+// 这三个旋钮**故意不纳入校准**（2026-11-27 逐个量过，见 docs/bench-tuning.md §83）：
+// 它们在默认配置下根本不参与打分，放进来只会再演一次"三个死键空转"（校准日志说改了、
+// holdout 一动不动）：
+//
+//	MNEMO_PAGE_MEMBER      只在命中**非 cluster 页**时生效；本机 21 页里 20 张是 cluster
+//	                       （召回硬性跳过），剩 1 张人工页 —— 校准面上等于常数。
+//	MNEMO_NOTE_OFFPROJECT  只在查询带 project 过滤时生效；`bench eval`/`recall` 默认不带 project。
+//	MNEMO_VECTOR_WEAK      只在 `MNEMO_VECTOR_FALLBACK=1` 时生效（默认 0）。
+//	                       2026-11-27 试过让它主路也生效（§84），**回滚了**：
+//	                       阈值 20/100/250/350 分别把复述 @1 从 25 砍到 18/18/19/19，
+//	                       抬到 400（> 复述候选数最大值 388）就变成一条不跳的死闸。
+//	                       原因是"词法饿着"与"向量有用"在这份语料上反向：中文复述题
+//	                       的候选数 p50 = 201，而 needle/英文题的候选数 p50 = 0~1。
+//
+// 剩下的两个要变活，同样得先改**行为**（不是把它们塞进校准），且必须先证明不伤全量评测集。
+
+// CalibRangeOf 某旋钮的可校准候选值（没有 = 不参与校准）。
+func CalibRangeOf(key string) ([]float64, bool) {
+	v, ok := calibRanges[key]
+	return v, ok
+}
+
+// CalibKeys 可校准的旋钮（按注册表顺序，保证校准日志可复现）。
+func CalibKeys() []string {
+	var out []string
+	for _, w := range weights {
+		if _, ok := calibRanges[w.Key]; ok {
+			out = append(out, w.Key)
+		}
+	}
+	return out
+}
+
+// weights 全部旋钮（按通道分组，顺序即打印顺序）。
+var weights = []WeightSpec{
+	// ---- 融合 ----
+	{"MNEMO_RRF_K", "融合", "60", "RRF 平滑常数（越小越看重头部名次）", "float"},
+	{"MNEMO_LANE_COUNT", "融合", "1", "会话聚合路 0 关 / 1 三路都加 / 2 只加中文 bigram", "int"},
+	{"MNEMO_LANE_COUNT_W", "融合", "0.3", "会话聚合路的权重（相对主路的比例）", "float"},
+	{"MNEMO_LANE_TRGM", "融合", "1", "子串路开关（0 = 只做消融用；删掉它会掉 23 条 needles @1，见 bench-tuning §46）", "int"},
+	{"MNEMO_PER_SESSION_TOP", "融合", "1", "每个会话贡献几条分数（1 = 只算最高那条）", "int"},
+	{"MNEMO_TIE_RECENCY", "融合", "0", "同分时按时间倒序（实测有害，默认关）", "int"},
+
+	// ---- 先验 ----
+	{"MNEMO_PRIOR_TITLE", "先验", "0.04", "标题命中的加分（§96：判据是「整句查询出现在标题里」，复述查询下恒不成立 → 实测 0.04→0.2 全量评测集一字不变）", "float"},
+	{"MNEMO_PRIOR_PATH", "先验", "0.02", "代表事件带路径的加分（§96：判据是「整句查询出现在路径里」，实测 0.02→0.1 全量评测集一字不变）", "float"},
+	{"MNEMO_PRIOR_TURN", "先验", "0", "普通轮次的加分（实测无益，默认关）", "float"},
+	{"MNEMO_PRIOR_TOOLCALL", "先验", "0", "工具调用事件额外加分（默认关：工具片段信息密度低）", "float"},
+	{"MNEMO_PRIOR_MATCHES", "先验", "0", "命中事件数的加分（默认关，靠 lane 名次已足够）", "float"},
+	{"MNEMO_PRIOR_RECENCY", "先验", "0", "近因加分（默认关：会整体偏向今天，见 bench-tuning）", "float"},
+	{"MNEMO_PRIOR_RECENCY_HALF", "先验", "30", "近因半衰期（天）", "float"},
+	{"MNEMO_PRIOR_TITLE_LANE", "先验", "1.0", "标题伪文档通道在重排里的权重（0 = 关；只服务纯中文长问句。等权时复述 @1 12→23）", "float"},
+	{"MNEMO_TITLE_LANE_GATE", "先验", "1", "标题伪文档的查询类闸门（1 = 只在纯中文长问句上启用；0 关掉会让精确集 −192，仅作消融）", "int"},
+	{"MNEMO_TITLE_LANE_TOP", "先验", "20", "标题通道自己的候选上限（@1 精度约 1/3，只交头部几条给重排）", "int"},
+	{"MNEMO_TITLE_RERANK_TOP", "先验", "20", "标题通道重排前多少名（只动头部；伪 id 不动位）", "int"},
+	{"MNEMO_PRIOR_SYNTH", "先验", "0.8", "模型合成问命中权重（调 1.2 复述 +1 但精确集 −4，互斥；见 docs/方法-评测与调参.md）", "float"},
+	{"MNEMO_PRIOR_SYNTH_EN", "先验", "2.4", "英文关键词通道（source=doc2query-en；只对英文查询生效，短语命中比 bigram 重叠强）", "float"},
+	{"MNEMO_PRIOR_TEMPLATE", "先验", "0.2", "模板合成问命中权重", "float"},
+
+	// ---- 笔记层 ----
+	{"MNEMO_PRIOR_NOTE", "笔记", "0.4", "笔记通道权重（0 = 关）", "float"},
+	{"MNEMO_NOTE_IDENT", "笔记", "0.35", "查询含路径/标识符时笔记整体降权", "float"},
+	{"MNEMO_NOTE_OFFPROJECT", "笔记", "0.5", "其它项目笔记的降权", "float"},
+	{"MNEMO_NOTE_MIN", "笔记", "0.06", "笔记进结果的最小余弦", "float"},
+	{"MNEMO_NOTE_GATE", "笔记", "1", "随机串门（1 = 不像人话就不查笔记层）", "int"},
+	{"MNEMO_PRIOR_IMPORTANCE", "笔记", "0", "importance 进排序的强度（0 = 只做同分 tie-break；w 时笔记分乘 (1-w)+w·importance；**故意不进校准表**：没量出收益前不让校准器自己开它）", "float"},
+
+	// ---- 引用链 ----
+	{"MNEMO_ONEHOP", "引用链", "0", "1-hop 传播 0 关 / 1 只在词法饿着时 / 2 总是（默认关：见 bench 对照，达不到「复述 @1 +2、needles/xling 不掉」就不开）", "int"},
+	{"MNEMO_ONEHOP_W", "引用链", "0.1", "每跳的加成系数（× note_links 的边权）", "float"},
+	{"MNEMO_ONEHOP_TOP", "引用链", "8", "从排名前几个会话往外传播", "int"},
+	{"MNEMO_ONEHOP_WEAK", "引用链", "5", "词法候选少于这个数才算「饿着」（MNEMO_ONEHOP=1 时生效）", "int"},
+
+	// ---- 页层 ----
+	{"MNEMO_PRIOR_PAGE", "页", "0.25", "页通道权重（0 = 关）", "float"},
+	{"MNEMO_PAGE_IDENT", "页", "0.35", "含标识符时页降权", "float"},
+	{"MNEMO_PAGE_MEMBER", "页", "0.3", "页成员会话共享的分数比例", "float"},
+	{"MNEMO_PAGE_OFFPROJECT", "页", "0.6", "其它项目页的降权", "float"},
+	{"MNEMO_PAGE_MIN", "页", "0.08", "页进结果的最小覆盖率", "float"},
+	{"MNEMO_PAGE_GATE", "页", "1", "随机串门", "int"},
+
+	// ---- 会话卡 ----
+	{"MNEMO_PRIOR_CARD", "会话卡", "0", "卡通道权重（默认 0：实测是 tradeoff 而非升级，见 bench-tuning §45）", "float"},
+	{"MNEMO_CARD_IDENT", "会话卡", "0.6", "含标识符时卡降权", "float"},
+	{"MNEMO_CARD_OFFPROJECT", "会话卡", "0.6", "其它项目卡的降权", "float"},
+	{"MNEMO_CARD_MIN", "会话卡", "0.1", "卡进结果的最小覆盖率", "float"},
+	{"MNEMO_CARD_GATE", "会话卡", "1", "随机串门", "int"},
+	{"MNEMO_CARD_WEAK", "会话卡", "20", "只在事件候选少于这个数时才算卡路", "int"},
+
+	// ---- 文档层 ----
+	{"MNEMO_PRIOR_DOC", "文档", "0", "文档混排权重（默认 0：文档只挂尾部）", "float"},
+	{"MNEMO_DOC_MODE", "文档", "tail", "tail = 命中挂尾部 / mix = 进主排名（会拖累精确集）", "string"},
+	{"MNEMO_DOC_TAIL", "文档", "1", "注入是否带文档尾（默认开，注入里实际不渲染）", "int"},
+	{"MNEMO_DOC_TAIL_N", "文档", "3", "尾部挂几条", "int"},
+	{"MNEMO_DOC_IDENT", "文档", "0.35", "含标识符时文档降权", "float"},
+	{"MNEMO_DOC_PATH", "文档", "0.25", "文档路径命中查询的加分", "float"},
+	{"MNEMO_DOC_MIN", "文档", "0.05", "文档段进结果的最小覆盖率", "float"},
+	{"MNEMO_DOC_GATE", "文档", "1", "随机串门", "int"},
+	{"MNEMO_DOC_IDENT_GATE", "文档", "1", "含标识符时不查文档层", "int"},
+
+	// ---- 向量 ----
+	{"MNEMO_PRIOR_VECTOR", "向量", "2.8", "向量路权重（§60：2.8 是 notes-20 一条不掉的最后一点）", "float"},
+	{"MNEMO_VECTOR", "向量", "按档位", "开/关向量召回（覆盖 tier）", "int"},
+	{"MNEMO_VECTOR_MAIN", "向量", "1", "向量路进主链路（1 = 默认走；0 = 退回只在 fix/orient）", "int"},
+	{"MNEMO_VECTOR_MIN", "向量", "0.35", "向量命中最小余弦", "float"},
+	{"MNEMO_VECTOR_TOP", "向量", "0", "向量路取前几个（0 = 按预算）", "int"},
+	{"MNEMO_VECTOR_WEAK", "向量", "20", "词法候选少于这个数时才补向量（fallback 模式）", "int"},
+	{"MNEMO_VECTOR_FALLBACK", "向量", "0", "只在词法饿着时才调 embedding", "int"},
+	{"MNEMO_VECTOR_GATE", "向量", "1", "随机串门（0 = 关掉人话门，不推荐）", "int"},
+	{"MNEMO_VECTOR_TIMEOUT_MS", "向量", "300", "单次 embedding 超时（毫秒）", "int"},
+	{"MNEMO_VECTOR_LEN_DAMP", "向量", "0", "长度归一化：>200 事件的会话按 log 衰减向量 bonus（**§92 实测负结果，别开**：damp=0.05 就 en-holdout −6 @1）", "float"},
+	{"MNEMO_VECTOR_RERANK", "向量", "0", "只做重排（不引入新会话；§61 负结果：复述 24→12）", "int"},
+	{"MNEMO_VECTOR_NOTE_DAMP", "向量", "0", "命中笔记时会话侧 bonus 乘数（0=不衰减；§61：最多 +1 条，不划算）", "float"},
+
+	// ---- 环境 ----
+	{"MNEMO_EMBED_URL", "环境", "按库", "embedding 端点覆盖", "string"},
+	{"MNEMO_EMBED_MODEL", "环境", "按库", "embedding 模型名覆盖", "string"},
+	{"MNEMO_EMBED_KEY", "环境", "空", "线上 embedding 的 key（只读环境变量，永不入库）", "string"},
+}
+
+// Weights 返回旋钮注册表（调用方只读，别改切片内容）。
+func Weights() []WeightSpec { return weights }
+
+// WeightSpecOf 按 key 取一条（没有返回零值 + false）。
+func WeightSpecOf(key string) (WeightSpec, bool) {
+	for _, w := range weights {
+		if w.Key == key {
+			return w, true
+		}
+	}
+	return WeightSpec{}, false
+}

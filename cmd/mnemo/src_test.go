@@ -1,0 +1,67 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// TestSrcDisableEnable 退役一个源 = 停用（不是删）。doctor 对停用的源只说"已停用"。
+func TestSrcDisableEnable(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+
+	out, err := runCLI(t, "src", "ls", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("src ls: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "pi") || !strings.Contains(out, "启用") {
+		t.Fatalf("应列出 pi 源与状态：\n%s", out)
+	}
+
+	if out, err := runCLI(t, "src", "disable", "pi", "--db", dbPath); err != nil {
+		t.Fatalf("src disable: %v\n%s", err, out)
+	}
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		t.Fatalf("OpenRead: %v", err)
+	}
+	srcs, err := db.SourceHealthAll()
+	if err != nil {
+		t.Fatalf("SourceHealthAll: %v", err)
+	}
+	var enabled bool
+	var found bool
+	for _, s := range srcs {
+		if s.ID == "pi" {
+			found, enabled = true, s.Enabled
+		}
+	}
+	if !found || enabled {
+		t.Fatalf("pi 应被停用（found=%v enabled=%v）", found, enabled)
+	}
+	// 数据不能没：会话数还得在（停用不是删源）
+	var sessions int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sessions WHERE source_id = 'pi'`).Scan(&sessions); err != nil {
+		t.Fatalf("数会话: %v", err)
+	}
+	if sessions == 0 {
+		t.Fatal("停用源不该动历史会话")
+	}
+	db.Close()
+
+	// doctor 对停用源只说一句，不算问题
+	doc, _ := runCLI(t, "doctor", "--db", dbPath)
+	if !strings.Contains(doc, "源 pi 已停用") {
+		t.Fatalf("doctor 应说明已停用：\n%s", doc)
+	}
+
+	// 反悔可恢复
+	if out, err := runCLI(t, "src", "enable", "pi", "--db", dbPath); err != nil {
+		t.Fatalf("src enable: %v\n%s", err, out)
+	}
+	// 未知源：报错并列出可用的
+	if _, err := runCLI(t, "src", "disable", "nope", "--db", dbPath); err == nil {
+		t.Fatal("未知源应报错")
+	}
+}

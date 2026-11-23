@@ -1,0 +1,37 @@
+{{define "content"}}
+{{with .Data}}
+<h1>会话卡</h1>
+
+<form class="filters" method="get" action="/cards">
+  <input type="text" name="project" value="{{.Project}}" placeholder="项目（子串）" aria-label="项目">
+  <button type="submit">筛选</button>
+  {{if .Project}}<a class="muted" href="/cards">清空</a>{{end}}
+</form>
+
+<p class="muted">
+  {{.Total}} 张卡（派生层：<span class="mono">mnemo maintain</span> 会重建）
+  {{if .NoLead}} · <span class="warn">{{.NoLead}} 张没有 lead（注入首屏那句为空，这条路对这些会话静默失效）</span>{{end}}
+</p>
+
+{{if .Rows}}
+<table>
+  <tr><th>会话</th><th>标题</th><th>摘要</th><th>lead</th><th>事件</th><th>时间</th></tr>
+  {{range .Rows}}
+  <tr data-row data-id="{{.SessionID}}">
+    <td class="mono nw"><a href="/sessions/{{.SessionID}}">{{.Short}}</a></td>
+    <td class="ell" title="{{.Title}}">{{.Title}}</td>
+    <td class="clip">{{.Digest}}</td>
+    <td class="nw">{{if .LeadEmpty}}<span class="warn">空</span>{{else}}<span class="muted">有</span>{{end}}</td>
+    <td class="muted nw">{{.EventsN}}</td>
+    <td class="muted nw">{{.When}}</td>
+  </tr>
+  {{end}}
+</table>
+{{else}}
+<p class="empty">
+  没有卡。卡是零模型从会话算出的「一眼摘要」，跑 <span class="mono">mnemo maintain</span> 或
+  <span class="mono">mnemo card build</span> 生成。
+</p>
+{{end}}
+{{end}}
+{{end}}
