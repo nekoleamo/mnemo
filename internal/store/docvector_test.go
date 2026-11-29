@@ -91,3 +91,47 @@ func TestDocVectorMemoryFootprint(t *testing.T) {
 		t.Fatalf("载入 %d 段（期望 %d）", set.N(), n)
 	}
 }
+
+// TestPruneAndCoverageIgnoreOrphans 删段之后的孤儿向量不许让覆盖率撒谎（>100%）。
+//
+// 这个数的用途是"要不要重建"，一旦报成 5810/5808，人就再也信不过它了。
+func TestPruneAndCoverageIgnoreOrphans(t *testing.T) {
+	db, err := Open(t.TempDir() + "/o.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ReplaceDoc(Doc{Root: "/r", Rel: "a.md", Lang: "md", Bytes: 10, MTime: 1},
+		[]DocChunk{{LineFrom: 1, LineTo: 1, Text: "一"}, {LineFrom: 2, LineTo: 2, Text: "二"}}); err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := db.DocChunksOfDoc(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []DocVectorRow{}
+	for _, c := range chunks {
+		rows = append(rows, DocVectorRow{ChunkID: c.ID, Vec: []int8{1, 2, 3, 4}, Scale: 0.01})
+	}
+	if err := db.SaveDocVectors("m", rows, false); err != nil {
+		t.Fatal(err)
+	}
+	// 摘掉这棵树：段没了，向量还在
+	if _, _, err := db.DeleteDocRoot("/r"); err != nil {
+		t.Fatal(err)
+	}
+	with, total, err := db.DocVectorCoverage("m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if with != 0 || total != 0 {
+		t.Fatalf("段删光后应当 0/0（JOIN 过滤孤儿），得到 %d/%d", with, total)
+	}
+	n, err := db.PruneDocVectors()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("应当清掉 2 条孤儿向量，得到 %d", n)
+	}
+}

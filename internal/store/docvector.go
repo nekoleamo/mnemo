@@ -207,7 +207,10 @@ func (d *DB) DocVectorCoverage(model string) (with, total int, err error) {
 		}
 		return 0, 0, err
 	}
-	q := `SELECT COUNT(*) FROM embeddings e WHERE e.chunk_kind = 'doc'`
+	// 必须 JOIN doc_chunks：段被删（摘掉一棵树/重建索引）之后 embeddings 里的行还在，
+	// 只数 embeddings 会报出 "5810/5808" 这种覆盖率 >100% 的假数字。
+	q := `SELECT COUNT(*) FROM embeddings e JOIN doc_chunks c ON c.id = e.chunk_id
+		WHERE e.chunk_kind = 'doc'`
 	var args []any
 	if model != "" {
 		q += ` AND e.model = ?`
@@ -249,6 +252,24 @@ func (d *DB) DocVectorModels() ([]DocVectorModel, error) {
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// PruneDocVectors 删掉"段已经不存在"的孤儿向量，返回删了多少行。
+//
+// 为什么要单独一个动作：`doc rm` / 重建索引都会换 chunk id，而 embeddings 不跟着级联
+// （它按 chunk_id 存，没有外键到 doc_chunks）。孤儿不会算错余弦（LoadDocVectors 会 JOIN
+// 过滤），但会让 volume/覆盖率数字撒谎，也让"库里到底有多少向量"永远对不上。
+func (d *DB) PruneDocVectors() (int64, error) {
+	res, err := d.w.Exec(`DELETE FROM embeddings WHERE chunk_kind = 'doc'
+		AND chunk_id NOT IN (SELECT id FROM doc_chunks)`)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }
 
 // ClearDocVectors 删掉全部 doc 段向量（回滚用），返回删了多少行。

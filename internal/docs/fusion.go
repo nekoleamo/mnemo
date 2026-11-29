@@ -125,41 +125,36 @@ func FindWith(db *store.DB, query string, limit int, opt VecOpt) ([]Hit, VecInfo
 		return nil, info, err
 	}
 
-	// 融合：chunk id → 分数。FTS 路带角色权重与原文命中倍率（A1 的增益不能因为
-	// 换成 RRF 就丢掉），向量路只按名次贡献。
+	// 融合：chunk id → 分数。两路都乘**文件角色权重**（A1 的增益不能因为换成 RRF 就丢掉），
+	// FTS 路另乘原文命中倍率。为什么要给向量路也乘角色权重：`*_test.go` 的注释与正文
+	// 语义上和服务代码几乎一样，向量路自己分不出"回答"与"陪跑"—— 实测真实提问
+	// `how do I set the vector timeout` 的向量首条就是 `cmd/mnemo/ui_captest_test.go`。
 	type cand struct {
-		hit     Hit
-		score   float64
-		rankFts int
+		hit   Hit
+		score float64
 	}
 	cands := map[int64]*cand{}
 	var order []int64
-	for i, h := range fts {
-		c := &cand{hit: h, rankFts: i + 1}
-		mult := roleWeight(h.Rel, h.Text)
-		if phraseHit(store.Normalize(query), h.Text) {
-			mult *= docPhraseBonus
-		}
-		c.score = mult / (k + float64(i+1))
+	for _, h := range fts {
+		c := &cand{hit: h}
 		cands[h.ChunkID] = c
 		order = append(order, h.ChunkID)
 	}
+	// 只在向量路出现的段：先补齐文件与文本（角色权重和输出都要用），再参与打码
 	var vecIDs []int64
+	vecRank := map[int64]int{}
 	for i, s := range vecHits {
 		id, perr := strconv.ParseInt(s.ID, 10, 64)
 		if perr != nil {
 			continue
 		}
-		c := cands[id]
-		if c == nil {
-			c = &cand{}
-			cands[id] = c
-			vecIDs = append(vecIDs, id)
-			order = append(order, id)
+		vecRank[id] = i + 1
+		if _, ok := cands[id]; ok {
+			continue
 		}
-		c.score += opt.Weight / (k + float64(i+1))
+		vecIDs = append(vecIDs, id)
+		order = append(order, id)
 	}
-	// 只在向量路出现的段：补上文件与文本（输出要 文件:行号）。
 	if len(vecIDs) > 0 {
 		chunks, docRows, err := db.DocChunksByIDs(vecIDs)
 		if err != nil {
@@ -169,12 +164,31 @@ func FindWith(db *store.DB, query string, limit int, opt VecOpt) ([]Hit, VecInfo
 			ch, ok := chunks[id]
 			doc, dok := docRows[ch.DocID]
 			if !ok || !dok {
-				delete(cands, id)
-				continue
+				continue // 段已删（索引重建过）：直接不出
 			}
-			cands[id].hit = Hit{ChunkID: id, DocID: doc.ID, Rel: doc.Rel, Lang: doc.Lang,
-				LineFrom: ch.LineFrom, LineTo: ch.LineTo, Text: ch.Text}
+			cands[id] = &cand{hit: Hit{ChunkID: id, DocID: doc.ID, Rel: doc.Rel, Lang: doc.Lang,
+				LineFrom: ch.LineFrom, LineTo: ch.LineTo, Text: ch.Text}}
 		}
+	}
+	norm := store.Normalize(query)
+	for i, id := range order {
+		c := cands[id]
+		if c == nil {
+			continue
+		}
+		rw := roleWeight(c.hit.Rel, c.hit.Text)
+		score := 0.0
+		if i < len(fts) && fts[i].ChunkID == id {
+			mult := rw
+			if phraseHit(norm, c.hit.Text) {
+				mult *= docPhraseBonus
+			}
+			score += mult / (k + float64(i+1))
+		}
+		if vr, ok := vecRank[id]; ok {
+			score += opt.Weight * rw / (k + float64(vr))
+		}
+		c.score = score
 	}
 
 	out := make([]Hit, 0, len(cands))

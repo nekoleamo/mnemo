@@ -62,6 +62,11 @@ func BuildVectors(ctx context.Context, db *store.DB, client *vector.Client, opt 
 		opt.Batch = 16
 	}
 	model := client.Model()
+	// 先清孤儿：`doc rm` / 重建索引会换 chunk id，不清理会让覆盖率数字永远对不上
+	// （它们不参与余弦 —— LoadDocVectors 会 JOIN 过滤 —— 但 `vector stats` 会撒谎）。
+	if _, err := db.PruneDocVectors(); err != nil {
+		return res, err
+	}
 	state := db.DocVectorState(model)
 	if opt.Rebuild {
 		if _, err := db.ClearDocVectors(); err != nil {

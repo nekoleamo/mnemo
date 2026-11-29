@@ -10,7 +10,7 @@
 - **`doc find` 变准**（A1，零模型，base 档可用）：打分从自算余弦换成 FTS5 `bm25`（带字段权重）
   + 测试/夹具文件与目录页降权 + 章节面包屑 + 路径列。`doc-30` hit@3 9 → 15。
 - **跨语言文档检索**（A2，pro 档新能力 `doc-vector`）：文档段 int8 向量 + 两路加权 RRF，
-  只在 `doc find` 内部融合。`doc-30` hit@3 **15 → 20**、hit@8 18 → 26，跨语言那 8 条 1/8 → 5/8；
+  只在 `doc find` 内部融合。`doc-30` hit@3 **15 → 20**、hit@8 18 → 27，跨语言那 8 条 1/8 → 5/8；
   代价是 p95 3 → 64 ms（本机 0.6B 单次请求本身 ~35 ms）。`MNEMO_DOC_VECTOR=0` 退回纯 FTS，
   输出与 A1 逐字节一致。三条新命令：`vector build --kind doc` / `vector stats --kind doc` /
   `doc vector clear`，`maintain` 会顺手做增量。
