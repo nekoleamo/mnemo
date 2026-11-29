@@ -205,3 +205,119 @@ func TestRelMaterialConclusions(t *testing.T) {
 		t.Fatalf("结论集素材必须包含本会话的事实 claim：\n%s", rec.Payload)
 	}
 }
+
+// TestRelPairsMaterial 候选对模式：素材里每对都带序号与原文，回执只回 {pair,type}。
+//
+// 这条守着方案 1 的结构性优势（§112.5）：from/to/evidence 全由导出文件给，
+// 模型编不出一对不存在的实体、也引不了别人的 event —— 两个高频错类在结构上消失。
+func TestRelPairsMaterial(t *testing.T) {
+	dbPath, sid, ev := relFixture(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// 一条带两个实体 + 关系谓词的事实：候选对模式要的是"句子 + 两端 + 出处"，
+	// 只有端口一个实体的句子算不出对（<2 端），用例会假失败。
+	if _, _, _, err := db.UpsertFacts([]store.Fact{
+		{Project: "mnemo", Subject: "向量服务端口",
+			Claim:     "向量构建用 Qwen3-Embedding-0.6B，服务跑在 127.0.0.1:18201",
+			SessionID: sid, EventIDs: fmt.Sprint(ev)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExtractEntities(0); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	payload := filepath.Join(dir, "in.jsonl")
+	if out, err := runCLI(t, "ent", "rel", "export", "--out", payload, "--db", dbPath,
+		"--min-events", "5", "--material", "pairs"); err != nil {
+		t.Fatalf("export: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		ID      string     `json:"id"`
+		Payload string     `json:"payload"`
+		Pairs   [][3]int64 `json:"pairs"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
+		t.Fatalf("导出文件必须同时带 payload 与 pairs：%v\n%s", err, raw)
+	}
+	if len(rec.Pairs) == 0 {
+		t.Fatalf("候选对为空（素材没算出来）：\n%s", rec.Payload)
+	}
+	if !strings.Contains(rec.Payload, "1 ·") {
+		t.Fatalf("素材里必须带序号（模型只回序号）：\n%s", rec.Payload)
+	}
+	// 回执只给序号 + 类型，导入侧用它映射出 from/to/evidence
+	out := filepath.Join(dir, "out.jsonl")
+	line, _ := json.Marshal(map[string]any{"id": sid, "out": `{"types":[{"pair":1,"type":"runs_on"},{"pair":99,"type":"runs_on"}]}`})
+	if err := os.WriteFile(out, append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := runCLI(t, "ent", "rel", "import", "--in", out, "--from", payload, "--db", dbPath)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, res)
+	}
+	if !strings.Contains(res, "接受 1 条") || !strings.Contains(res, "bad_entity 1") {
+		t.Fatalf("序号越界必须被拒收（bad_entity），得到：\n%s", res)
+	}
+	st, err := db.LLMRelationStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Total != 1 || st.ByKind["runs_on"] != 1 {
+		t.Fatalf("落库不对：%+v", st)
+	}
+}
+
+// TestRelCandidatesGroundEvidence 候选对的 evidence 必须是**本会话真实存在的 event**。
+//
+// 这是"宁可少，不要假证据"的落点：卡片/笔记的句子要回 events 里按原文窗口找；
+// 找不到就不算候选（否则模型会很自信地给一条查无实据的边）。
+func TestRelCandidatesGroundEvidence(t *testing.T) {
+	dbPath, sid, ev := relFixture(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, _, _, err := db.UpsertFacts([]store.Fact{
+		{Project: "mnemo", Subject: "向量服务端口",
+			Claim:     "向量构建用 Qwen3-Embedding-0.6B，服务跑在 127.0.0.1:18201",
+			SessionID: sid, EventIDs: fmt.Sprint(ev)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExtractEntities(0); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := db.RelCandidates(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed, err := db.EventIDsOf(sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := map[int64]bool{}
+	for _, id := range allowed {
+		ok[id] = true
+	}
+	if len(cs) == 0 {
+		t.Fatalf("fixture 里应至少算出一对候选（笔记里写了端口与 key）")
+	}
+	for _, c := range cs {
+		if !ok[c.Ev] {
+			t.Fatalf("候选 %d⇄%d 的证据 %d 不是本会话的 event", c.From, c.To, c.Ev)
+		}
+		if c.From == c.To {
+			t.Fatal("候选不能是自己跟自己")
+		}
+	}
+	_ = ev
+}

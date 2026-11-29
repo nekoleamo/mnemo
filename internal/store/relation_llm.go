@@ -146,7 +146,11 @@ const (
 )
 
 // LLMRelRow 模型回写的一行（未校验）。
+//
+// 候选对模式（`--material pairs`）只回 `{"pair":序号,"type":"…"}`：序号由导出文件映射回
+// 真实的 (from,to,evidence) —— 模型不碰 id，就编不出一对不存在的实体、也引不了别人的 event。
 type LLMRelRow struct {
+	Pair     int    `json:"pair"`
 	From     int64  `json:"from"`
 	To       int64  `json:"to"`
 	Type     string `json:"type"`

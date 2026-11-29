@@ -49,7 +49,24 @@ func entRelExportCmd() *cobra.Command {
 			}
 			defer db.Close()
 			var sids []string
-			if session != "" {
+			if material == "pairs" {
+				// 候选对模式：先算候选，只有真有候选的会话才导出（否则每轮白跑一堆空会话）
+				cands, err := db.RelCandidateSessions(minEvents, 0)
+				if err != nil {
+					return err
+				}
+				var withCand []string
+				for sid := range cands {
+					if session == "" || strings.HasPrefix(sid, session) {
+						withCand = append(withCand, sid)
+					}
+				}
+				sort.Strings(withCand)
+				sids = withCand
+				if limit > 0 && len(sids) > limit {
+					sids = sids[:limit]
+				}
+			} else if session != "" {
 				sid, err := resolveSession(db, session)
 				if err != nil {
 					return err
@@ -91,7 +108,18 @@ func entRelExportCmd() *cobra.Command {
 				if err != nil || payload == "" {
 					continue // 没卡/没实体：这个会话没素材，跳过而不是整批失败
 				}
-				if err := enc.Encode(map[string]any{"id": sid, "payload": payload}); err != nil {
+				line := map[string]any{"id": sid, "payload": payload}
+				// 候选对模式：把 序号 → (from,to,evidence) 一起写进导出文件。
+				// 导入侧靠它把模型回的序号映射成真实实体与出处 —— 模型不碰 id，就编不出来。
+				if material == "pairs" {
+					cs, _ := db.RelCandidates(sid)
+					arr := make([][3]int64, 0, len(cs))
+					for _, c := range cs {
+						arr = append(arr, [3]int64{c.From, c.To, c.Ev})
+					}
+					line["pairs"] = arr
+				}
+				if err := enc.Encode(line); err != nil {
 					return err
 				}
 				n++
@@ -180,6 +208,32 @@ const relPayloadPromptConclusions = `你在维护一个本地记忆库的「关�
 本会话提到过的实体（方括号里是 id，from/to 只能填这些）：
 %s`
 
+// relPayloadPromptPairs 方案 1 的提示词：**只做四选一或 none**。
+//
+// 与"自由抽关系"的区别只有一处、但很关键：**候选对是我们算好的**（同句 + 含关系谓词 + 两端都是
+// 库里已有实体 + 句子能在 events 里找到原文）。模型不找边、不给出处，只判类型 ——
+// 于是"编造一对不存在的实体""引用不属于本会话的 event"这两个错类**在结构上消失**。
+const relPayloadPromptPairs = `你在维护一个本地记忆库的「关系层」。下面给你**已经算好的候选实体对**，每对都带一句原文。
+你只做一件事：给每对判一个关系类型；判不出来就**不输出它**（不要勉强）。
+
+输出（**只输出这一行 JSON**，不要别的文字）：
+{"types":[{"pair":1,"type":"depends_on"},{"pair":3,"type":"runs_on"}]}
+
+四种类型（闭集）：
+- depends_on：前者依赖后者（包/服务/脚本/配置的依赖）
+- replaced_by：前者被后者取代（换模型、换端口、换方案、迁移、改名）
+- runs_on：前者运行在后者上（服务跑在某端口/某机器/某模型/某运行时）
+- caused_by：前者的原因是后者（报错/问题由某个改动或配置引起）
+
+规则：
+1. 只能输出候选对里出现过的序号，**不许新造**；一对最多给一个类型；
+2. 只有那句原文**明确表达**了这种关系才算；"可能""相关""同一个会话里提到"都不算；
+3. 拿不准就跳过（空数组也完全可以）；
+4. type 只能取上面四个值。
+
+素材（候选对；每行：序号 · 实体A ⇄ 实体B · 原文）：
+%s`
+
 // relPayload 拼一个会话的素材（≤2 KB 量级）：卡 + 实体表 + 带出处编号的候选句。
 func relPayload(db *store.DB, sid string, maxEntities int, material string) (string, error) {
 	briefs, err := db.SessionRelEntities(sid, maxEntities)
@@ -190,6 +244,19 @@ func relPayload(db *store.DB, sid string, maxEntities int, material string) (str
 	var eb strings.Builder
 	for _, b := range briefs {
 		fmt.Fprintf(&eb, "- [%d] %s %s · 提了 %d 次\n", b.ID, b.Kind, oneLine(b.Key, 60), b.N)
+	}
+	if material == "pairs" {
+		// 候选对模式：素材是"算好的对 + 原文"，模型只做四选一（见 relPayloadPromptPairs）。
+		cs, err := db.RelCandidates(sid)
+		if err != nil || len(cs) == 0 {
+			return "", nil
+		}
+		var mb strings.Builder
+		for i, c := range cs {
+			fmt.Fprintf(&mb, "%d · %s(%s) ⇄ %s(%s) · %s\n", i+1, oneLine(c.FromKey, 40), c.FromKind,
+				oneLine(c.ToKey, 40), c.ToKind, oneLine(c.Sentence, 120))
+		}
+		return fmt.Sprintf(relPayloadPromptPairs, mb.String()), nil
 	}
 	if material == "conclusions" {
 		cons, err := db.SessionConclusions(sid, 12)
@@ -265,7 +332,11 @@ func entRelImportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			st, err := importRelations(db, inPath, exportSids, enabled, replace)
+			exportPairs, err := readExportPairs(from)
+			if err != nil {
+				return err
+			}
+			st, err := importRelations(db, inPath, exportSids, exportPairs, enabled, replace)
 			if err != nil {
 				return err
 			}
@@ -312,8 +383,8 @@ func entRelImportCmd() *cobra.Command {
 //
 // 水位只对"有回执"的会话推进：没回执的会话留在待处理里，下一轮自然重挑
 // （与事实层同一套队列纪律；推进未处理的会话会让它永远丢失）。
-func importRelations(db *store.DB, path string, exportSids []string, enabled map[string]bool,
-	replace bool) (relImportStats, error) {
+func importRelations(db *store.DB, path string, exportSids []string,
+	exportPairs map[string][][3]int64, enabled map[string]bool, replace bool) (relImportStats, error) {
 	st := relImportStats{PerReason: map[string]int{}, PerKind: map[string]int{}}
 	f, err := os.Open(path)
 	if err != nil {
@@ -354,10 +425,34 @@ func importRelations(db *store.DB, path string, exportSids []string, enabled map
 			st.ParseError++ // 会话/卡没了
 			continue
 		}
-		rows, ok := parseRelOut(row.Out)
-		if !ok {
-			st.ParseError++
-			continue
+		// 两种回执形态：候选对（{"types":[{pair,type}]}）与自由抽取（{"relations":[…] }）。
+		// 候选对模式的 id/evidence 由导出文件给，这里只补类型。
+		rows, isPairs := parsePairTypes(row.Out)
+		if !isPairs {
+			var ok bool
+			rows, ok = parseRelOut(row.Out)
+			if !ok {
+				st.ParseError++
+				continue
+			}
+		} else {
+			binding := exportPairs[sid]
+			if len(binding) == 0 {
+				st.ParseError++ // 导出文件里没有这个会话的候选对：回执对不上号
+				continue
+			}
+			mapped := make([]store.LLMRelRow, 0, len(rows))
+			for _, r := range rows {
+				if r.Pair < 1 || r.Pair > len(binding) {
+					st.PerReason[store.RejBadEntity]++ // 序号越界 = 模型自己造的
+					continue
+				}
+				b := binding[r.Pair-1]
+				mapped = append(mapped, store.LLMRelRow{
+					From: b[0], To: b[1], Evidence: b[2], Type: r.Type,
+				})
+			}
+			rows = mapped
 		}
 		st.Sessions++
 		if replace {
@@ -400,6 +495,57 @@ func importRelations(db *store.DB, path string, exportSids []string, enabled map
 		}
 	}
 	return st, nil
+}
+
+// pairTypesReply 候选对模式的回执。
+type pairTypesReply struct {
+	Types []struct {
+		Pair int    `json:"pair"`
+		Type string `json:"type"`
+	} `json:"types"`
+}
+
+// parsePairTypes 解候选对回执；返回 nil,false 表示"不是这种形态"。
+func parsePairTypes(text string) ([]store.LLMRelRow, bool) {
+	s := strings.TrimSpace(text)
+	if i := strings.Index(s, "{"); i >= 0 {
+		s = s[i:]
+	}
+	if j := strings.LastIndex(s, "}"); j >= 0 {
+		s = s[:j+1]
+	}
+	var rep pairTypesReply
+	if err := json.Unmarshal([]byte(s), &rep); err != nil || rep.Types == nil {
+		return nil, false
+	}
+	rows := make([]store.LLMRelRow, 0, len(rep.Types))
+	for _, t := range rep.Types {
+		rows = append(rows, store.LLMRelRow{Pair: t.Pair, Type: t.Type})
+	}
+	return rows, true
+}
+
+// readExportPairs 读导出文件里的 序号 → (from,to,evidence)（候选对模式才有）。
+func readExportPairs(path string) (map[string][][3]int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	out := map[string][][3]int64{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 1<<20), 16<<20)
+	for sc.Scan() {
+		var rec struct {
+			ID    string     `json:"id"`
+			Pairs [][3]int64 `json:"pairs"`
+		}
+		if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.ID == "" || len(rec.Pairs) == 0 {
+			continue
+		}
+		out[rec.ID] = rec.Pairs
+	}
+	return out, sc.Err()
 }
 
 // parseRelOut 把模型的回执解成关系行（容忍 ```json 围栏与前后废话）。
