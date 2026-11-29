@@ -141,19 +141,19 @@ func TestEntStatsBacklog(t *testing.T) {
 	if _, err := db.AddNote(Note{Project: "mnemo", Kind: "decision", Text: "端口 8080"}); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, _, err := db.EntBacklog(); err != nil || n != 1 {
+	if n, _, _, _, err := db.EntBacklog(); err != nil || n != 1 {
 		t.Fatalf("抽之前 notes backlog 应为 1：%d %v", n, err)
 	}
 	if _, err := db.ExtractEntities(0); err != nil {
 		t.Fatal(err)
 	}
-	if n, f, d, err := db.EntBacklog(); err != nil || n+f+d != 0 {
+	if n, f, c, d, err := db.EntBacklog(); err != nil || n+f+c+d != 0 {
 		t.Fatalf("抽完 backlog 应归零：%d/%d/%d %v", n, f, d, err)
 	}
 	if _, err := db.AddNote(Note{Project: "mnemo", Kind: "decision", Text: "又一条"}); err != nil {
 		t.Fatal(err)
 	}
-	if n, _, _, err := db.EntBacklog(); err != nil || n != 1 {
+	if n, _, _, _, err := db.EntBacklog(); err != nil || n != 1 {
 		t.Fatalf("新增一条后 backlog 应为 1：%d %v", n, err)
 	}
 }
@@ -166,7 +166,7 @@ func TestInvolvesEdgesFromFacts(t *testing.T) {
 	db := entTestDB(t)
 	if _, _, _, err := db.UpsertFacts([]Fact{{
 		Project: "mnemo", Subject: "向量服务跑在哪个端口",
-		Claim:   "监听 127.0.0.1:18201，模型用 Qwen3-Embedding-0.6B",
+		Claim: "监听 127.0.0.1:18201，模型用 Qwen3-Embedding-0.6B",
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -240,5 +240,37 @@ func TestOneOffEntitiesHiddenByDefault(t *testing.T) {
 	}
 	if len(kept) != 0 {
 		t.Fatalf("默认（--min 2）不该展示一次性实体：%+v", kept)
+	}
+}
+
+// TestCardMentionsCarrySession 卡片也算实体源，且提及必须带 session_id（B2 的前置）。
+//
+// 为什么这条是 B2 的命门：关系层的两条硬规矩之一是"两端必须是**本会话**提到过的实体"，
+// 而只从 notes/facts 抽的时候，真库 424 个有卡会话只有 79 个能凑出 ≥2 个实体 ——
+// 关系抽取会在"素材不足"上卡死，看起来像"模型抽不出来"，其实是素材没接上。
+func TestCardMentionsCarrySession(t *testing.T) {
+	db := entTestDB(t)
+	if _, err := db.UpsertCard(Card{SessionID: "s1", Title: "向量服务端口",
+		Digest: "本地 embedding 跑在 127.0.0.1:18201，模型 Qwen3-Embedding-0.6B", EventsN: 30}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := db.ExtractEntities(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Cards != 1 {
+		t.Fatalf("应当处理 1 张卡，得到 %+v", st)
+	}
+	briefs, err := db.SessionRelEntities("s1", 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(briefs) < 2 {
+		t.Fatalf("卡片抽出的实体必须挂在 session_id 上（B2 用它判\"本会话提到过\"），实际 %d 个",
+			len(briefs))
+	}
+	// 再抽一次不产生重复（水位 + 幂等）
+	if st2, err := db.ExtractEntities(0); err != nil || st2.Cards != 0 {
+		t.Fatalf("水位之后不该重抽卡片：%+v %v", st2, err)
 	}
 }

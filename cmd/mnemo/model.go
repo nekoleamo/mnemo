@@ -249,7 +249,7 @@ func capPing(ctx context.Context, db *store.DB, key string, timeout time.Duratio
 			return "", fmt.Errorf("remember 只在 pro 档可用（当前 %s）：base 档承诺纯读取", db.Tier())
 		}
 		return "写路径可用（pro 档；来源会话由 MCP 环境的 MNEMO_SESSION / PI_SESSION_ID 提供）", nil
-	case "note-refine", "synth-generate", "page-llm", "card-refine", "fact-extract", "deep-rerank", "note-contradict", "digest":
+	case "note-refine", "synth-generate", "page-llm", "card-refine", "fact-extract", "deep-rerank", "note-contradict", "digest", "rel-extract":
 		// 两条通道：llm_cmd（外部批处理，优先）或内置端点（llm_endpoint + llm_model）。
 		if tmpl := strings.TrimSpace(modelcfg.Get(db, "llm_cmd")); tmpl != "" {
 			bin, rest := modelcfg.Run(tmpl, "IN.jsonl", "OUT.jsonl")
@@ -286,7 +286,7 @@ func capFieldsOf(key string) []string {
 	switch key {
 	case "vector-embed", "vector-build":
 		return []string{"embed_url", "embed_model", "embed_key_env"}
-	case "note-refine", "synth-generate", "page-llm", "card-refine", "fact-extract", "deep-rerank", "note-contradict", "digest":
+	case "note-refine", "synth-generate", "page-llm", "card-refine", "fact-extract", "deep-rerank", "note-contradict", "digest", "rel-extract":
 		return []string{"llm_cmd", "llm_endpoint", "llm_model", "llm_key_env"}
 	case "mcp-remember":
 		return nil // 写路径没有可配项（会话 id 来自 MCP 进程环境）

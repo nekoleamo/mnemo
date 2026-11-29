@@ -30,7 +30,7 @@ func entCmd() *cobra.Command {
 
 n_mentions=1 的实体默认不展示：v1 实测一次性提及占 25%~67%，几乎全是噪声。`,
 	}
-	c.AddCommand(entBuildCmd(), entFindCmd(), entLsCmd(), entStatsCmd(), entGraphCmd())
+	c.AddCommand(entBuildCmd(), entFindCmd(), entLsCmd(), entStatsCmd(), entGraphCmd(), entRelCmd())
 	return c
 }
 
@@ -70,9 +70,9 @@ func entBuildCmd() *cobra.Command {
 			if format == "json" {
 				return json.NewEncoder(out).Encode(st)
 			}
-			fmt.Fprintf(out, "抽完：notes %d / facts %d / doc_chunks %d 行 → 提及 %d 条，实体 %d 个\n",
-				st.Notes, st.Facts, st.DocChunks, st.Mentions, st.Entities)
-			if st.Notes+st.Facts+st.DocChunks == 0 {
+			fmt.Fprintf(out, "抽完：notes %d / facts %d / cards %d / doc_chunks %d 行 → 提及 %d 条，实体 %d 个\n",
+				st.Notes, st.Facts, st.Cards, st.DocChunks, st.Mentions, st.Entities)
+			if st.Notes+st.Facts+st.Cards+st.DocChunks == 0 {
 				fmt.Fprintln(out, "（没有新增行：水位已是最新）")
 			}
 			return nil
@@ -89,6 +89,7 @@ func entBuildCmd() *cobra.Command {
 func entFindCmd() *cobra.Command {
 	var dbPath, kind, format string
 	var limit, mentions, minN int
+	var withRel bool
 	c := &cobra.Command{
 		Use:   "find <词>",
 		Short: "找一个实体：按 kind 分组列提及（带 note:/fact:/doc: 引用）",
@@ -140,6 +141,24 @@ func entFindCmd() *cobra.Command {
 					fmt.Fprintf(out, "    %-34s %s\n", m.Ref, truncRunes(ctx, 70))
 				}
 			}
+			// --rel：把**带类型的关系**（B2 的出口之一）挂在上面。
+			// 只在文本模式下追加：JSON 里塞一张图会让消费方要解析两种形状。
+			if withRel && format != "json" && len(kept) > 0 {
+				for _, r := range kept[:minInt(3, len(kept))] {
+					_, peers, err := db.EntGraph(r.Key, r.Kind, 12)
+					if err != nil || len(peers) == 0 {
+						continue
+					}
+					fmt.Fprintf(out, "\n  [%s] 的关系\n", r.Key)
+					for _, p := range peers {
+						mark := ""
+						if p.Source == "llm" {
+							mark = "（模型抽）"
+						}
+						fmt.Fprintf(out, "    --%-11s→ %s %s%s\n", p.Kind, p.Peer.Kind, p.Peer.Key, mark)
+					}
+				}
+			}
 			return nil
 		},
 	}
@@ -149,6 +168,7 @@ func entFindCmd() *cobra.Command {
 	f.IntVar(&limit, "limit", 20, "最多几个实体")
 	f.IntVar(&mentions, "mentions", 3, "每个实体显示几条提及")
 	f.IntVar(&minN, "min", 2, "少于几次提及不展示（默认 2：一次性提及多为噪声）")
+	f.BoolVar(&withRel, "rel", false, "顺带列出这几个实体的带类型关系（模型抽的会标出来）")
 	f.StringVar(&format, "format", "text", "输出格式：text|json")
 	return c
 }
@@ -210,12 +230,12 @@ func entStatsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			notesBG, factsBG, docBG, _ := db.EntBacklog()
+			notesBG, factsBG, cardsBG, docBG, _ := db.EntBacklog()
 			out := cmd.OutOrStdout()
 			if format == "json" {
 				return json.NewEncoder(out).Encode(map[string]any{
 					"entities": total, "mentions": mentions, "by_kind": byKind,
-					"backlog": map[string]int{"notes": notesBG, "facts": factsBG, "doc_chunks": docBG},
+					"backlog": map[string]int{"notes": notesBG, "facts": factsBG, "cards": cardsBG, "doc_chunks": docBG},
 				})
 			}
 			if total == 0 {
@@ -235,7 +255,8 @@ func entStatsCmd() *cobra.Command {
 				}
 				fmt.Fprintf(out, "边 %d 条（%s；distinct 实体对 %d）\n", relTotal, strings.Join(parts, " / "), pairs)
 			}
-			fmt.Fprintf(out, "未抽水位：notes %d / facts %d / doc_chunks %d\n", notesBG, factsBG, docBG)
+			fmt.Fprintf(out, "未抽水位：notes %d / facts %d / cards %d / doc_chunks %d\n",
+				notesBG, factsBG, cardsBG, docBG)
 			return nil
 		},
 	}
@@ -305,4 +326,12 @@ func fmtTS(ms int64) string {
 		return "-"
 	}
 	return time.UnixMilli(ms).Format("01-02 15:04")
+}
+
+// minInt 取小（--rel 里最多挂 3 个实体的关系；Go 1.21 的 min 只对 ordered 内建，这里保持一致写法）。
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

@@ -1,0 +1,157 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// relFixture 造一个能跑两段式关系抽取的库：会话 + 事件 + 带 session 的笔记（→ 实体）+ 卡。
+//
+// 事件是真来源：evidence 必须落在本会话的 event id 上；没有事件就没法验证"证据必填"。
+func relFixture(t *testing.T) (dbPath, sessionID string, evID int64) {
+	t.Helper()
+	dbPath, _ = fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.MetaSet("tier", "pro"); err != nil { // 关系层是 pro 能力（模型离线跑，但仍是模型）
+		t.Fatal(err)
+	}
+	sid := "01cli0000-aaaa-bbbb-cccc-dddddddddddd"
+	if _, err := db.UpsertCard(store.Card{SessionID: sid, Title: "向量服务", Digest: "本地 embedding 端口", EventsN: 40}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision", SourceSession: sid,
+		Text: "本地 embedding 服务跑在 127.0.0.1:18201 上，用 Qwen3-Embedding-0.6B"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExtractEntities(0); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := db.EventIDsOf(sid)
+	if err != nil || len(evs) == 0 {
+		t.Fatalf("fixture 会话没有事件：%v", err)
+	}
+	return dbPath, sid, evs[0]
+}
+
+// TestFakeBatchFailsLoudly 谎报成功的批处理必须让 import **明确失败**（方案 §3.5 的第一条验收）。
+//
+// 依据是 bench-tuning §95：`llm_cmd` 指向一个"报假成功"的脚本时，所有失败都会伪装成
+// "模型不听话"，还会把 /tmp 清理后的错报成第三种病。所以这条用例造的就是那个现场：
+// 批处理一声不响地写了 `{"i":0,"ok":true}`（没有 out），导入必须报"缺回执 / 无可解析回执"。
+func TestFakeBatchFailsLoudly(t *testing.T) {
+	dbPath, sid, _ := relFixture(t)
+	dir := t.TempDir()
+	payload := filepath.Join(dir, "in.jsonl")
+	out, err := runCLI(t, "ent", "rel", "export", "--out", payload, "--db", dbPath, "--min-events", "5")
+	if err != nil {
+		t.Fatalf("ent rel export: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已导出 1 个会话") {
+		t.Fatalf("导出数目不对：%s", out)
+	}
+	// 假批处理：每行只有 ok=true，没有 out
+	fake := filepath.Join(dir, "out.jsonl")
+	if err := os.WriteFile(fake, []byte(`{"i":0,"ok":true}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, "ent", "rel", "import", "--in", fake, "--from", payload, "--db", dbPath)
+	if err == nil {
+		t.Fatalf("谎报成功的批处理必须失败，实际成功：\n%s", out)
+	}
+	if !strings.Contains(err.Error(), "没有任何可解析的回执") && !strings.Contains(err.Error(), "缺了") {
+		t.Fatalf("失败原因要说清是「回执缺了/不可解析」，得到：%v", err)
+	}
+	// 水位不许推进：这个会话还在待抽里（下一轮自然重挑）
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, done := db.RelationState().Sessions[sid]; done {
+		t.Fatal("假批处理失败时不该推进水位（否则这个会话永远丢失）")
+	}
+}
+
+// TestRelImportRejectsBadRows 五类拒收在 CLI 上也要能看见分布（store 用例只管计数）。
+func TestRelImportRejectsBadRows(t *testing.T) {
+	dbPath, sid, ev := relFixture(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var port, model int64
+	if err := db.R().QueryRow(`SELECT id FROM entities WHERE key='18201'`).Scan(&port); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.R().QueryRow(`SELECT id FROM entities WHERE key='Qwen3-Embedding-0.6B'`).Scan(&model); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	payload := filepath.Join(dir, "in.jsonl")
+	if out, err := runCLI(t, "ent", "rel", "export", "--out", payload, "--db", dbPath, "--min-events", "5"); err != nil {
+		t.Fatalf("export: %v\n%s", err, out)
+	}
+	// 一条合法 + 一条缺证据 + 一条类型越界
+	reply, _ := json.Marshal(map[string]any{"relations": []map[string]any{
+		{"from": port, "to": model, "type": "runs_on", "evidence": ev},
+		{"from": port, "to": model, "type": "runs_on"},
+		{"from": port, "to": model, "type": "likes", "evidence": ev},
+	}})
+	fake := filepath.Join(dir, "out.jsonl")
+	line, _ := json.Marshal(map[string]any{"id": sid, "out": string(reply)})
+	if err := os.WriteFile(fake, append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "ent", "rel", "import", "--in", fake, "--from", payload, "--db", dbPath)
+	if err != nil {
+		t.Fatalf("import 不该失败：%v\n%s", err, out)
+	}
+	for _, want := range []string{"接受 1 条", "拒收 2 条", "no_evidence 1", "bad_type 1"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("输出缺少 %q：\n%s", want, out)
+		}
+	}
+	st, err := db.LLMRelationStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Total != 1 || st.Sessions != 1 {
+		t.Fatalf("落库结果不对：%+v", st)
+	}
+}
+
+// TestRelBaseTierRejected base 档不许回写关系（即使只有 1 条，那也是模型产出的数据）。
+func TestRelBaseTierRejected(t *testing.T) {
+	dbPath, _, _ := relFixture(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MetaSet("tier", "base"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	t.Setenv("MNEMO_TIER", "base")
+	dir := t.TempDir()
+	payload := filepath.Join(dir, "in.jsonl")
+	if err := os.WriteFile(payload, []byte(`{"id":"x","payload":"y"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "ent", "rel", "import", "--in", payload, "--from", payload, "--db", dbPath)
+	if err == nil {
+		t.Fatalf("base 档应当拒绝：\n%s", out)
+	}
+	if !strings.Contains(err.Error(), "需要模型") {
+		t.Fatalf("拦截信息要说明为什么，得到：%v", err)
+	}
+}

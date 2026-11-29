@@ -8,7 +8,13 @@ import (
 	"github.com/nekoleamo/mnemo/internal/entity"
 )
 
-// 实体层（B1）：把 notes / facts / doc_chunks 里的形态实体抽成 entities + entity_mentions。
+// 实体层（B1）：把 notes / facts / cards / doc_chunks 里的形态实体抽成 entities + entity_mentions。
+//
+// 为什么把 **cards** 也算一类源（2026-11-29 加，B2 的前置）：B2 的素材就是"一个会话的卡"，
+// 而它的两条硬规矩是"两端必须是本会话提到过的实体"。只从 notes/facts 抽的话，
+// 真库里 424 个有卡的会话只有 79 个能凑出 ≥2 个实体（一条事实平均只带 1 个）——
+// 关系层会在"素材不足"上卡死，而这不是模型的问题。卡的标题/摘要/关键词正是"这个会话在讲什么"，
+// 抽它就等于给每个会话一份自己的实体清单。
 //
 // 三条设计约束（方案 §3.3 / §4.4）：
 //  1. **派生数据**：不进 `sync`、不进 `export --md`，对端自己重建；
@@ -20,13 +26,14 @@ const (
 	entWMNote = "ent_wm_note"
 	entWMFact = "ent_wm_fact"
 	entWMDoc  = "ent_wm_doc"
+	entWMCard = "ent_wm_card"
 )
 
 // EntExtractStats 一轮抽取的账面。
 type EntExtractStats struct {
-	Notes, Facts, DocChunks int // 处理过的源行数
-	Mentions                int // 写进去的提及数
-	Entities                int // 涉及的去重实体数
+	Notes, Facts, Cards, DocChunks int // 处理过的源行数
+	Mentions                       int // 写进去的提及数
+	Entities                       int // 涉及的去重实体数
 }
 
 // SourceKind 提及来源（与 entity_mentions.src_kind 一一对应）。
@@ -34,6 +41,7 @@ const (
 	SrcNote     = "note"
 	SrcFact     = "fact"
 	SrcDocChunk = "doc_chunk"
+	SrcCard     = "card"
 )
 
 // ResetEntities 清空实体层并把水位归零（抽完规则改过时用）。
@@ -76,6 +84,7 @@ func (d *DB) ExtractEntities(batch int) (EntExtractStats, error) {
 	srcs := []src{
 		{SrcNote, entWMNote, d.entNoteRows},
 		{SrcFact, entWMFact, d.entFactRows},
+		{SrcCard, entWMCard, d.entCardRows},
 		{SrcDocChunk, entWMDoc, d.entDocRows},
 	}
 	for _, s := range srcs {
@@ -120,6 +129,8 @@ func (d *DB) ExtractEntities(batch int) (EntExtractStats, error) {
 			st.Notes = len(rows)
 		case SrcFact:
 			st.Facts = len(rows)
+		case SrcCard:
+			st.Cards = len(rows)
 		default:
 			st.DocChunks = len(rows)
 		}
@@ -152,6 +163,16 @@ func (d *DB) entNoteRows(wm int64, limit int) ([]entSrcRow, error) {
 func (d *DB) entFactRows(wm int64, limit int) ([]entSrcRow, error) {
 	// subject + claim 一起抽：主体里也常有实体（"18201 端口是 reranker"）
 	q := `SELECT id, subject || ' ' || claim, project, COALESCE(session_id,''), built_at FROM facts WHERE id > ?1 ORDER BY id`
+	if limit > 0 {
+		q += ` LIMIT ` + itoa64(int64(limit))
+	}
+	return d.scanEntRows(q, wm)
+}
+
+func (d *DB) entCardRows(wm int64, limit int) ([]entSrcRow, error) {
+	// 标题 + 摘要 + 关键词：这三段是"这个会话在讲什么"的最小充分材料（正文 text 更大但更吵）
+	q := `SELECT id, title || ' ' || digest || ' ' || keywords, project, session_id, built_at
+		FROM cards WHERE id > ?1 ORDER BY id`
 	if limit > 0 {
 		q += ` LIMIT ` + itoa64(int64(limit))
 	}
@@ -326,6 +347,8 @@ func (d *DB) entMentions(entID int64, limit int) ([]EntMention, error) {
 			m.Ref = "note:" + itoa64(m.SrcID)
 		case SrcFact:
 			m.Ref = "fact:" + itoa64(m.SrcID)
+		case SrcCard:
+			m.Ref = "card:" + itoa64(m.SrcID)
 		case SrcDocChunk:
 			if rel != "" {
 				m.Ref = "doc:" + rel + ":" + itoa64(int64(from)) + "-" + itoa64(int64(to))
@@ -404,7 +427,7 @@ func (d *DB) EntStats() (total, mentions int, byKind []EntKindCount, err error) 
 // EntWatermarks 各源已抽到的 id 水位（`ent stats` 显示"未抽多少"用）。
 func (d *DB) EntWatermarks() map[string]int64 {
 	out := map[string]int64{}
-	for _, k := range []string{entWMNote, entWMFact, entWMDoc} {
+	for _, k := range []string{entWMNote, entWMFact, entWMCard, entWMDoc} {
 		if v, err := d.MetaGet(k); err == nil && v != "" {
 			out[k], _ = strconv.ParseInt(v, 10, 64)
 		}
@@ -413,7 +436,7 @@ func (d *DB) EntWatermarks() map[string]int64 {
 }
 
 // EntBacklog 每类源还有多少行没抽（id 大于水位数）。
-func (d *DB) EntBacklog() (notes, facts, docChunks int, err error) {
+func (d *DB) EntBacklog() (notes, facts, cards, docChunks int, err error) {
 	wm := d.EntWatermarks()
 	count := func(table, key string) int {
 		var n int
@@ -423,7 +446,8 @@ func (d *DB) EntBacklog() (notes, facts, docChunks int, err error) {
 		}
 		return n
 	}
-	return count("notes", entWMNote), count("facts", entWMFact), count("doc_chunks", entWMDoc), nil
+	return count("notes", entWMNote), count("facts", entWMFact), count("cards", entWMCard),
+		count("doc_chunks", entWMDoc), nil
 }
 
 // itoa64 小工具（避免为两处整数转换 import strconv 两次）。

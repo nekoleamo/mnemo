@@ -84,6 +84,11 @@ func llmSteps() []llmStep {
 			imp:    []string{"note", "links", "--judge", "--import", "{out}", "--from", "{in}"},
 		},
 		{
+			Key: "rel-extract", Label: "关系层", quota: 20, quotaEnv: "MNEMO_LLM_REL_MAX",
+			export: []string{"ent", "rel", "export", "--out", "{in}", "--limit", "LIMIT"},
+			imp:    []string{"ent", "rel", "import", "--in", "{out}", "--from", "{in}"},
+		},
+		{
 			Key: "page-llm", Label: "模型写页", quota: 5, quotaEnv: "MNEMO_LLM_PAGE_MAX",
 			// 页是聚类派生出来的：没有页就没有素材，先跑零模型的抽取式写页
 			pre:    []string{"page", "build", "--max-pages", "LIMIT"},
@@ -115,6 +120,12 @@ func llmPending(db *store.DB, key string) (int, string) {
 			return 0, err.Error()
 		}
 		return n, "事件数 ≥20 且还没有事实的会话"
+	case "rel-extract":
+		n, err := db.RelationsBacklog(20)
+		if err != nil {
+			return 0, err.Error()
+		}
+		return n, "有卡且事件 ≥20、还没抽过关系的会话"
 	case "synth-generate":
 		n, err := db.Doc2QueryBacklog()
 		if err != nil {
