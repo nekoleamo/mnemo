@@ -11,6 +11,7 @@ import (
 
 	"github.com/nekoleamo/mnemo/internal/docs"
 	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/tier"
 )
 
 // docCmd 外部文档层：索引目录里的文本文件，供召回引用。
@@ -34,7 +35,7 @@ func docCmd() *cobra.Command {
   MNEMO_PRIOR_DOC=0.3 mnemo recall "…"      # 召回侧加权
 注入默认永远不读 doc 层（那是对话主链路，预算最先崩）。`,
 	}
-	c.AddCommand(docIndexCmd(), docLsCmd(), docStatsCmd(), docRmCmd(), docFindCmd(), docRootsCmd())
+	c.AddCommand(docIndexCmd(), docLsCmd(), docStatsCmd(), docRmCmd(), docFindCmd(), docRootsCmd(), docVectorCmd())
 	return c
 }
 
@@ -198,6 +199,8 @@ func docIndexCmd() *cobra.Command {
 func docFindCmd() *cobra.Command {
 	var dbPath, format string
 	var limit, bytes int
+	var weight float64
+	var vecTimeout time.Duration
 	c := &cobra.Command{
 		Use:   "find <查询>",
 		Short: "在已索引的文档里找（纯文档检索，不碰会话召回）",
@@ -207,7 +210,10 @@ func docFindCmd() *cobra.Command {
   recall  会话记忆（做过什么、定过什么）
   doc find 外部资料（哪份文档/代码里写过这个）
 
-结果带 文件:行号区间，可直接跳过去。`,
+结果带 文件:行号区间，可直接跳过去。
+
+pro 档下默认再走一条向量路（跨语言/释义问靠它），两路加权 RRF 融合；
+` + "`--w 0`" + ` 或 MNEMO_DOC_VECTOR=0 退回纯 FTS（输出与没这项能力时逐字节一致）。`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			db, err := store.Open(dbPath)
@@ -216,11 +222,31 @@ func docFindCmd() *cobra.Command {
 			}
 			defer db.Close()
 			q := strings.Join(args, " ")
+			// 向量路的三个旋钮（档位 > 开关 > 权重）：base 档永不调模型，
+			// 因为 base 的承诺就是"零模型"，一次误调就让那句话不可信。
+			w := weight
+			if w < 0 {
+				w = envFloatDefault("MNEMO_DOC_VECTOR_W", 2.0)
+			}
+			if envIntOr("MNEMO_DOC_VECTOR", 1) == 0 {
+				w = 0
+			}
+			info := docs.VecInfo{State: "skipped", Why: "off"}
+			if w > 0 && !tier.Allows(tier.Resolve(db.Tier()), "doc-vector") {
+				w = 0
+				info.Why = "tier"
+			}
+			if vecTimeout <= 0 {
+				vecTimeout = time.Duration(envIntOr("MNEMO_DOC_VECTOR_TIMEOUT_MS", 300)) * time.Millisecond
+			}
 			t0 := time.Now()
-			hits, err := docs.Find(db, q, limit)
+			hits, vinfo, err := docs.FindWith(db, q, limit, docs.VecOpt{Weight: w, Timeout: vecTimeout, OutPerFile: 2})
 			lat := int(time.Since(t0).Milliseconds())
 			if err != nil {
 				return err
+			}
+			if w <= 0 {
+				vinfo = info // 档位关的那条要标 tier，不是 off
 			}
 			// 记一笔使用日志（mode='doc'）。
 			//
@@ -236,7 +262,12 @@ func docFindCmd() *cobra.Command {
 			})
 			out := cmd.OutOrStdout()
 			if format == "json" {
-				return json.NewEncoder(out).Encode(hits)
+				// 对象而不是裸数组（A2）：向量路被跳过时必须能看见**为什么**，
+				// 否则"跨语言查不到"会变成一个查不出原因的谜。
+				return json.NewEncoder(out).Encode(struct {
+					docs.VecInfo
+					Hits []docs.Hit `json:"hits"`
+				}{VecInfo: vinfo, Hits: hits})
 			}
 			if len(hits) == 0 {
 				fmt.Fprintln(out, "没有命中（先 mnemo doc index <dir>；或换个更具体的词）")
@@ -252,6 +283,9 @@ func docFindCmd() *cobra.Command {
 					fmt.Fprintf(out, "   %s\n", line)
 				}
 			}
+			if vinfo.State == "skipped" && vinfo.Why != "off" {
+				fmt.Fprintf(cmd.ErrOrStderr(), "（向量路跳过：%s）\n", vinfo.Why)
+			}
 			return nil
 		},
 	}
@@ -260,6 +294,41 @@ func docFindCmd() *cobra.Command {
 	f.IntVar(&limit, "limit", 8, "最多几条")
 	f.IntVar(&bytes, "bytes", 600, "每条最多显示多少字节")
 	f.StringVar(&format, "format", "text", "输出格式：text|json")
+	f.Float64Var(&weight, "w", -1, "向量路权重（0=只用 FTS；-1=按 MNEMO_DOC_VECTOR_W，默认 2.0）")
+	f.DurationVar(&vecTimeout, "vec-timeout", 0, "查询向量化超时（默认 MNEMO_DOC_VECTOR_TIMEOUT_MS=300ms）")
+	return c
+}
+
+// docVectorCmd 文档段的向量层（pro 档）：只剩一个回滚动作。
+//
+// 建向量走 `mnemo vector build --kind doc`（与磁盘/内存打交道的那套码在 internal/docs），
+// stats 也挂在 vector 下 —— 运维习惯是"向量的事找 vector"，而清理是**危险的**那一侧
+// （清完 doc find 立刻掉回纯 FTS），所以它跟着 doc 走、一眼看到是文档层的动作。
+func docVectorCmd() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "vector",
+		Short: "文档段向量层的清理（建向量用 mnemo vector build --kind doc）",
+	}
+	var dbPath string
+	clear := &cobra.Command{
+		Use:   "clear",
+		Short: "删掉全部文档段向量（回滚：doc find 立刻退回纯 FTS）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			n, err := db.ClearDocVectors()
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "已删除 %d 条文档段向量（doc find 退回纯 FTS）\n", n)
+			return nil
+		},
+	}
+	clear.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.AddCommand(clear)
 	return c
 }
 

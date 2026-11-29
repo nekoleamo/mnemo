@@ -123,6 +123,10 @@ var All = []Capability{
 			"本机只常驻 0.6B（200 MB / 25 ms）；4B 与线上是升级项，见 docs/embedding-选型.md"},
 	{Key: "vector-build", Name: "构建会话向量（调 embedding 服务）", Kind: Model, Default: false,
 		Note: "离线一次，480 会话约 3.5 分钟"},
+	{Key: "doc-vector", Name: "文档段向量（doc find 内部两路 RRF）", Kind: Model, Default: false,
+		Note: "离线一次 `vector build --kind doc`（5810 段 / 1.5~3 分钟，int8 只占 5.9 MB）；" +
+			"查：pro 档下 doc find 自动融合，跨语言问是它唯一的战场；超时/服务不在线静默退回纯 FTS；" +
+			"**不进会话召回、不进注入尾部**（主链路预算不动）"},
 	{Key: "synth-generate", Name: "离线生成合成问（走模型）", Kind: ModelOffline, Default: false,
 		Note: "mnemo 本身不调模型：export → 外部批处理 → import，所以这条是 pro 的'流程'而不是运行时"},
 	{Key: "note-refine", Name: "笔记改写（零模型找候选 + LLM 补全自包含）", Kind: ModelOffline, Default: false,

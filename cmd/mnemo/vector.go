@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nekoleamo/mnemo/internal/digest"
+	"github.com/nekoleamo/mnemo/internal/docs"
 	"github.com/nekoleamo/mnemo/internal/retrieve"
 	"github.com/nekoleamo/mnemo/internal/store"
 	"github.com/nekoleamo/mnemo/internal/vector"
@@ -45,10 +46,13 @@ func vectorBuildCmd() *cobra.Command {
 		conc    int
 		timeout time.Duration
 		limit   int
+		kind    string
+		force   bool
+		rebuild bool
 	)
 	c := &cobra.Command{
 		Use:   "build",
-		Short: "重建会话向量（整表替换；需要 embedding 服务在线）",
+		Short: "重建向量（会话：整表替换；doc：按文件增量）",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			db, err := store.Open(dbPath)
 			if err != nil {
@@ -60,6 +64,14 @@ func vectorBuildCmd() *cobra.Command {
 			// 一次误调就会让"零模型"这句话不再可信。
 			if err := requireTierFor(db, "vector-build"); err != nil {
 				return err
+			}
+			switch kind {
+			case "doc":
+				return buildDocVectors(cmd, db, url, model, batch, limit, timeout, force, rebuild)
+			case "", "session":
+				// 走下方原有的会话路径
+			default:
+				return fmt.Errorf("--kind 只接受 session（默认）或 doc，得到 %q", kind)
 			}
 
 			rows, err := db.R().Query(`SELECT id, COALESCE(title,''), COALESCE(project,'') FROM sessions
@@ -121,8 +133,50 @@ func vectorBuildCmd() *cobra.Command {
 	c.Flags().IntVar(&batch, "batch", 16, "每批多少条")
 	c.Flags().IntVar(&conc, "concurrency", 0, "并发请求数（0=自动：本机 1、线上 4。见 docs/embedding-选型.md）")
 	c.Flags().DurationVar(&timeout, "timeout", 120*time.Second, "单批请求超时")
-	c.Flags().IntVar(&limit, "limit", 0, "最多处理多少个会话（0=全部）")
+	c.Flags().IntVar(&limit, "limit", 0, "最多处理多少个会话 / 文件（0=全部）")
+	c.Flags().StringVar(&kind, "kind", "session", "哪一层：session（会话画像，默认）| doc（文档段）")
+	c.Flags().BoolVar(&force, "force", false, "忽略水位全部重算（改了切段/归一化规则必须用它）")
+	c.Flags().BoolVar(&rebuild, "rebuild", false, "先清空该层向量再建")
 	return c
+}
+
+// buildDocVectors `vector build --kind doc`：文档段向量（A2）。
+//
+// 与会话向量差别很大，所以单独一段：会话是"整表替换 + 按会话画像分段"，doc 是
+// "按文件增量 + 判据是 docs.mtime/bytes"。混在一个函数里只会让改一边的人踩到另一边。
+// 档位用的是新登记的能力 `doc-vector`（pro）：只建文档向量、不建会话向量是真实场景，
+// 借用 `vector-build` 会让"我只开了文档向量"看起来像配错了。
+func buildDocVectors(cmd *cobra.Command, db *store.DB, url, model string, batch, limit int,
+	timeout time.Duration, force, rebuild bool) error {
+	if err := requireTierFor(db, "doc-vector"); err != nil {
+		return err
+	}
+	cfg := vector.ResolveConfig(db)
+	if url == "" {
+		url = cfg.URL
+	}
+	if model == "" {
+		model = cfg.Model
+	}
+	if url == "" || model == "" {
+		return fmt.Errorf("还没配 embedding 目标（没有内置默认值）：\n" +
+			"  mnemo model set embed_url http://127.0.0.1:18201   # 本地 llama.cpp / TEI / 任意 OpenAI 兼容\n" +
+			"  mnemo model set embed_model <模型名>                # 必须与服务实际加载的一致")
+	}
+	client := vector.New(url, model, timeout).WithKey(cfg.Key)
+	res, err := docs.BuildVectors(cmd.Context(), db, client, docs.BuildOpt{
+		Batch: batch, Limit: limit, Force: force, Rebuild: rebuild, Out: cmd.OutOrStdout(),
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(cmd.OutOrStdout(),
+		"已写入 %d 段 / %d 个文件（%s，维度 %d），水位命中跳过 %d 个文件，用时 %s\n",
+		res.Chunks, res.Docs, model, res.Dim, res.Skipped, res.Elapsed.Round(time.Second))
+	if res.Chunks > 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), "用法：pro 档下 doc find 自动带上向量路（MNEMO_DOC_VECTOR=0 可关）")
+	}
+	return nil
 }
 
 // vectorRun 一次建向量的结果。
@@ -587,7 +641,7 @@ func buildSessionVectors(ctx context.Context, db *store.DB, client *vector.Clien
 }
 
 func vectorStatsCmd() *cobra.Command {
-	var dbPath string
+	var dbPath, kind string
 	c := &cobra.Command{
 		Use:   "stats",
 		Short: "看向量层规模、覆盖与新鲜度",
@@ -598,6 +652,12 @@ func vectorStatsCmd() *cobra.Command {
 			}
 			defer db.Close()
 			out := cmd.OutOrStdout()
+			if kind == "doc" {
+				return docVectorStats(cmd, db)
+			}
+			if kind != "" && kind != "session" {
+				return fmt.Errorf("--kind 只接受 session（默认）或 doc，得到 %q", kind)
+			}
 			n, dim, model, err := db.VectorCounts()
 			if err != nil {
 				return err
@@ -627,7 +687,59 @@ func vectorStatsCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().StringVar(&kind, "kind", "session", "哪一层的向量：session（会话，默认）| doc（文档段）")
 	return c
+}
+
+// docVectorStats `vector stats --kind doc`：覆盖 % / 模型 / 陈旧文件数。
+//
+// "陈旧"= 文件的 mtime/size 与建向量时记的水位不一致（改了没重建）。这一列比覆盖率更
+// 重要：覆盖率 100% 但全是旧规则算的向量，跨语言查不到时会让人以为"向量没用"，
+// 而不是"向量过期了"。
+func docVectorStats(cmd *cobra.Command, db *store.DB) error {
+	out := cmd.OutOrStdout()
+	models, err := db.DocVectorModels()
+	if err != nil {
+		return err
+	}
+	if len(models) == 0 {
+		fmt.Fprintln(out, "库里没有文档段向量（跑 mnemo vector build --kind doc，需要 pro 档与 embedding 服务）")
+		return nil
+	}
+	docsList, err := db.ListDocs("", 1_000_000)
+	if err != nil {
+		return err
+	}
+	for _, m := range models {
+		with, total, err := db.DocVectorCoverage(m.Model)
+		if err != nil {
+			return err
+		}
+		pct := 0.0
+		if total > 0 {
+			pct = 100 * float64(with) / float64(total)
+		}
+		fmt.Fprintf(out, "文档段向量 %d 段 · 维度 %d · 模型 %s\n", m.Chunks, m.Dim, m.Model)
+		fmt.Fprintf(out, "覆盖 %d/%d 段（%.0f%%）\n", with, total, pct)
+		st := db.DocVectorState(m.Model)
+		if st.BuiltAt > 0 {
+			age := time.Since(time.UnixMilli(st.BuiltAt))
+			fmt.Fprintf(out, "构建于 %s（%s 前）\n",
+				time.UnixMilli(st.BuiltAt).Format("2006-01-02 15:04"), age.Round(time.Minute))
+		}
+		stale := 0
+		for _, d := range docsList {
+			if st.Files[fmt.Sprint(d.ID)] != fmt.Sprintf("%d:%d", d.MTime, d.Bytes) {
+				stale++
+			}
+		}
+		fmt.Fprintf(out, "陈旧 %d/%d 个文件（改了没重建；mnemo vector build --kind doc 增量补齐）\n", stale, len(docsList))
+	}
+	if len(models) > 1 {
+		fmt.Fprintln(out, "⚠️ 库里有多个模型的向量：换过模型必须 doc vector clear 后重建（不同模型的向量空间不可比）")
+	}
+	fmt.Fprintln(out, "用法：pro 档下 doc find 自动融合（MNEMO_DOC_VECTOR_W 调权重，0=关）")
+	return nil
 }
 
 // envIntOr 读整数环境变量（index 的派生层刷新与 vector build 共用）。

@@ -538,7 +538,7 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 			ok("英文合成问 %d 条，覆盖 %d/%d 个英文会话%s", enQ, covered, en, hint)
 		}
 	}
-	checkDocLayer(out, db)
+	checkDocLayer(out, warn, ok, db)
 	checkProjectNormalized(out, warn, ok, db)
 	checkRedactHealth(out, warn, ok, db)
 	checkDeadTables(out, warn, ok, db)
@@ -695,7 +695,7 @@ func checkNotesHealth(out io.Writer, warn func(string, ...any), ok func(string, 
 // checkDocLayer 文档层体检：只报"有没有索引"，并且**必须**说明它默认不参与召回。
 //
 // 这一行是"默认关"的可观察性保证：人能看到已索引多少，但不会被误导成"它现在在生效"。
-func checkDocLayer(out io.Writer, db *store.DB) {
+func checkDocLayer(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
 	st, err := db.DocStats()
 	if err != nil {
 		return
@@ -717,6 +717,26 @@ func checkDocLayer(out io.Writer, db *store.DB) {
 		state = "默认：提问式查询挂尾部参考（不占排名、注入不读）；关掉用 MNEMO_DOC_TAIL=0"
 	}
 	fmt.Fprintf(out, "· 文档层：%d 文件 / %d 段 · %s\n", st.Docs, st.Chunks, state)
+
+	// A2：文档段向量的覆盖。只在 pro 档报 —— base 档本来就不许调模型，报了只会制造噪音。
+	//
+	// 为什么值得一行（2026-11-29）：这条路的失败形态是"跨语言问查不到"，
+	// 用户会把它归因成"向量没用"，而不是"pro 开了但没建向量"。0% 必须是可见的。
+	if tier.Resolve(db.Tier()) == tier.Pro {
+		with, total, err := db.DocVectorCoverage("")
+		if err != nil || total == 0 {
+			return
+		}
+		models, _ := db.DocVectorModels()
+		switch {
+		case with == 0:
+			warn("文档段向量 0/%d 段：pro 档已开但没建 → 跨语言提问（英文问中文文档）只能靠字面匹配 → mnemo vector build --kind doc", total)
+		case with < total:
+			ok("文档段向量 %d/%d 段（%d 个模型）：缺的是新索引的段 → mnemo vector build --kind doc（maintain 会顺手补）", with, total, len(models))
+		default:
+			ok("文档段向量 %d/%d 段（%d 个模型）", with, total, len(models))
+		}
+	}
 }
 
 // checkProjectNormalized project 归一化体检（B0 / v14）。

@@ -183,6 +183,17 @@ func maintainCmd() *cobra.Command {
 				}
 			}
 
+			// 3.5) 文档段向量增量（A2，pro 档）：只补"改过/新增"的文件，每轮最多 40 个。
+			//
+			//     为什么接在维护里：不改这一段的话，用户改了文档就得记得手动
+			//     `vector build --kind doc` —— 那是"把保鲜外包给用户"，和 doc roots
+			//     自动索引同一个教训。base 档 / 没配 embedding 时直接跳过（零模型承诺）。
+			if n, verr := incrementalDocVectors(cmd.Context(), db, 40); verr != nil {
+				fmt.Fprintf(out, "  文档向量增量失败：%v（继续）\n", verr)
+			} else if n > 0 {
+				notes = append(notes, fmt.Sprintf("文档向量 +%d 文件", n))
+			}
+
 			// 4) 页的新鲜度标记（只标记，不改人工页正文 —— 见 page refresh 的注释）
 			if stale, cleared, err := markStalePages(db); err == nil {
 				if stale > 0 {
@@ -687,6 +698,29 @@ func noteProposeLimit(backlog int) noteProposeQuota {
 	default:
 		return noteProposeQuota{limit: 20, perSession: 2}
 	}
+}
+
+// incrementalDocVectors 文档段向量的增量（A2）：只补改过/新增的文件，每轮限量。
+//
+// 与 incrementalVectors（会话向量）分开：两者判据不同（会话按"有没有新事件"，
+// 文档按 docs.mtime+bytes 水位），失败互不牵连 —— 文档向量挂了不该拖住会话侧。
+func incrementalDocVectors(ctx context.Context, db *store.DB, limit int) (int, error) {
+	if !tier.Allows(tier.Resolve(db.Tier()), "doc-vector") {
+		return 0, nil
+	}
+	cfg := retrieve.ResolveEmbed(db)
+	if !cfg.Configured() {
+		return 0, nil
+	}
+	if cfg.Remote() && cfg.Key == "" {
+		return 0, fmt.Errorf("线上 embedding 缺 key（export %s=…）", cfg.KeyEnv)
+	}
+	client := vector.New(cfg.URL, cfg.Model, 120*time.Second).WithKey(cfg.Key)
+	res, err := docs.BuildVectors(ctx, db, client, docs.BuildOpt{Batch: 16, Limit: limit})
+	if err != nil {
+		return 0, err
+	}
+	return res.Docs, nil
 }
 
 // incrementalVectors 维护里的向量增量：只补"缺向量/模型变了/有新事件"的会话，每轮限量。

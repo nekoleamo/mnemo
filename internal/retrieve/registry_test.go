@@ -35,6 +35,14 @@ func TestRegistryCoversCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 2026-11-29（A2）：embedding 的配置解析搬到了 internal/vector（docs 包也要用，
+	// 而 retrieve 已经 import docs，反向引用成环）。注册表仍在本包，所以扫描要跟过去 ——
+	// 否则 MNEMO_EMBED_* 会变成"登记了但代码里没人读"的假警报。
+	moved, err := filepath.Glob(filepath.Join("..", "vector", "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files = append(files, moved...)
 	fset := token.NewFileSet()
 	inCode := map[string]string{} // key → 文件:行
 	for _, f := range files {

@@ -332,6 +332,7 @@ func isBinary(data []byte) bool {
 
 // Hit 一次文档检索的命中。
 type Hit struct {
+	ChunkID  int64   `json:"-"` // doc_chunks.id：融合排序与向量路的关节，不进对外 JSON（A2 起才需要它）
 	DocID    int64   `json:"doc_id"`
 	Rel      string  `json:"rel"`
 	Lang     string  `json:"lang"`
@@ -376,6 +377,22 @@ func findWithGate(db *store.DB, query string, limit int, cosGate float64) ([]Hit
 	if limit <= 0 {
 		limit = 8
 	}
+	out, err := ftsRanked(db, query, cosGate)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ftsRanked 纯 FTS 路的完整候选（排序好的前 20 条，**不按 limit 截断**）。
+//
+// 为什么单独拆出来（A2）：向量融合要的是"每条的排名"而不是"前 N 条"，
+// 而 w=0 时必须逐字节回到改造前的输出 —— 两条路共用同一个排序函数，就不存在
+// "关闭向量后走的是另一份代码"这种偏差（TestDocFindRRFWeightZeroByteIdentical 钉住）。
+func ftsRanked(db *store.DB, query string, cosGate float64) ([]Hit, error) {
 	norm := store.Normalize(query)
 	qtokens := strings.Fields(store.Bigrams(norm))
 	if len(qtokens) == 0 {
@@ -436,7 +453,7 @@ func findWithGate(db *store.DB, query string, limit int, cosGate float64) ([]Hit
 			score *= docPhraseBonus
 		}
 		out = append(out, Hit{
-			DocID: doc.ID, Rel: doc.Rel, Lang: doc.Lang,
+			ChunkID: id, DocID: doc.ID, Rel: doc.Rel, Lang: doc.Lang,
 			LineFrom: c.LineFrom, LineTo: c.LineTo, Text: c.Text, Score: score,
 		})
 	}
@@ -449,9 +466,6 @@ func findWithGate(db *store.DB, query string, limit int, cosGate float64) ([]Hit
 		}
 		return out[a].LineFrom < out[b].LineFrom
 	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
 	return out, nil
 }
 

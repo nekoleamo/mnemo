@@ -14,6 +14,7 @@ import (
 
 	"github.com/nekoleamo/mnemo/internal/docs"
 	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/tier"
 )
 
 // docCase 文档评测集的一条：真值 = 目标文件（`docs.rel` 逐字一致）+ 一条校验短语。
@@ -108,6 +109,9 @@ func benchDocCmd() *cobra.Command {
 		dbPath, setPath, outPath string
 		save                     bool
 		showMiss                 int
+		weight                   float64
+		rk                       float64
+		opf                      int
 	)
 	c := &cobra.Command{
 		Use:   "doc",
@@ -127,8 +131,18 @@ func benchDocCmd() *cobra.Command {
 				return err
 			}
 			defer db.Close()
+			// 向量路权重：与 `doc find` 同一套解析（--w > 环境变量 > 默认 1.0，base 档永远关）。
+			// 评测必须能拿同一份语料、同一个库扫不同权重 —— "改前跑一次/改后跑一次" 不算 A/B。
+			w := weight
+			if w < 0 {
+				w = envFloatDefault("MNEMO_DOC_VECTOR_W", 2.0)
+			}
+			if envIntOr("MNEMO_DOC_VECTOR", 1) == 0 || !tier.Allows(tier.Resolve(db.Tier()), "doc-vector") {
+				w = 0
+			}
 			stats, misses, err := docEval(cases, func(q string, limit int) ([]docs.Hit, error) {
-				return docs.Find(db, q, limit)
+				hits, _, err := docs.FindWith(db, q, limit, docs.VecOpt{Weight: w, K: rk, OutPerFile: opf})
+				return hits, err
 			})
 			if err != nil {
 				return err
@@ -216,6 +230,9 @@ func benchDocCmd() *cobra.Command {
 	f.BoolVar(&save, "save", false, "把结果落库（kind=doc，含分类明细）")
 	f.IntVar(&showMiss, "show-miss", 10, "打印多少条漏召回样例")
 	f.StringVar(&outPath, "out", "", "把结果表写到文件")
+	f.Float64Var(&weight, "w", -1, "向量路权重（0=纯 FTS；-1=按 MNEMO_DOC_VECTOR_W，默认 2.0）")
+	f.Float64Var(&rk, "k", 0, "RRF 平滑常数（0=默认，见 docs.VecOpt.K）")
+	f.IntVar(&opf, "out-per-file", 2, "输出里每份文件最多几条（0=不限；0 时按环境不设限）")
 	return c
 }
 

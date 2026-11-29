@@ -3,6 +3,30 @@
 只记**用户看得见**的变化：新增能力、口径变化、破坏性改动。内部重构、调参过程、
 被否决的实验不写在这里（它们在各文档与 `bench-tuning.md`）。
 
+## 未发布
+
+### 用户看得见的变化
+
+- **`doc find` 变准**（A1，零模型，base 档可用）：打分从自算余弦换成 FTS5 `bm25`（带字段权重）
+  + 测试/夹具文件与目录页降权 + 章节面包屑 + 路径列。`doc-30` hit@3 9 → 15。
+- **跨语言文档检索**（A2，pro 档新能力 `doc-vector`）：文档段 int8 向量 + 两路加权 RRF，
+  只在 `doc find` 内部融合。`doc-30` hit@3 **15 → 20**、hit@8 18 → 26，跨语言那 8 条 1/8 → 5/8；
+  代价是 p95 3 → 64 ms（本机 0.6B 单次请求本身 ~35 ms）。`MNEMO_DOC_VECTOR=0` 退回纯 FTS，
+  输出与 A1 逐字节一致。三条新命令：`vector build --kind doc` / `vector stats --kind doc` /
+  `doc vector clear`，`maintain` 会顺手做增量。
+- **前端/事实/笔记/卡片的 `project` 归一化补齐**（B0）：以前写路径存裸路径（`/Users/…/mnemo`），
+  比较侧是精确匹配 → `--project mnemo` 一条都匹配不到。现在写路径统一过 `Normalize`，
+  存量用 `db normalize-projects --apply` 回填（`--revert` 可回滚）。
+- **实体层**（B1/B1.5，零模型）：`mnemo ent find/ls/stats/graph` —— 端口、路径、包、命令、
+  env 键、模型名六类形态实体 + 共现边。不参与召回排名、不进 MCP 工具面。
+
+### 内部/口径
+
+- schema v14（只加列与建表：`doc_chunks.heading/text_rel`、`entities/entity_mentions`、
+  `relations`、三张表的 `project_raw`）。升级前自动快照。
+- `mnemo doc find --format json` 的输出从裸数组变成对象（`{"vector":…,"hits":[…]}`）：
+  向量路被跳过时必须能看见**为什么**（`timeout|unconfigured|notbuilt|tier|shape`）。
+
 ## v0.1.0 · 首发（2026-11-29）
 
 本地优先的 agent 记忆层，第一次发布。产物是纯静态二进制（五平台 + Windows zip，均 ≤20 MB），
