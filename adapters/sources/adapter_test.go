@@ -280,7 +280,8 @@ cases:
 	rows := dump(t, db)
 	joined := strings.Join(rows, "\n")
 	for _, want := range []string{
-		"|fake|fake|/w|/w|",
+		// project 归一成目录名（B0），cwd 保留原值 —— 两者本来就是不同的东西
+		"|fake|fake|w|/w|",
 		"|assistant|turn|好的|",
 		`|assistant|tool_call|{"cmd":"ls","n":1}|bash||`,
 		"|user|turn|开个新会话|",

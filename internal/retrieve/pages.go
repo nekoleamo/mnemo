@@ -6,6 +6,9 @@ import (
 	"strings"
 
 	"github.com/nekoleamo/mnemo/internal/store"
+
+	// 别名 proj：这些函数有个同名的 `project string` 参数（查询用的项目名）
+	proj "github.com/nekoleamo/mnemo/internal/project"
 )
 
 // pagePrefix 页在召回结果里的伪会话 ID 前缀（与 note: 同构，`page:3` 不会撞真实会话）。
@@ -95,7 +98,7 @@ func (r *Recaller) pageHits(ctx context.Context, norm, project string) map[strin
 			continue
 		}
 		score := w * cos
-		if project != "" && p.Project != project && p.Project != "*" {
+		if project != "" && !proj.Same(p.Project, project) && p.Project != "*" {
 			score *= envFloat("MNEMO_PAGE_OFFPROJECT", 0.6)
 		}
 		out[PageSessionID(id)] = score

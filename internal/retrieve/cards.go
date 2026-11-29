@@ -4,6 +4,9 @@ import (
 	"context"
 
 	"github.com/nekoleamo/mnemo/internal/store"
+
+	// 别名 proj：这些函数有个同名的 `project string` 参数（查询用的项目名）
+	proj "github.com/nekoleamo/mnemo/internal/project"
 )
 
 // 卡路（cards）的默认权重与下限。
@@ -80,7 +83,7 @@ func (r *Recaller) cardHits(ctx context.Context, norm, project string, evN int) 
 			continue
 		}
 		score := w * cos
-		if project != "" && c.Project != "" && c.Project != project && off != 1 {
+		if project != "" && c.Project != "" && !proj.Same(c.Project, project) && off != 1 {
 			score *= off
 		}
 		out[c.SessionID] = score

@@ -8,6 +8,9 @@ import (
 	"unicode"
 
 	"github.com/nekoleamo/mnemo/internal/store"
+
+	// 别名 proj：这些函数有个同名的 `project string` 参数（查询用的项目名）
+	proj "github.com/nekoleamo/mnemo/internal/project"
 )
 
 // notePrefix 笔记在召回结果里的伪会话 ID 前缀。
@@ -121,7 +124,7 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string) map[strin
 		if n.State == "provisional" {
 			score *= noteProvisionalW
 		}
-		if project != "" && n.Project != project && n.Project != "*" && off != 1 {
+		if project != "" && !proj.Same(n.Project, project) && n.Project != "*" && off != 1 {
 			score *= off
 		}
 		// importance 进排序（默认 0 = 只做同分 tie-break，现状不变）。
@@ -146,8 +149,11 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string) map[strin
 // 只有 accepted 的笔记算数：全被取代的项目名与猜错的名字一样没有意义。
 func (r *Recaller) hasNoteProject(ctx context.Context, project string) bool {
 	var one int
+	// 拼写不敏感（`fooproj` / `foo-proj` / `foo_proj` 是同一个项目）：SQL 侧用同一个键，
+	// 免得 Go 侧与 SQL 侧给出两种判断。
 	err := r.db.R().QueryRowContext(ctx,
-		`SELECT 1 FROM notes WHERE state IN ('accepted','provisional') AND project = ?1 LIMIT 1`, project).Scan(&one)
+		`SELECT 1 FROM notes WHERE state IN ('accepted','provisional')
+		   AND REPLACE(REPLACE(lower(project),'-',''),'_','') = ?1 LIMIT 1`, proj.KeySpelling(project)).Scan(&one)
 	return err == nil && one == 1
 }
 

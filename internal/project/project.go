@@ -47,9 +47,36 @@ func Normalize(p string) string {
 		}
 	}
 	if i := strings.LastIndexByte(q, '/'); i >= 0 {
-		return q[i+1:]
+		last := q[i+1:]
+		// v14/B0（2026-11-29）：取了最后一段**还要再判一次家目录**。
+		// 实测库里有 `Users/you` 这种相对形态（cards 59 条），旧逻辑取最后一段得到
+		// `nekoleamo` —— 它不是项目名，而是家目录，应该落成 `*`。
+		if last == "" || isHome(last) {
+			return All
+		}
+		return last
 	}
 	return q
+}
+
+// Same 两个项目名是不是同一个项目（**大小写/连字符/下划线不敏感**）。
+//
+// 为什么要它（§3.2 两个漏之一）：同一项目在不同人手里写成 `foo-proj` / `fooproj` /
+// `foo_proj` 是常事，而比较侧都是精确匹配 —— 结果就是“项目偏向”静默失效。
+// 契约：**只用于比较，不改存储形态**（存储里保留原名，靠回填把路径形态归一）。
+func Same(a, b string) bool {
+	return KeySpelling(a) == KeySpelling(b)
+}
+
+// KeySpelling 比较用的拼写键：Normalize 后去 `-`/`_`、转小写。
+//
+// 单独导出是因为 SQL 侧的精确匹配（`project = ?`）也要用同一个键，
+// 否则 Go 侧与 SQL 侧会出现“同一个项目两种判断”。
+func KeySpelling(p string) string {
+	s := strings.ToLower(Normalize(p))
+	s = strings.ReplaceAll(s, "-", "")
+	s = strings.ReplaceAll(s, "_", "")
+	return s
 }
 
 // isHome 判断是否家目录本身（含"只有用户名"这种 harness 只存相对信息的写法）。

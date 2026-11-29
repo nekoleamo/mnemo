@@ -539,6 +539,7 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		}
 	}
 	checkDocLayer(out, db)
+	checkProjectNormalized(out, warn, ok, db)
 	checkRedactHealth(out, warn, ok, db)
 	checkDeadTables(out, warn, ok, db)
 	checkSchemaDrift(out, warn, db)
@@ -716,6 +717,28 @@ func checkDocLayer(out io.Writer, db *store.DB) {
 		state = "默认：提问式查询挂尾部参考（不占排名、注入不读）；关掉用 MNEMO_DOC_TAIL=0"
 	}
 	fmt.Fprintf(out, "· 文档层：%d 文件 / %d 段 · %s\n", st.Docs, st.Chunks, state)
+}
+
+// checkProjectNormalized project 归一化体检（B0 / v14）。
+//
+// 为什么值得占一行：写路径没走 Normalize 是**现存缺陷**，而它的表现是"项目偏向静默失效"——
+// 不报错、不告警，只是笔记/事实的排序不再偏向当前项目。回填（`mnemo db normalize-projects`）
+// 之后这一行应变成 0；回填是可选作业，所以非 0 只算 warn 而不是 problem（不阻断使用）。
+func checkProjectNormalized(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	total, sample, err := db.NonNormalizedProjects(3)
+	if err != nil {
+		return
+	}
+	if total == 0 {
+		ok("project 已规范化（sessions/facts/notes/cards 无待回填）")
+		return
+	}
+	var parts []string
+	for _, it := range sample {
+		parts = append(parts, fmt.Sprintf("%s #%s %s→%s", it.Table, it.ID, truncRunes(it.From, 24), it.To))
+	}
+	warn("%d 条 project 还不规范（样本：%s）→ mnemo db normalize-projects --dry 先看，--apply 真改",
+		total, strings.Join(parts, "；"))
 }
 
 // checkPagesHealth 页层体检：条数 + bigram 缺失 + 成员会话失效 + stale。

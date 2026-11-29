@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"strconv"
 	"strings"
+
+	"github.com/nekoleamo/mnemo/internal/project"
 )
 
 // Fact 一条事实：`subject` 在当前项目里"是/要/不能"什么。
@@ -56,6 +58,8 @@ func (d *DB) UpsertFacts(fs []Fact) (added, superseded, dup int, err error) {
 	defer tx.Rollback()
 	now := NowMS()
 	for _, f := range fs {
+		// B0：写路径统一过 Normalize（见 notes.go 同一处注释）
+		f.Project = project.Normalize(f.Project)
 		key := FactKey(f.Subject)
 		if key == "" || strings.TrimSpace(f.Claim) == "" {
 			continue
@@ -145,7 +149,7 @@ func (d *DB) ApplyFactChanges(cs []FactChange) (FactApplyStats, error) {
 			f := c.Fact
 			// Project 是作用域，以 FactChange.Project 为准：载荷里写了别的项目就是调用方搞错了，
 			// 静默按载荷写会把事实塞进不该去的项目（跨项目串味比丢一条难查得多）
-			if f.Project != "" && f.Project != c.Project {
+			if f.Project != "" && !project.Same(f.Project, c.Project) {
 				st.Dropped++
 				continue
 			}
@@ -360,6 +364,9 @@ func (d *DB) ListFacts(project, state string, limit int) ([]Fact, error) {
 	if limit <= 0 {
 		limit = 200
 	}
+	// 过滤参数也过一遍 Normalize：用户手打 `--project /Users/.../mnemo` 与 `mnemo` 都该命中
+	// （存储侧已经归一，读侧不归一会让"同一个项目两种写法"在 CLI 上表现成两种结果）。
+	project = normProject(project)
 	where := "WHERE (?1 = '' OR project = ?1)"
 	args := []any{project}
 	switch state {

@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"strconv"
 	"strings"
+
+	"github.com/nekoleamo/mnemo/internal/project"
 )
 
 // Card 会话卡：一个会话的"一眼摘要"（零模型从 events/sessions 算出）。
@@ -43,6 +45,8 @@ func (d *DB) UpsertCard(c Card) (int64, error) {
 	if c.Text == "" {
 		c.Text = CardText(c.Title, c.Digest, c.Keywords)
 	}
+	// B0：写路径统一过 Normalize（见 notes.go 同一处注释）
+	c.Project = project.Normalize(c.Project)
 	now := NowMS()
 	res, err := d.w.Exec(`INSERT INTO cards(session_id, project, title, digest, lead, keywords, text, text_bigram,
 		events_n, last_event, ts, built_at)
@@ -238,9 +242,10 @@ func (d *DB) ListCards(project string, limit int) ([]Card, error) {
 	if limit <= 0 {
 		limit = 50
 	}
+	// 过滤参数归一（见 ListFacts 同一处注释）
 	rows, err := d.R().Query(`SELECT id, session_id, project, title, digest, lead, keywords, text,
 		events_n, last_event, ts, built_at FROM cards
-		WHERE (?1 = '' OR project = ?1) ORDER BY ts DESC LIMIT ?2`, project, limit)
+		WHERE (?1 = '' OR project = ?1) ORDER BY ts DESC LIMIT ?2`, normProject(project), limit)
 	if err != nil {
 		return nil, err
 	}

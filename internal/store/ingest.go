@@ -11,6 +11,8 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/nekoleamo/mnemo/internal/redact"
+
+	"github.com/nekoleamo/mnemo/internal/project"
 )
 
 // InlineMax events.text 内联保留的字节数（也就是进 FTS 的部分）。
@@ -151,6 +153,9 @@ func (d *DB) FailCursor(sourceID string, cause error) error {
 
 // UpsertSession 写会话元信息（重复索引时只补变化字段，不覆盖已算出的摘要）。
 func (d *DB) UpsertSession(s SessionRow) error {
+	// B0：sessions.project 在 adapter 里就是裸 cwd（adapter.go:247），写路径统一过 Normalize。
+	// 不归一的话 `--project mnemo` 筛不到会话，而笔记/事实已经归一一半，两边判断还不一致。
+	s.Project = project.Normalize(s.Project)
 	_, err := d.w.Exec(`INSERT INTO sessions
 		(id, source_id, harness, project, cwd, started_at, ended_at, turn_count, title)
 		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)

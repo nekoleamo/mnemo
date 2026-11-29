@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/nekoleamo/mnemo/internal/project"
 )
 
 // 显式记忆（notes）：人写 / 模型提议的短文本。
@@ -82,6 +84,22 @@ func (d *DB) AddNote(n Note) (int64, error) {
 	text := strings.TrimSpace(n.Text)
 	if text == "" {
 		return 0, fmt.Errorf("笔记文本不能为空")
+	}
+	if n.Project == "" {
+		n.Project = "*"
+	}
+	// B0（v14）：写路径统一过 Normalize。
+	//
+	// 为什么在这里而不是各个调用方：这道口子以前**没接上**（`project.Normalize` 只被
+	// timeline / synth rules / mcp / cluster 四处用），于是 notes/facts/cards 存的是裸路径，
+	// 而比较侧是精确匹配 —— `--project mnemo` 匹配不到存着 `/Users/.../mnemo` 的那 60 条笔记，
+	// 项目偏向静默失效。单一入口 + 一条用例，比修四个调用方可靠。
+	//
+	// **例外：`scope='repo'` 不归一**。仓库内记忆（`.mnemo/memory.jsonl`）的 project 存的是
+	// 仓库根的**绝对路径**，它同时是"这条结论属于哪个仓库"的定位键（note.go 里 `project = repoRoot`）；
+	// 归一成目录名会让两个同名仓库的仓库记忆混成一份。
+	if n.Scope != "repo" {
+		n.Project = project.Normalize(n.Project)
 	}
 	if n.Project == "" {
 		n.Project = "*"
@@ -172,7 +190,9 @@ func (d *DB) ListNotes(project, kind, state string, limit int) ([]Note, error) {
 		COALESCE(importance,0)
 		FROM notes WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR kind = ?2) AND (?3 = '' OR state = ?3)
 		ORDER BY updated_at DESC, id DESC LIMIT ?4`
-	rows, err := d.r[0].Query(q, project, kind, state, limit)
+	// 过滤参数归一（见 ListFacts 同一处注释）；scope='repo' 的笔记存的是仓库绝对路径，
+	// 用目录名筛选时匹配不到，这是设计使然（仓库记忆按仓库文件走，不按项目名筛）。
+	rows, err := d.r[0].Query(q, normProject(project), kind, state, limit)
 	if err != nil {
 		return nil, err
 	}

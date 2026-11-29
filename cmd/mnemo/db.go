@@ -40,9 +40,9 @@ var deadTables = []string{
 func dbCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "db",
-		Short: "库维护：备份 / 补缺对象 / 清死表 / 压缩",
+		Short: "库维护：备份 / 补缺对象 / 清死表 / 压缩 / 回填 project",
 	}
-	c.AddCommand(dbBackupCmd(), dbRepairCmd(), dbPruneCmd(), dbCompactCmd())
+	c.AddCommand(dbBackupCmd(), dbRepairCmd(), dbPruneCmd(), dbCompactCmd(), dbNormalizeProjectsCmd())
 	return c
 }
 
