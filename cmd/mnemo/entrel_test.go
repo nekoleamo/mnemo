@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,5 +154,54 @@ func TestRelBaseTierRejected(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "需要模型") {
 		t.Fatalf("拦截信息要说明为什么，得到：%v", err)
+	}
+}
+
+// TestRelMaterialConclusions ①-c 的素材开关：结论集必须是"本会话的 active 事实 + 带出处"。
+//
+// 这条守着实验的**前提**（否则 ①-c 的负结果会被误读成"prompt 不行"）：
+// 结论集里每行都要带一个真实的 event id，模型才有可能给出合法 evidence。
+// 实测的失败原因不是格式，而是"实体与结论几乎不重叠 + 可连边的断言只有 60 条"（§111.7）。
+func TestRelMaterialConclusions(t *testing.T) {
+	dbPath, sid, ev := relFixture(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// 两条结论：素材少于 2 条时不值得花一次调用（一条结论连不出关系）
+	if _, _, _, err := db.UpsertFacts([]store.Fact{
+		{Project: "mnemo", Subject: "向量服务端口", Claim: "本地 embedding 服务跑在 127.0.0.1:18201",
+			SessionID: sid, EventIDs: fmt.Sprint(ev)},
+		{Project: "mnemo", Subject: "向量模型", Claim: "向量模型用 Qwen3-Embedding-0.6B",
+			SessionID: sid, EventIDs: fmt.Sprint(ev)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExtractEntities(0); err != nil { // 事实也要进实体层，否则实体表里少一端
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	payload := filepath.Join(dir, "in.jsonl")
+	if out, err := runCLI(t, "ent", "rel", "export", "--out", payload, "--db", dbPath,
+		"--min-events", "5", "--material", "conclusions"); err != nil {
+		t.Fatalf("export: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		ID      string `json:"id"`
+		Payload string `json:"payload"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &rec); err != nil {
+		t.Fatalf("导出文件不是 {\"id\",\"payload\"}：%v", err)
+	}
+	if !strings.Contains(rec.Payload, "ev:") {
+		t.Fatalf("结论集素材必须带出处编号（否则模型给不出合法 evidence）：\n%s", rec.Payload)
+	}
+	if !strings.Contains(rec.Payload, "127.0.0.1:18201") {
+		t.Fatalf("结论集素材必须包含本会话的事实 claim：\n%s", rec.Payload)
 	}
 }

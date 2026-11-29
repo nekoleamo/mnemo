@@ -465,3 +465,59 @@ func (d *DB) RelationsBacklog(minEvents int) (int, error) {
 	}
 	return n, rows.Err()
 }
+
+// RelConclusion 一条"结论"（事实）——①-c 的素材单元。
+//
+// 为什么改用事实当素材：卡片是"这个会话在讲什么"的**摘要**，模型只能从摘要里挑最像关系的写法，
+// 于是"相关当依赖""方向反了"两类错原样复现（实测两个模型精度都是 71%，见 §110/§111）。
+// 事实是**一句话结论**（"models.json 新增 aiping 源：baseUrl …"），里面天然带关系且可核对。
+type RelConclusion struct {
+	FactID  int64
+	Subject string
+	Claim   string
+	Events  []int64 // 出处 event id（模型必须引用其中之一）
+}
+
+// SessionConclusions 这个会话的结论集（active 事实，最多 max 条）。
+//
+// 只取 active：superseded/invalid 是"曾经成立"，拿它们连边会连出已经作废的关系。
+func (d *DB) SessionConclusions(sid string, max int) ([]RelConclusion, error) {
+	if max <= 0 {
+		max = 12
+	}
+	rows, err := d.R().Query(`SELECT id, subject_raw, claim, COALESCE(event_ids,'')
+		FROM facts WHERE session_id = ?1 AND state = 'active'
+		ORDER BY id LIMIT ?2`, sid, max)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RelConclusion
+	for rows.Next() {
+		var c RelConclusion
+		var evs string
+		if err := rows.Scan(&c.FactID, &c.Subject, &c.Claim, &evs); err != nil {
+			return nil, err
+		}
+		c.Subject = strings.TrimSpace(c.Subject)
+		c.Claim = strings.TrimSpace(c.Claim)
+		for _, part := range strings.Split(evs, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			var id int64
+			if _, err := fmt.Sscanf(part, "%d", &id); err == nil && id > 0 {
+				c.Events = append(c.Events, id)
+			}
+		}
+		if c.Claim == "" {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}

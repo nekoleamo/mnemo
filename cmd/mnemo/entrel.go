@@ -38,6 +38,7 @@ func entRelExportCmd() *cobra.Command {
 	var dbPath, outPath, session string
 	var limit, minEvents, maxEntities int
 	var redo bool
+	var material string
 	c := &cobra.Command{
 		Use:   "export",
 		Short: "导出待抽关系的会话素材（JSONL：{\"id\",\"payload\"}）",
@@ -85,7 +86,7 @@ func entRelExportCmd() *cobra.Command {
 				if limit > 0 && n >= limit {
 					break
 				}
-				payload, err := relPayload(db, sid, maxEntities)
+				payload, err := relPayload(db, sid, maxEntities, material)
 				if err != nil || payload == "" {
 					continue // 没卡/没实体：这个会话没素材，跳过而不是整批失败
 				}
@@ -112,6 +113,7 @@ func entRelExportCmd() *cobra.Command {
 	f.IntVar(&minEvents, "min-events", 20, "只处理事件数 ≥N 的会话")
 	f.IntVar(&maxEntities, "max-entities", 24, "每个会话最多列多少个实体（payload ≤2 KB）")
 	f.BoolVar(&redo, "redo", false, "连已抽过的会话也重导（换提示词/换模型后手工重跑）")
+	f.StringVar(&material, "material", "card", "素材来源：card（卡摘要，默认）| conclusions（本会话的结论集，见实测记录 §111.7）")
 	return c
 }
 
@@ -146,12 +148,39 @@ const relPayloadPrompt = `你在维护一个本地记忆库的「关系层」。
 本会话提到过的实体（方括号里是 id，from/to 只能填这些）：
 %s`
 
+// relPayloadPromptConclusions ①-c 的提示词：素材换成**结论集**（事实），每条带出处编号。
+//
+// 与卡片版的差别只有两处：素材是"一句话结论"而不是摘要，且出处编号挂在结论行上
+// （模型必须引用其中之一）。其余（闭集 4 类、必带 evidence、没有就空数组）一个字不改 ——
+// 这样对照组才干净：只换了素材，没换任务定义。
+const relPayloadPromptConclusions = `你在维护一个本地记忆库的「关系层」。素材是**一个会话里的结论**（一条条事实，每行带出处编号），以及它在库里被提到过的实体（带 id）。
+
+任务：抽出实体之间的**带类型关系**，最多 6 条；没有就返回空数组。
+
+输出（**只输出这一行 JSON**，不要别的文字）：
+{"relations":[{"from":17,"to":41,"type":"runs_on","evidence":123456}]}
+
+四种类型（闭集，只能选这四类）：
+- depends_on：from 依赖 to（包/服务/脚本/配置的依赖关系）
+- replaced_by：from 被 to 取代（换了模型、换了端口、换了方案、迁移、改名）
+- runs_on：from 运行在 to 上（服务跑在某端口 / 某机器 / 某模型 / 某运行时）
+- caused_by：from 的原因是 to（这个报错/这个问题由某个改动或配置引起）
+
+规则：
+1. from/to 必须是素材实体列表里的 id，**不许新造**，两端都必须是本会话出现过的；
+2. evidence 必须是上面某条结论后面的出处编号（ev: 后面那串），只能引用本会话；
+3. 只有结论里明确表述时才输出（"可能""大概""也许"不算）；拿不准就不要输出；
+4. 同一对实体同一种关系只写一条；一个会话最多 6 条；
+5. type 只能取上面四个值。
+
+素材（本会话的结论，ev: 后面是出处编号）：
+%s
+
+本会话提到过的实体（方括号里是 id，from/to 只能填这些）：
+%s`
+
 // relPayload 拼一个会话的素材（≤2 KB 量级）：卡 + 实体表 + 带出处编号的候选句。
-func relPayload(db *store.DB, sid string, maxEntities int) (string, error) {
-	card, err := db.CardBySessionID(sid)
-	if err != nil {
-		return "", err
-	}
+func relPayload(db *store.DB, sid string, maxEntities int, material string) (string, error) {
 	briefs, err := db.SessionRelEntities(sid, maxEntities)
 	if err != nil || len(briefs) < 2 {
 		// 少于两个实体不存在"关系"，别浪费一次调用
@@ -160,6 +189,25 @@ func relPayload(db *store.DB, sid string, maxEntities int) (string, error) {
 	var eb strings.Builder
 	for _, b := range briefs {
 		fmt.Fprintf(&eb, "- [%d] %s %s · 提了 %d 次\n", b.ID, b.Kind, oneLine(b.Key, 60), b.N)
+	}
+	if material == "conclusions" {
+		cons, err := db.SessionConclusions(sid, 12)
+		if err != nil || len(cons) < 2 {
+			return "", nil // 结论太少也不值得花一次调用（一条结论连不出关系）
+		}
+		var mb strings.Builder
+		for _, c := range cons {
+			ev := "-"
+			if len(c.Events) > 0 {
+				ev = fmt.Sprint(c.Events[0])
+			}
+			fmt.Fprintf(&mb, "- %s：%s （ev:%s）\n", oneLine(c.Subject, 24), oneLine(c.Claim, 120), ev)
+		}
+		return fmt.Sprintf(relPayloadPromptConclusions, mb.String(), eb.String()), nil
+	}
+	card, err := db.CardBySessionID(sid)
+	if err != nil {
+		return "", err
 	}
 	return fmt.Sprintf(relPayloadPrompt, factMaterial(db, card), eb.String()), nil
 }
