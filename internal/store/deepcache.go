@@ -111,7 +111,7 @@ func (d *DB) FrequentQueries(minHits, limit int, since int64) ([]QueryFreq, erro
 		limit = 50
 	}
 	rows, err := d.R().Query(`SELECT COALESCE(q,''), COALESCE(result_n,0), ts FROM query_log
-		WHERE COALESCE(q,'') <> '' AND ts >= ?1 ORDER BY ts DESC`, since)
+		WHERE COALESCE(q,'') <> '' AND ts >= ?1 AND mode NOT IN ('doc','ent') ORDER BY ts DESC`, since)
 	if err != nil {
 		return nil, err
 	}

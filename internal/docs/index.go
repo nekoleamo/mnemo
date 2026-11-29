@@ -44,6 +44,11 @@ type Opt struct {
 	MaxChunks  int      // 单文件最多几段（默认 400）
 	ChunkBytes int      // 单段目标字节（默认 800）
 	Dry        bool
+	// Force 无视 mtime+size 全部重切。
+	//
+	// 为什么需要：切段规则/派生列（A1 的 heading、text_rel）属于**索引器**，不体现在文件 mtime 上 ——
+	// 改完规则如果不强制重切，存量段会一直带着空列，看起来"功能没生效"。
+	Force bool
 }
 
 // Result 一次索引的结果（四个数字是"增量真的生效"的证据）。
@@ -162,7 +167,7 @@ func Index(db *store.DB, opt Opt) (Result, error) {
 		if err != nil {
 			return res, err
 		}
-		if exists && oldMTime == mtime && oldSize == int(info.Size()) {
+		if exists && !opt.Force && oldMTime == mtime && oldSize == int(info.Size()) {
 			res.Skipped++
 			continue
 		}
@@ -224,11 +229,33 @@ func Index(db *store.DB, opt Opt) (Result, error) {
 //
 // 行号是 1-based，且 line_to 是这一段的最后一行 —— 这决定了召回结果里
 // "internal/store/pages.go:120-168" 这样的引用能不能让人直接跳过去。
+//
+// A1（2026-11-29）：每段带一条**标题链面包屑**（`Heading`）。
+// 为什么需要它：目录页抢答（`docs/README.md` 一堆链接）与"哪一节讲过 X"都靠它 ——
+// 段自己的正文里往往没有标题词，只有归属才能把"这一节在讲构建"告诉打分器。
 func Split(text string, targetBytes, maxChunks int) []store.DocChunk {
 	lines := strings.Split(text, "\n")
 	var out []store.DocChunk
 	var cur []string
 	curStart := 1
+	// 标题栈：层级 → 标题文字。保留最近 3 级（再长的面包屑对检索无益，只是噪声）。
+	type hd struct {
+		level int
+		title string
+	}
+	var stack []hd
+	breadcrumb := func() string {
+		from := 0
+		if len(stack) > 3 {
+			from = len(stack) - 3
+		}
+		parts := make([]string, 0, len(stack)-from)
+		for _, h := range stack[from:] {
+			parts = append(parts, h.title)
+		}
+		return strings.Join(parts, " › ")
+	}
+	curHeading := ""
 	flush := func(end int) {
 		if len(cur) == 0 {
 			return
@@ -241,7 +268,7 @@ func Split(text string, targetBytes, maxChunks int) []store.DocChunk {
 		if len(out) >= maxChunks {
 			return
 		}
-		out = append(out, store.DocChunk{LineFrom: curStart, LineTo: end, Text: body})
+		out = append(out, store.DocChunk{LineFrom: curStart, LineTo: end, Text: body, Heading: curHeading})
 	}
 	for i, line := range lines {
 		lineNo := i + 1
@@ -249,6 +276,27 @@ func Split(text string, targetBytes, maxChunks int) []store.DocChunk {
 		// 段边界：标题行、空行（且当前段已经够长）
 		isHeading := strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "func ") ||
 			strings.HasPrefix(trimmed, "class ") || strings.HasPrefix(trimmed, "def ")
+		if isHeading {
+			// 标题行是**下一段的头部**，不是上一段的尾部：先在上一个标题行之前收口。
+			// （旧行为是把标题行当上一段的最后一行 —— 于是"§2.3 打分口径"这种标题
+			//   会算进上一节的正文里，面包屑也跟着错位。）
+			if len(cur) > 1 {
+				flush(lineNo - 1)
+			}
+			// 标题层级：markdown 数 `#`；代码（func/class/def）当二级，至少比文件级低一层。
+			level := strings.Count(trimmed, "#")
+			if level == 0 || !strings.HasPrefix(trimmed, "#") {
+				level = 2
+			}
+			title := strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+			// 去掉行尾的 `#`（`## 标题 ##` 也是合法 markdown）
+			title = strings.TrimSpace(strings.TrimRight(title, "#"))
+			for len(stack) > 0 && stack[len(stack)-1].level >= level {
+				stack = stack[:len(stack)-1]
+			}
+			stack = append(stack, hd{level: level, title: title})
+			curHeading = breadcrumb()
+		}
 		if len(cur) == 0 {
 			curStart = lineNo
 		}
@@ -257,7 +305,8 @@ func Split(text string, targetBytes, maxChunks int) []store.DocChunk {
 		for _, l := range cur {
 			size += len(l) + 1
 		}
-		boundary := (isHeading && len(cur) > 1) || (trimmed == "" && size >= targetBytes/2) || size >= targetBytes
+		// 标题行不再当 boundary（它已经收口过了）；剩下的只有空行与字节上限。
+		boundary := (trimmed == "" && size >= targetBytes/2) || size >= targetBytes
 		if boundary {
 			flush(lineNo)
 			curStart = lineNo + 1
@@ -292,12 +341,38 @@ type Hit struct {
 	Score    float64 `json:"score"`
 }
 
+// A1（2026-11-29）的打分口径：**bm25 + 文件角色降权 + 字段权重**。
+//
+// 为什么换掉自算 cos（§1.3 实测）：cos 的分母随段长变小，短代码行天然占优 —— 8 条人工问里
+// top1 只有 2/8；换成 FTS5 的 bm25（自带长度归一化）后 3/8。更重要的是 cos 闸 0.12 把答案
+// 挡在候补之外（候选覆盖 4/8 → 7/8），所以闸门降到 0.05，且**只当"候选入闸"，不参与排序**。
+const (
+	// docCosGate 候选入闸的余弦下限（只决定"进不进候选"）。
+	docCosGate = 0.05
+	// bm25 字段权重：heading > text > rel，text_bigram 是正文的 CJK 重复索引（给半权避免双计）。
+	docWHeading = 2.0
+	docWText    = 1.0
+	docWRel     = 0.8
+	docWBigram  = 0.5
+	// docPhraseBonus 原文命中的倍率（段里出现查询的 ≥8 字连续片段）。
+	// 用乘法而不是加法：bm25 的分数量级随语料变化，加法在那个尺度上没有意义。
+	docPhraseBonus = 1.6
+)
+
 // Find 纯文档检索（不碰会话召回）。
 //
 // 为什么要有独立入口：把文档段混进会话召回，实测虽能把"哪份文档写过 X"从 0/10 提到 5-6/10，
 // 但精确集 hit@1 858→783、notes-20 10/10/10→5/8/8 —— 文档段抢的是会话命中的位置。
 // 这是两种查询意图（"我在哪见过这句话" vs "这事当时怎么定的"），不该共用一条排名。
 func Find(db *store.DB, query string, limit int) ([]Hit, error) {
+	return findWithGate(db, query, limit, docCosGate)
+}
+
+// findWithGate 同 Find，但候选闸可指定。
+//
+// 为什么要把闸门做成参数：A1 的判据之一是"0.05 的候选集必须**包含** 0.12 的"
+// （TestDocCosGateLowIsSuperset）—— 降闸只许放宽、不许换人，这条只能靠两次同参调用来证明。
+func findWithGate(db *store.DB, query string, limit int, cosGate float64) ([]Hit, error) {
 	if limit <= 0 {
 		limit = 8
 	}
@@ -306,74 +381,33 @@ func Find(db *store.DB, query string, limit int) ([]Hit, error) {
 	if len(qtokens) == 0 {
 		return nil, nil
 	}
-	var ids []int64
-	// 两路候选：整串短语（精确）+ bigram OR（兜底）
-	sexpr := store.Bigrams(norm)
-	if sexpr != "" {
-		rows, err := db.R().Query(`SELECT rowid FROM doc_chunks_fts WHERE doc_chunks_fts MATCH ? ORDER BY rank LIMIT 40`,
-			`"`+sexpr+`"`)
-		if err == nil {
-			for rows.Next() {
-				var id int64
-				if rows.Scan(&id) == nil {
-					ids = append(ids, id)
-				}
-			}
-			rows.Close()
-		}
+	order, bm := docCandidates(db, norm, qtokens)
+	if len(order) == 0 {
+		return nil, nil
 	}
-	if len(ids) < 5 {
-		var parts []string
-		for _, t := range qtokens {
-			if len([]rune(t)) >= 2 {
-				parts = append(parts, `"`+t+`"`)
-			}
-		}
-		if len(parts) > 0 {
-			rows, err := db.R().Query(`SELECT rowid FROM doc_chunks_fts WHERE doc_chunks_fts MATCH ? ORDER BY rank LIMIT 40`,
-				strings.Join(parts, " OR "))
-			if err == nil {
-				for rows.Next() {
-					var id int64
-					if rows.Scan(&id) == nil {
-						ids = append(ids, id)
-					}
-				}
-				rows.Close()
-			}
-		}
+	if len(order) > 20 {
+		order = order[:20]
 	}
-	seen := map[int64]struct{}{}
-	var uniq []int64
-	for _, id := range ids {
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		uniq = append(uniq, id)
-	}
-	if len(uniq) > 20 {
-		uniq = uniq[:20]
-	}
-	chunks, docRows, err := db.DocChunksByIDs(uniq)
+	chunks, docRows, err := db.DocChunksByIDs(order)
 	if err != nil {
 		return nil, err
 	}
-
-	// 打分：查询词的覆盖率（cos）+ 路径命中加成。与 recall 的 noteScore 同一口径，
-	// 保证"文档检索"和"记忆检索"对同一句话的判断不会互相矛盾。
 	qset := map[string]struct{}{}
 	for _, t := range qtokens {
 		qset[t] = struct{}{}
 	}
 	var out []Hit
-	for _, c := range chunks {
+	for _, id := range order {
+		c, ok := chunks[id]
+		if !ok {
+			continue
+		}
 		doc, ok := docRows[c.DocID]
 		if !ok {
 			continue
 		}
-		// 用库里存好的 bigram（索引时就算过），别在查询路径上重算 ——
-		// 20 段 × 600 字的 Normalize+Bigrams 实测是这条路的真正大头。
+		// 候选入闸用余弦（廉价、只看"词覆盖了多少"）。用库里存好的 bigram，
+		// 别在查询路径上重算 —— 20 段 × 600 字的 Normalize+Bigrams 曾是这条路的大头。
 		bigram := c.Bigram
 		if bigram == "" {
 			bigram = store.Bigrams(store.Normalize(c.Text))
@@ -392,29 +426,14 @@ func Find(db *store.DB, query string, limit int) ([]Hit, error) {
 			continue
 		}
 		cos := float64(hit) / mathSqrt(float64(len(qset))*float64(len(have)))
-		score := cos
-		// 短语命中：段里出现查询的原文（或其中 ≥8 字的连续片段）时强加分。
-		// 这是"我在哪份文档里见过这句话"最直接的正信号，比逐词覆盖率准得多。
-		//
-		// 代价控制：DP 是 O(查询长度 × 段长度)，全跑会吃掉整条召回的预算
-		// （实测 tail 模式 p95 59→118 ms）。所以只在覆盖率够的候选上跑，且段截到 500 字符 ——
-		// 超过 500 字符的段落对"这句话在不在里面"没有额外信息。
-		if cos < 0.12 {
+		if cos < cosGate {
 			continue
 		}
-		// 短语命中用"8 字滑窗 + strings.Contains"探测，不用最长公共子串 DP。
-		// DP 是 O(查询长 × 段长)，自然语言查询上实测把 p50 从 10 拉到 18~29 ms；
-		// 而"这句话在不在里面"只需要一个 8 字窗口命中就够，纯子串查找快一个量级。
+		// 排序用 bm25（FTS5 返回负数，越小越好 → 取反变"越大越好"），再乘角色与原文命中。
+		score := -bm[id]
+		score *= roleWeight(doc.Rel, c.Text)
 		if phraseHit(norm, c.Text) {
-			score += 0.6
-		}
-		// 路径命中：只认"够长且像路径片段"的词（`store/pages`），不认 `note` 这种普通词
-		lowerRel := strings.ToLower(doc.Rel)
-		for t := range qset {
-			if len([]rune(t)) >= 5 && strings.Contains(lowerRel, t) {
-				score += 0.15
-				break
-			}
+			score *= docPhraseBonus
 		}
 		out = append(out, Hit{
 			DocID: doc.ID, Rel: doc.Rel, Lang: doc.Lang,
@@ -434,6 +453,102 @@ func Find(db *store.DB, query string, limit int) ([]Hit, error) {
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+// docCandidates 两路取候选并按 bm25 去重排序：整串短语（精确）+ bigram OR（兜底）。
+//
+// 返回值 order 是"最好的在前"的 rowid 列表，bm 是每个 rowid 的 bm25 原值（负数）。
+func docCandidates(db *store.DB, norm string, qtokens []string) (order []int64, bm map[int64]float64) {
+	bm = map[int64]float64{}
+	seen := map[int64]struct{}{}
+	add := func(q string) {
+		rows, err := db.R().Query(`SELECT rowid, bm25(doc_chunks_fts, ?2, ?3, ?4, ?5)
+			FROM doc_chunks_fts WHERE doc_chunks_fts MATCH ?1
+			ORDER BY bm25(doc_chunks_fts, ?2, ?3, ?4, ?5) LIMIT 40`,
+			q, docWHeading, docWText, docWRel, docWBigram)
+		if err != nil {
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var s float64
+			if rows.Scan(&id, &s) != nil {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				if s < bm[id] {
+					bm[id] = s // 两路都命中：取更好的那个
+				}
+				continue
+			}
+			seen[id] = struct{}{}
+			bm[id] = s
+			order = append(order, id)
+		}
+	}
+	// 整串短语：中文 bigram 串拼成一个短语查询，命中"这句话原样出现"的段。
+	if sexpr := store.Bigrams(norm); sexpr != "" {
+		add(`"` + sexpr + `"`)
+	}
+	// 兜底：bigram OR（短语没命中时仍要能按词命中）
+	if len(order) < 5 {
+		var parts []string
+		for _, t := range qtokens {
+			if len([]rune(t)) >= 2 {
+				parts = append(parts, `"`+t+`"`)
+			}
+		}
+		if len(parts) > 0 {
+			add(strings.Join(parts, " OR "))
+		}
+	}
+	return order, bm
+}
+
+// roleWeight 按"文件角色"降权（A1 第 2 项）。
+//
+// 依据（§1.3 实测）：换 bm25 后 2/3 的错答首条落在测试/夹具文件，1/3 落在目录页
+// （只有一堆链接的那一页）。两类文件的共同点是"词多但不回答问题"。
+//
+// 为什么不做扩展名先验：实测只值 top1 +1/8，且与角色降权同向重叠（方案 §0.2 决策一）。
+func roleWeight(rel, text string) float64 {
+	switch {
+	case isTestOrFixture(rel):
+		return 0.6
+	case isLinkDirectory(text):
+		return 0.85
+	default:
+		return 1.0
+	}
+}
+
+// isTestOrFixture 测试与夹具文件（`*_test.go` / `testdata/` / `*.bak`）。
+func isTestOrFixture(rel string) bool {
+	if strings.HasSuffix(rel, "_test.go") || strings.HasSuffix(rel, ".bak") {
+		return true
+	}
+	return strings.Contains(rel, "/testdata/") || strings.HasPrefix(rel, "testdata/")
+}
+
+// isLinkDirectory 这一段是不是"一堆链接"（目录页）。
+//
+// 为什么按链接密度而不是按文件名（"README.md ×0.85"）：项目根 README 是正经首页
+// （有正文，而且常常就是答案本身）—— 按文件名降权会把真答案一起压掉。
+// 目录页的特征是**过半的行都是链接**，这个判据在段的粒度上也成立，不需要额外存一列。
+func isLinkDirectory(text string) bool {
+	lines, links := 0, 0
+	for _, l := range strings.Split(text, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		lines++
+		if strings.Contains(l, "](") {
+			links++
+		}
+	}
+	return lines >= 3 && links*2 >= lines
 }
 
 // phraseHit 查询里有没有 ≥8 字的连续片段原样出现在文档段里。

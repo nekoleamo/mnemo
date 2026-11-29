@@ -34,6 +34,11 @@ type DocChunk struct {
 	LineTo   int
 	Text     string
 	Bigram   string // 索引时算好的 bigram（打分直接用，别在查询路径上重算）
+	// Heading 这一段所属的标题链面包屑（原始形态，如 "二、方案 › 2.1 维护做什么"）。
+	//
+	// 落库时转成 bigram 形态（与 text_bigram 同一套切词）—— unicode61 把连续汉字
+	// 当一个 token，不预切就搜不到；而这一列的存在意义就是给 FTS 当独立加权列。
+	Heading string
 }
 
 // DocRoots 读"自动索引的文档目录"配置（meta.doc_roots，JSON 数组）。
@@ -131,9 +136,14 @@ func (d *DB) ReplaceDoc(doc Doc, chunks []DocChunk) (int64, error) {
 		}
 	}
 	ts := nowMS()
+	// text_rel 存相对路径的 bigram 形态：A1 的"按文件名问"靠这一列。
+	// 为什么不是原样存：FTS 用 unicode61，连续汉字是一个 token，`环境变量` 搜不到 `docs/环境变量.md`
+	// 里的 `环境变量`（它被切成整段一个 token）；bigram 预切后 `环境` 才能命中。
+	relBigram := Bigrams(Normalize(doc.Rel))
 	for _, c := range chunks {
-		if _, err := tx.Exec(`INSERT INTO doc_chunks(doc_id, line_from, line_to, text, text_bigram, built_at)
-			VALUES (?,?,?,?,?,?)`, id, c.LineFrom, c.LineTo, c.Text, Bigrams(Normalize(c.Text)), ts); err != nil {
+		if _, err := tx.Exec(`INSERT INTO doc_chunks(doc_id, line_from, line_to, text, text_bigram, heading, text_rel, built_at)
+			VALUES (?,?,?,?,?,?,?,?)`, id, c.LineFrom, c.LineTo, c.Text, Bigrams(Normalize(c.Text)),
+			Bigrams(Normalize(c.Heading)), relBigram, ts); err != nil {
 			return 0, err
 		}
 	}

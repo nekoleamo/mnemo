@@ -124,9 +124,12 @@ func Brief(db *store.DB, recent int) (*BriefInfo, error) {
 	b.Sessions = count(`SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL`)
 	b.TodaySessions = count(`SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL AND started_at >= ?1`, dayStart)
 	b.WeekSessions = count(`SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL AND started_at >= ?1`, weekStart)
-	// 召回次数：query_log 里非 inject 的模式（inject 单独算"注入"）
-	b.TodayRecalls = count(`SELECT COUNT(*) FROM query_log WHERE ts >= ?1 AND mode <> 'inject'`, dayStart)
-	b.WeekRecalls = count(`SELECT COUNT(*) FROM query_log WHERE ts >= ?1 AND mode <> 'inject'`, weekStart)
+	// 召回次数：query_log 里非 inject 的模式（inject 单独算"注入"）。
+	//
+	// `doc`/`ent` 也排除：它们是**另一层的检索**（外部文档/实体），
+	// 混进来会让"今天召回了几次"这个数的含义跟着多一个入口默默变。
+	b.TodayRecalls = count(`SELECT COUNT(*) FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','doc','ent')`, dayStart)
+	b.WeekRecalls = count(`SELECT COUNT(*) FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','doc','ent')`, weekStart)
 	b.Notes = count(`SELECT COUNT(*) FROM notes`)
 	b.Pages = count(`SELECT COUNT(*) FROM pages`)
 

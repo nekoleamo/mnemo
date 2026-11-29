@@ -142,7 +142,7 @@ func docIndexCmd() *cobra.Command {
 	var dbPath string
 	var includes, excludes []string
 	var maxFileKB, chunkBytes, maxChunks int
-	var dry bool
+	var dry, force bool
 	c := &cobra.Command{
 		Use:   "index <dir>",
 		Short: "索引（或增量更新）一棵目录树",
@@ -156,7 +156,7 @@ func docIndexCmd() *cobra.Command {
 			t0 := time.Now()
 			res, err := docs.Index(db, docs.Opt{
 				Root: args[0], Includes: includes, Excludes: excludes,
-				MaxFileKB: maxFileKB, ChunkBytes: chunkBytes, MaxChunks: maxChunks, Dry: dry,
+				MaxFileKB: maxFileKB, ChunkBytes: chunkBytes, MaxChunks: maxChunks, Dry: dry, Force: force,
 			})
 			if err != nil {
 				return err
@@ -186,6 +186,7 @@ func docIndexCmd() *cobra.Command {
 	f.IntVar(&chunkBytes, "chunk-bytes", 800, "单段目标字节数")
 	f.IntVar(&maxChunks, "max-chunks", 400, "单文件最多切几段")
 	f.BoolVar(&dry, "dry", false, "只看会改什么")
+	f.BoolVar(&force, "force", false, "无视 mtime+size 全部重切（切段规则或派生列改过时必须用它）")
 	return c
 }
 

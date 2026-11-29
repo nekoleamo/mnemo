@@ -97,3 +97,30 @@ func TestFrequentQueries(t *testing.T) {
 		t.Fatalf("minHits=1 时应三条（两组合并 + 无空格那条 + 另一条）：%+v", all)
 	}
 }
+
+// TestFrequentQueriesIgnoresDocSurface doc/ent 的查询不能喂给深挖缓存。
+//
+// 为什么：`FrequentQueries` 的输出是"值得离线深挖哪句查询"，而深挖是拿**会话记忆**去答的。
+// 文档层的问题（"向量超时怎么配"）混进来会得到一份答非所问的会话摘要 ——
+// 而且 A0 之后 doc find 每次都记账，不滤就会天天往里灌。
+func TestFrequentQueriesIgnoresDocSurface(t *testing.T) {
+	db := openDeepTestDB(t)
+	for i := 0; i < 3; i++ {
+		if err := db.LogQuery(QueryLogRow{Mode: "doc", Q: "向量超时怎么配", ResultN: 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.LogQuery(QueryLogRow{Mode: "ent", Q: "18201", ResultN: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.LogQuery(QueryLogRow{Mode: "recall", Q: "召回怎么调权重", ResultN: 3}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.FrequentQueries(1, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Q != "召回怎么调权重" {
+		t.Fatalf("只该剩下会话召回那一条，得到 %+v", got)
+	}
+}
