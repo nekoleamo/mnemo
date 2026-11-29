@@ -48,6 +48,8 @@ func TestSchemaFresh(t *testing.T) {
 		"cards", "cards_fts",
 		"bench_results", "inject_log", "query_log", "embeddings",
 		"session_commits", "deep_cache", "facts",
+		// v14：实体与关系层（派生数据，读取端在 B1/B2 落）
+		"entities", "entity_mentions", "relations",
 	} {
 		var n int
 		if err := db.R().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = ?1`, name).Scan(&n); err != nil {
@@ -59,9 +61,12 @@ func TestSchemaFresh(t *testing.T) {
 	}
 
 	// 死表必须不存在（squash 的意义就在这里）
+	//
+	// ⚠️ `entities` 2026-11-29 从这份清单里拿掉了：v14 把实体层**启用**了（schema_v14.sql），
+	// 它与 `db prune` 的 deadTables 同源 —— 留着会把刚建的表当成死表删掉。
 	for _, name := range []string{
 		"event_symbols", "repo_notes", "handoffs", "tombstones", "jobs", "llm_calls",
-		"facts_fts", "entities", "edges", "observations", "observation_evidence",
+		"facts_fts", "edges", "observations", "observation_evidence",
 		"lsa_docs", "lsa_meta", "lsa_terms",
 	} {
 		var n int
@@ -117,6 +122,35 @@ func TestSchemaFresh(t *testing.T) {
 	}
 	if hasPrev != 1 {
 		t.Fatal("notes 应该有 prev_text 列（note review 的 diff 依赖它）")
+	}
+	// v14 的列必须直接在建表语句里（迁移侧走 ensureV14Columns 幂等补列，两边要等价）
+	for _, c := range []struct{ table, column string }{
+		{"doc_chunks", "heading"}, {"doc_chunks", "text_rel"},
+		{"facts", "project_raw"}, {"notes", "project_raw"}, {"cards", "project_raw"},
+	} {
+		var n int
+		if err := db.R().QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2`, c.table, c.column).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("%s 缺 %s 列（v14 的加列在 schema.sql 与迁移里不一致）", c.table, c.column)
+		}
+	}
+	// doc_chunks_fts 必须带上 v14 的两列 —— 漏了会让 A1 的"面包屑/路径加权"静默失效
+	docFTS, err := db.R().Query(`SELECT COUNT(*) FROM pragma_table_info('doc_chunks_fts') WHERE name IN ('heading','text_rel','text','text_bigram')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nf int
+	if docFTS.Next() {
+		if err := docFTS.Scan(&nf); err != nil {
+			docFTS.Close()
+			t.Fatal(err)
+		}
+	}
+	docFTS.Close()
+	if nf != 4 {
+		t.Fatalf("doc_chunks_fts 应有 4 列（heading/text/text_rel/text_bigram），得到 %d", nf)
 	}
 
 	// FTS 触发器要齐（漏 UPDATE 触发器会让"改了文本查不到"，实测踩过）

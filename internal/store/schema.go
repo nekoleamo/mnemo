@@ -13,7 +13,10 @@ import (
 // 换成一份完整的 schema.sql。理由是那时项目还没发布（tag v0.0.1、无 remote），
 // 而迁移历史里有一半在"建表 → 又删表"（v3/v7/v11），读它的人会被误导。
 // 发布之后这条路就走不了了：**从 v1 起，改 schema 必须写新的 schema_vN.sql**。
-const SchemaVersion = 13
+//
+// v14（2026-11-29，v0.1.0 之后的第一版）：文档层 heading/text_rel、实体/提及/关系三表、
+// project_raw 回滚三列 —— A/B 两条线共用的一次迁移，只加结构不改数据。
+const SchemaVersion = 14
 
 // schemaSQL 建库脚本（完整的最新版 schema，不是增量）。
 //
@@ -56,6 +59,9 @@ var schemaV12SQL string
 //go:embed schema_v13.sql
 var schemaV13SQL string
 
+//go:embed schema_v14.sql
+var schemaV14SQL string
+
 // SchemaSQL 返回建库脚本原文（测试与 init 命令用）。
 func SchemaSQL() string { return schemaSQL }
 
@@ -96,15 +102,8 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 	for ; v < SchemaVersion; v++ {
 		// 加列必须在**用到它的那一步之前**（v12 的 SQL 要拿 valid_at 回填），而 SQLite
 		// 没有 ADD COLUMN IF NOT EXISTS —— 所以每一步前面都幂等地补一次（表不存在就跳过）。
-		if v+1 >= 12 {
-			if err := ensureV12Columns(db); err != nil {
-				return err
-			}
-		}
-		if v+1 >= 13 {
-			if err := ensureV13Columns(db); err != nil {
-				return err
-			}
+		if err := ensureColumnSteps(db, v+1); err != nil {
+			return err
 		}
 		stmt := MigrationSQL(v)
 		if stmt == "" {
@@ -123,6 +122,51 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 	// 幂等：完成后写 meta.text_norm_version，后续打开直接跳过。
 	if err := finishTextNorm(db); err != nil {
 		return fmt.Errorf("v6 回填 text_norm: %w", err)
+	}
+	return nil
+}
+
+// ensureColumnSteps 跑到第 to 版为止的**Go 侧幂等加列**（SQL 迁移脚本依赖它们先就位）。
+//
+// 为什么单独抽出来：迁移用例（migrate_release_test 的幂等回放）也必须走同一套前置，
+// 以前那里手抄了一份 `ensureV12Columns` —— 加 v13/v14 时漏改就是"测试通过、真库炸"。
+func ensureColumnSteps(db *sql.DB, to int) error {
+	if to >= 12 {
+		if err := ensureV12Columns(db); err != nil {
+			return err
+		}
+	}
+	if to >= 13 {
+		if err := ensureV13Columns(db); err != nil {
+			return err
+		}
+	}
+	if to >= 14 {
+		if err := ensureV14Columns(db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureV14Columns v14 的五处加列：A1 的文档层两列 + B0 的三张回滚列。
+//
+// 必须在 schema_v14.sql 之前跑完 —— 重建的 doc_chunks_fts 直接用 heading/text_rel 当列名，
+// 缺列会在 `rebuild` 那一步报 `no such column`（升级失败而不是静默降级，这点是对的）。
+func ensureV14Columns(db *sql.DB) error {
+	for _, c := range []struct{ table, column, ddl string }{
+		{"doc_chunks", "heading", `ALTER TABLE doc_chunks ADD COLUMN heading TEXT NOT NULL DEFAULT ''`},
+		{"doc_chunks", "text_rel", `ALTER TABLE doc_chunks ADD COLUMN text_rel TEXT NOT NULL DEFAULT ''`},
+		{"facts", "project_raw", `ALTER TABLE facts ADD COLUMN project_raw TEXT`},
+		{"notes", "project_raw", `ALTER TABLE notes ADD COLUMN project_raw TEXT`},
+		{"cards", "project_raw", `ALTER TABLE cards ADD COLUMN project_raw TEXT`},
+	} {
+		if !tableExists(db, c.table) {
+			continue
+		}
+		if err := ensureColumn(db, c.table, c.column, c.ddl); err != nil {
+			return fmt.Errorf("v14 加 %s.%s: %w", c.table, c.column, err)
+		}
 	}
 	return nil
 }
@@ -263,6 +307,8 @@ func MigrationSQL(v int) string {
 		return schemaV12SQL
 	case 12:
 		return schemaV13SQL
+	case 13:
+		return schemaV14SQL
 	}
 	return ""
 }

@@ -22,13 +22,21 @@ const releasedV8Schema = "testdata/schema_v8_release.sql"
 // v9/v10/v11 的迁移链就是从这里开始的。
 const releasedV8 = 8
 
-// upgradeFromV8 造一个"发布版 v8 库"：应用历史 schema.sql，写几行用户数据，再塞一张
-// 升级过程完全不认识的自建表（用户/第三方插件写进去的东西，迁移不该碰）。
-func upgradeFromV8(t *testing.T) (dbPath string) {
+// releasedV13Schema 是 v0.1.0（已发布，SchemaVersion = 13）的建库脚本原文。
+//
+// 为什么还要专门加一个 v13 起点（而不是只靠 v8 那条链）：v8 → v14 一次跨 6 版，
+// 中途的东西在一条链上顺序发生，**看不出"刚发布的那个版本升一版"会不会坏**。
+// 而真实用户现在拿到的就是 v0.1.0 的库，第一个遇见 v14 的就是它。
+const releasedV13Schema = "testdata/schema_v13_release.sql"
+const releasedV13 = 13
+
+// upgradeFromRelease 造一个"发布版 vX 库"：应用该版本的 schema.sql 原文，写几行用户数据，
+// 再塞一张升级过程完全不认识的自建表（用户/第三方插件写进去的东西，迁移不该碰）。
+func upgradeFromRelease(t *testing.T, fixPath string, version int) (dbPath string) {
 	t.Helper()
-	fix, err := os.ReadFile(releasedV8Schema)
+	fix, err := os.ReadFile(fixPath)
 	if err != nil {
-		t.Fatalf("读 %s: %v", releasedV8Schema, err)
+		t.Fatalf("读 %s: %v", fixPath, err)
 	}
 	dir := t.TempDir()
 	dbPath = filepath.Join(dir, "released.db")
@@ -39,7 +47,7 @@ func upgradeFromV8(t *testing.T) (dbPath string) {
 	defer raw.Close()
 	raw.SetMaxOpenConns(1)
 	if _, err := raw.Exec(string(fix)); err != nil {
-		t.Fatalf("应用 v%d 历史 schema: %v", releasedV8, err)
+		t.Fatalf("应用 v%d 历史 schema: %v", version, err)
 	}
 	for i := 0; i < 50; i++ {
 		if _, err := raw.Exec(`INSERT INTO meta(key,value) VALUES(?1,?2)`,
@@ -57,10 +65,16 @@ func upgradeFromV8(t *testing.T) (dbPath string) {
 	if err := raw.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != releasedV8 {
-		t.Fatalf("fixture 的 user_version = %d，期望 %d（改了历史 schema 就得一起改这个常量）", v, releasedV8)
+	if v != version {
+		t.Fatalf("fixture 的 user_version = %d，期望 %d（改了历史 schema 就得一起改这个常量）", v, version)
 	}
 	return dbPath
+}
+
+// upgradeFromV8 兼容旧调用点：v8 是第一个发布前起点。
+func upgradeFromV8(t *testing.T) string {
+	t.Helper()
+	return upgradeFromRelease(t, releasedV8Schema, releasedV8)
 }
 
 // TestUpgradeFromReleasedV8 发布版 v8 库 → 最新版：数据在、对象齐、和全新库一模一样。
@@ -71,7 +85,19 @@ func upgradeFromV8(t *testing.T) (dbPath string) {
 //  3. 对象集合与空库建出来的**逐一对齐**（曾经真出过：`session_vectors` 表在真库里不存在，
 //     而 pro 档英文召回完全依赖它 —— 迁移链只升级已有对象，schema.sql 后来新增的对象没人补）。
 func TestUpgradeFromReleasedV8(t *testing.T) {
-	dbPath := upgradeFromV8(t)
+	assertUpgradeOK(t, upgradeFromV8(t))
+}
+
+// TestUpgradeFromReleasedV13 v0.1.0（刚发布的那个）库 → v14：同一套三道断言。
+//
+// 为什么不靠那条 v8 长链包打天下：用户手上现在拿的就是 v0.1.0 的库，第一个遇见 v14 的就是它；
+// v8 → v14 一次跳 6 版是“开发者的路径”，不是“用户的路径”。
+func TestUpgradeFromReleasedV13(t *testing.T) {
+	assertUpgradeOK(t, upgradeFromRelease(t, releasedV13Schema, releasedV13))
+}
+
+// assertUpgradeOK 升级后的三道断言（两个起点共用）。
+func assertUpgradeOK(t *testing.T, dbPath string) {
 
 	db, err := Open(dbPath)
 	if err != nil {
@@ -110,6 +136,55 @@ func TestUpgradeFromReleasedV8(t *testing.T) {
 		t.Fatalf("升级后仍缺 %d 个对象（应收敛到 0）：%v", len(miss), miss)
 	}
 	assertSameObjects(t, dbPath)
+}
+
+// TestUpgradeV14KeepsDocFTSSearchable 升级后 `doc find` 必须还能搜到旧段落。
+//
+// 守的是 v14 最危险的那一步：doc_chunks_fts 加列只能 DROP + CREATE，
+// 而外容表的索引不在 doc_chunks 里 —— 漏了 `rebuild` 就是“表在、索引空”，
+// `doc find` 一个字也搜不到，而对象对齐/版本号/数据都在（完全静默）。
+// 这正是 v13 那次 `session_vectors` 丢失的同一个病，所以它得有自己的用例。
+func TestUpgradeV14KeepsDocFTSSearchable(t *testing.T) {
+	dbPath := upgradeFromRelease(t, releasedV13Schema, releasedV13)
+	raw, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw.SetMaxOpenConns(1)
+	// 用 ASCII token 当被检串：不依赖 Bigrams 的 CJK 预切（那是另一层）。
+	if _, err := raw.Exec(`INSERT INTO docs(root, rel, lang, bytes, mtime, updated_at)
+		VALUES('/repo', 'docs/sandboxguard.md', 'md', 42, 1, 1)`); err != nil {
+		t.Fatalf("写 docs: %v", err)
+	}
+	if _, err := raw.Exec(`INSERT INTO doc_chunks(doc_id, line_from, line_to, text, text_bigram, built_at)
+		VALUES((SELECT id FROM docs WHERE rel='docs/sandboxguard.md'), 1, 2, 'sandboxguard 是升级前建的段', '', 1)`); err != nil {
+		t.Fatalf("写 doc_chunks: %v", err)
+	}
+	raw.Close()
+
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("升级打开失败: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM doc_chunks_fts WHERE doc_chunks_fts MATCH 'sandboxguard'`).Scan(&n); err != nil {
+		t.Fatalf("升级后 FTS 查询报错: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("升级后 FTS 命中 %d 条，期望 1（FTS 重建后忘了 rebuild？）", n)
+	}
+	// 迁移只加结构、不改数据：旧行的 heading/text_rel 是空的，得等下一次 doc index
+	var heading, textRel, text string
+	if err := db.R().QueryRow(`SELECT heading, text_rel, text FROM doc_chunks`).Scan(&heading, &textRel, &text); err != nil {
+		t.Fatal(err)
+	}
+	if heading != "" || textRel != "" {
+		t.Fatalf("迁移不该改数据：heading=%q text_rel=%q", heading, textRel)
+	}
+	if text != "sandboxguard 是升级前建的段" {
+		t.Fatalf("旧段落正文被改了：%q", text)
+	}
 }
 
 // assertSameObjects 升级库的对象集合必须与空库建出来的完全一致。
@@ -247,8 +322,8 @@ func TestMigrationScriptsReplaySafe(t *testing.T) {
 		if stmt == "" {
 			t.Fatalf("v%d → v%d 缺迁移脚本", v, v+1)
 		}
-		// 与 ensureSchema 同样的前置：加列在 Go 里，要先补上（v12 起）
-		if err := ensureV12Columns(raw); err != nil {
+		// 与 ensureSchema 同样的前置：Go 侧的幂等加列必须先跑（db_chunks.heading/text_rel 从 v14 起被 FTS 引用）
+		if err := ensureColumnSteps(raw, v+1); err != nil {
 			t.Fatalf("v%d 前置补列: %v", v+1, err)
 		}
 		for i := 0; i < 2; i++ {

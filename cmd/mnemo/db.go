@@ -23,7 +23,9 @@ var deadTables = []string{
 	"event_symbols", "repo_notes", "handoffs", "tombstones", "jobs", "llm_calls",
 	// facts 在 2026-11-28 被**启用**了（schema v11 事实层，B1），不再是死表 ——
 	// 它的兄弟 facts_fts 仍是死的（事实层不建 FTS：只有几百条，reflect 里按重合度排）。
-	"facts_fts", "entities", "edges", "observations", "observation_evidence",
+	// `entities` 2026-11-29 同理移出（v14 的实体层启用）；留着会让 `db prune` 删掉刚建的表，
+	// `doctor` 也会把它报成“库里多出来的表”。
+	"facts_fts", "edges", "observations", "observation_evidence",
 	// LSA（截断 SVD）随页聚类改规则一起删（2026-11-25）：8 s 重建 / 42 MB，
 	// 换来的聚类质量提升从未被量到，而聚类不参与召回。
 	// lsa_terms 是同一批的漏网之鱼（2026-11-26 发现：库里 0 行、schema 已无、清单里没有

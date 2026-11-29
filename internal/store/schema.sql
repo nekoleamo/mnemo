@@ -167,7 +167,8 @@ CREATE TABLE notes (
   updated_at     INTEGER NOT NULL,
   superseded_by  INTEGER REFERENCES notes(id),
   prev_text      TEXT,                      -- 改写前正文（note review 显示 diff）
-  importance     REAL NOT NULL DEFAULT 0.5  -- v12：0~1，零模型算；只在同分时决定注入先后
+  importance     REAL NOT NULL DEFAULT 0.5, -- v12：0~1，零模型算；只在同分时决定注入先后
+  project_raw    TEXT                       -- v14（B0）：归一化前的 project 原值（NULL = 未回填）
 );
 CREATE INDEX ix_notes_project_state ON notes(project, state, updated_at DESC);
 
@@ -389,32 +390,39 @@ CREATE TABLE IF NOT EXISTS doc_chunks (
   line_to     INTEGER NOT NULL,
   text        TEXT NOT NULL,
   text_bigram TEXT,                            -- 中文 bigram（与 notes/pages 同一套）
+  -- v14（A1）：heading = 该段所属的标题链面包屑（"§2.3 › 打分口径"），FTS 里当独立列给高权重，
+  -- 治"目录页抢答"与"哪一节讲过 X"；text_rel = 文件相对路径，FTS 独立列，答"按文件名问"。
+  -- 两者都是派生数据（下次 `mnemo doc index` 重建即得），空值不影响正文检索。
+  heading     TEXT NOT NULL DEFAULT '',
+  text_rel    TEXT NOT NULL DEFAULT '',
   built_at    INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS ix_doc_chunks_doc ON doc_chunks(doc_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks_fts USING fts5(
-  text, text_bigram, content='doc_chunks', content_rowid='id',
+  heading, text, text_rel, text_bigram, content='doc_chunks', content_rowid='id',
   tokenize="unicode61 remove_diacritics 0"
 );
 
 DROP TRIGGER IF EXISTS doc_chunks_ai;
 DROP TRIGGER IF EXISTS doc_chunks_ad;
 CREATE TRIGGER doc_chunks_ai AFTER INSERT ON doc_chunks BEGIN
-  INSERT INTO doc_chunks_fts(rowid, text, text_bigram) VALUES (new.id, new.text, new.text_bigram);
+  INSERT INTO doc_chunks_fts(rowid, heading, text, text_rel, text_bigram)
+    VALUES (new.id, new.heading, new.text, new.text_rel, new.text_bigram);
 END;
 CREATE TRIGGER doc_chunks_ad AFTER DELETE ON doc_chunks BEGIN
-  INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, text, text_bigram)
-    VALUES ('delete', old.id, old.text, old.text_bigram);
+  INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, heading, text, text_rel, text_bigram)
+    VALUES ('delete', old.id, old.heading, old.text, old.text_rel, old.text_bigram);
 END;
 -- 与 events/notes/pages 同一条教训：external content 的 FTS5 必须有 UPDATE 触发器，
 -- 否则改文本（`mnemo redact --apply` 打码存量凭据）后索引与表不一致 —— 明文还在索引里。
 DROP TRIGGER IF EXISTS doc_chunks_au;
-CREATE TRIGGER doc_chunks_au AFTER UPDATE OF text, text_bigram ON doc_chunks BEGIN
-  INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, text, text_bigram)
-    VALUES ('delete', old.id, old.text, old.text_bigram);
-  INSERT INTO doc_chunks_fts(rowid, text, text_bigram) VALUES (new.id, new.text, new.text_bigram);
+CREATE TRIGGER doc_chunks_au AFTER UPDATE OF heading, text, text_rel, text_bigram ON doc_chunks BEGIN
+  INSERT INTO doc_chunks_fts(doc_chunks_fts, rowid, heading, text, text_rel, text_bigram)
+    VALUES ('delete', old.id, old.heading, old.text, old.text_rel, old.text_bigram);
+  INSERT INTO doc_chunks_fts(rowid, heading, text, text_rel, text_bigram)
+    VALUES (new.id, new.heading, new.text, new.text_rel, new.text_bigram);
 END;
 
 
@@ -434,7 +442,8 @@ CREATE TABLE IF NOT EXISTS cards (
   events_n    INTEGER NOT NULL DEFAULT 0,
   last_event  INTEGER NOT NULL DEFAULT 0,
   ts          INTEGER NOT NULL,
-  built_at    INTEGER NOT NULL
+  built_at    INTEGER NOT NULL,
+  project_raw TEXT                         -- v14（B0）：归一化前的 project 原值（NULL = 未回填）
 );
 -- ============ 会话标题伪文档（session_titles）—— v9 ============
 -- 复述类召回的第三条路：只放**标题**（+ bigram），不塞 digest/keywords/正文 ——
@@ -537,7 +546,10 @@ CREATE TABLE IF NOT EXISTS facts (
   -- 双时间轴（v12）：valid_at = 事实成立时间，invalid_at = 失效时间（0 = 仍有效）。
   -- 有它才能回答"三月份的时候这个决定是什么"——superseded 只说"现在不是它"，说不出区间。
   valid_at      INTEGER NOT NULL DEFAULT 0,
-  invalid_at    INTEGER NOT NULL DEFAULT 0
+  invalid_at    INTEGER NOT NULL DEFAULT 0,
+  -- v14（B0）：归一化前的 project 原值。NULL = 没回填过；'' = 原值就是空串。
+  -- 写路径没走 Normalize 是**现存缺陷**（项目偏向失效），回填是独立命令，--revert 靠这列读回。
+  project_raw   TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_facts_key ON facts(project, subject, state);
 CREATE INDEX IF NOT EXISTS ix_facts_session ON facts(session_id);
@@ -555,6 +567,56 @@ CREATE TABLE IF NOT EXISTS note_links (
 );
 CREATE INDEX IF NOT EXISTS ix_note_links_dst ON note_links(dst, weight DESC);
 
+-- ============ 实体与关系层（v14：表先建、数据后填） ============
+--
+-- 定位（见 Plan/22-记忆系统开源/mnemo-文档语义检索与实体关系-方案.md §3）：
+--   `entities` 是字面实体的去重表，`entity_mentions` 是"哪条笔记/事实/段落提过它"，
+--   `relations` 是带类型与证据的边。三者都是**派生数据**：
+--   不进 `sync`（对端自己重建）、也不进 `export --md`（结论层只导笔记/页/事实）。
+--
+-- 体量口径（v1 抽取规则在真库上跑过）：6706 个单位 → 3861 提及 / 1304 distinct ≈ 0.5 MB。
+-- 需求侧仍是 0 条实体类查询（168 条注入查询里端口 0、配置键 0），所以读取端（`mnemo ent`）
+-- 默认不进 MCP 主面 —— 632 B 是硬预算。
+
+CREATE TABLE IF NOT EXISTS entities (
+  id         INTEGER PRIMARY KEY,
+  kind       TEXT NOT NULL,                -- env | cmd | pkg | path | port | model
+  key        TEXT NOT NULL,                -- 字面量（给人看的形态）
+  norm       TEXT NOT NULL,                -- 归一化（去 -/_、小写）；B2 的模型只回字面 key，靠它对账
+  first_ts   INTEGER,
+  last_ts    INTEGER,
+  n_mentions INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(kind, norm)
+);
+
+-- 提及：同一条源被抽多次不产生重复行（主键就是幂等键）。
+CREATE TABLE IF NOT EXISTS entity_mentions (
+  entity_id  INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  src_kind   TEXT NOT NULL,                -- note | fact | doc_chunk
+  src_id     INTEGER NOT NULL,
+  project    TEXT,
+  session_id TEXT,
+  ts         INTEGER,
+  snippet    TEXT,                         -- 命中处前后 60 字
+  PRIMARY KEY (src_kind, src_id, entity_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_mentions_ent ON entity_mentions(entity_id);
+
+-- 带类型的关系：closed set（depends_on | replaced_by | runs_on | caused_by）+ B1.5 的无类型边
+-- （involves | co_occurs，source='rule'）。evidence 是 event id 且必填：
+-- 没证据的边一律拒收（B2 的第一条验收就是"假批处理必须失败"）。
+CREATE TABLE IF NOT EXISTS relations (
+  src        INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  dst        INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL,
+  evidence   INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  project    TEXT NOT NULL,
+  source     TEXT NOT NULL,                -- llm | rule
+  ts         INTEGER NOT NULL,
+  PRIMARY KEY (src, dst, kind, evidence)
+) WITHOUT ROWID;
+
 -- ============ 版本与初始元信息（schema_version=12：未发布前 squash 过一次） ============
 -- v2（2026-11-25）：events_trgm 只索引「≤500 字符 ∪ kind='tool_result'」（0 召回损失，省 101 MB）。
 -- v3（2026-11-25）：events_trgm 改 detail=column（不存位置，再省 96 MB），查询侧改用
@@ -563,9 +625,12 @@ CREATE INDEX IF NOT EXISTS ix_note_links_dst ON note_links(dst, weight DESC);
 -- v11（2026-11-28）：加 facts（事实层：同 subject 的新事实取代旧事实）。
 -- v12（2026-11-28）：facts 双时间轴（valid_at/invalid_at）+ note_links（笔记之间的边）+ notes.importance。
 -- v13（2026-11-29）：sessions.facts_at（事实层"这轮跑过了"，抽出 0 条也算 —— 防队列空转）。
-PRAGMA user_version = 13;
+-- v14（2026-11-29，v0.1.0 之后第一版）：doc_chunks.heading/text_rel + doc_chunks_fts 重建（A1）、
+--                   entities/entity_mentions（B1）、relations（B2，空表）、
+--                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
+PRAGMA user_version = 14;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '13'),
+  ('schema_version', '14'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)
