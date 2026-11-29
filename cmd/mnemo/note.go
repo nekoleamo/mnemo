@@ -28,21 +28,24 @@ func noteCmd() *cobra.Command {
 	}
 	c.AddCommand(noteAddCmd(), noteLsCmd(), noteRmCmd(), noteEditCmd(), noteReindexCmd(), noteImportCmd(),
 		noteProposeCmd(), noteAcceptCmd(), noteRejectCmd(), noteReviewCmd(), noteRefineCmd(), noteRepoCmd(),
-		noteLinksCmd(), noteDedupeCmd(), noteStateCmd())
+		noteLinksCmd(), noteDedupeCmd(), noteStateCmd(), noteRelCmd(), noteRelsCmd())
 	return c
 }
 
 func noteAddCmd() *cobra.Command {
 	var (
-		dbPath  string
-		project string
-		kind    string
-		state   string
-		scope   string
-		tags    string
-		session string
-		pinned  bool
-		quiet   bool
+		dbPath   string
+		project  string
+		kind     string
+		state    string
+		scope    string
+		tags     string
+		session  string
+		pinned   bool
+		quiet    bool
+		rels     []string
+		evidence string
+		why      string
 	)
 	c := &cobra.Command{
 		Use:   `add [--kind decision] [--project X] -- "文本"`,
@@ -74,6 +77,15 @@ project：项目名，'*' 表示全局（默认）
 			if text == "" {
 				return errors.New("笔记内容为空（参数或 stdin 都给一个）")
 			}
+			// 关系参数先校验：给了 --rel 却没给 --evidence 就不要写库（宁可不写，不可猜）；
+			// 也不能“先写笔记再报错关系”—— 那会留下一条看起来写了、实际没关系的记录。
+			parsed, err := parseNoteRelArgs(rels)
+			if err != nil {
+				return err
+			}
+			if len(parsed) > 0 && strings.TrimSpace(evidence) == "" {
+				return errors.New("--rel 必须配 --evidence：没有证据的关系一律不写（写结论的时候证据就在手里）")
+			}
 			db, err := store.Open(dbPath)
 			if err != nil {
 				return err
@@ -103,6 +115,38 @@ project：项目名，'*' 表示全局（默认）
 			}
 			if !quiet {
 				fmt.Fprintf(cmd.OutOrStdout(), "笔记 #%d 已写入（%s / %s / %s）\n", id, project, kind, state)
+			}
+			// 声明边：失败不回滚笔记（笔记本身已经落库），但必须说清楚哪条没写进去。
+			for _, r := range parsed {
+				created, err := db.DeclareNoteRel(store.NoteRel{
+					Src: id, Dst: r.dst, Kind: r.kind, Evidence: evidence, Why: why,
+				})
+				if err != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "✗ 关系 #%d -%s-> #%d 未写入: %v\n", id, r.kind, r.dst, err)
+					continue
+				}
+				if !quiet {
+					verb := "已改写"
+					if created {
+						verb = "已声明"
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "%s #%d -%s-> #%d\n", verb, id, r.kind, r.dst)
+					if r.kind == "supersedes" {
+						fmt.Fprintf(cmd.OutOrStdout(), "  （#%d 已标为 superseded，不再进召回）\n", r.dst)
+					}
+				}
+			}
+			// 没声明关系时回显候选：把“想关系”降成“从 3 个里选”
+			// （本仓库实测：零模型候选在前，改写/选择的效果远好于让模型从零生成）。
+			if len(parsed) == 0 && !quiet {
+				if cands, err := db.NoteRelCandidates(id, 3); err == nil && len(cands) > 0 {
+					var parts []string
+					for _, c := range cands {
+						parts = append(parts, fmt.Sprintf("#%d(%.2f)", c.Dst, c.Weight))
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "候选关系目标：%s —— 要声明就 `mnemo note rel %d <kind> <id> --evidence \"…\"`\n",
+						strings.Join(parts, " "), id)
+				}
 			}
 			if scope == "repo" {
 				added, err := store.AppendRepoNote(store.RepoMemoryPath(repoRoot), store.RepoNote{
@@ -134,7 +178,10 @@ project：项目名，'*' 表示全局（默认）
 	c.Flags().StringVar(&tags, "tag", "", "逗号分隔的标签")
 	c.Flags().StringVar(&session, "session", "", "来源会话 id（可选）")
 	c.Flags().BoolVar(&pinned, "pinned", false, "标记为人工编辑（模型不得覆盖）")
-	c.Flags().BoolVar(&quiet, "quiet", false, "不打印确认行")
+	c.Flags().BoolVar(&quiet, "quiet", false, "不打印确认行（含候选）")
+	c.Flags().StringArrayVar(&rels, "rel", nil, "声明关系 kind:id（可重复）：supersedes|contradicts|depends_on|derived_from|related")
+	c.Flags().StringVar(&evidence, "evidence", "", "关系证据（给 --rel 时必填）")
+	c.Flags().StringVar(&why, "why", "", "关系理由（显示用）")
 	return c
 }
 

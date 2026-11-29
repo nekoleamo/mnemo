@@ -126,7 +126,15 @@ func noteLinksCmd() *cobra.Command {
 				if err == nil && n != nil {
 					text = firstLine(n.Text, 60)
 				}
-				fmt.Fprintf(out, "  → #%d  %.2f  %-10s %s\n", l.Dst, l.Weight, l.Kind, text)
+				// declared 要看得见：这是人（或写结论时的模型）说过的，不是算出来的
+				mark := ""
+				if l.Origin == "declared" {
+					mark = "[声明] "
+				}
+				if l.Stale {
+					mark = "[失效] " + mark
+				}
+				fmt.Fprintf(out, "  → #%d  %.2f  %-10s %s%s\n", l.Dst, l.Weight, l.Kind, mark, text)
 			}
 			return nil
 		},

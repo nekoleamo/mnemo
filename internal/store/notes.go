@@ -177,7 +177,18 @@ func (d *DB) UpdateNote(id int64, p NotePatch) (bool, error) {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil || n == 0 {
+		return n > 0, err
+	}
+	// v15 失效传播：结论被作废（rejected / superseded）时，以它为一端的声明边不再进召回。
+	// 放在这里而不是各个 CLI 里：state 的入口有四五个（note state / edit --superseded-by /
+	// accept / reject / MCP），漏一个就会留一批“指向作废结论”的活边。
+	if p.State == "rejected" || p.State == "superseded" || (p.SupersededBy != nil && *p.SupersededBy > 0) {
+		if _, err := d.StaleNoteRels(id); err != nil {
+			return true, fmt.Errorf("更新成功，但失效关系传播失败: %w", err)
+		}
+	}
+	return n > 0, nil
 }
 
 // ListNotes 按项目/类型/状态列出笔记（空串 = 不过滤）。
@@ -218,7 +229,15 @@ func (d *DB) DeleteNote(id int64) (bool, error) {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n > 0, err
+	if err != nil || n == 0 {
+		return n > 0, err
+	}
+	// 硬删留不下 superded_by 这种“作废痕迹”，但声明边要留住（关系本身是历史）。
+	// 标 stale 而不是删：悬空边保留审计，召回侧靠 stale 过滤。
+	if _, err := d.w.Exec(`UPDATE note_links SET stale = 1 WHERE (src = ?1 OR dst = ?1) AND origin = 'declared'`, id); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 // NotesByIDs 批量取笔记（召回侧 hydrate 用）。

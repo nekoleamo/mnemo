@@ -146,9 +146,10 @@ var All = []Capability{
 	{Key: "digest", Name: "周报归纳（把这周的笔记/事实/页编成带引用的一条条要点）", Kind: ModelOffline, Default: false,
 		Note: "两段式：喂已落库的**结论**而不是原始 transcript；每条必须带 note:/fact:/page: 引用，落库为 pending 笔记"},
 	{Key: "rel-extract", Name: "关系层（两段式：实体之间 4 类闭集关系 + 必带证据）", Kind: ModelOffline, Default: false,
-		Note: "**过判定门才用**：4 类各 ≥60%、全局 ≥70%（抽样 ≥150 条）、密度 ≥0.5 条/会话、" +
-			"关系问题集 hit@3 +≥3。只在 `ent find --rel` / `ent graph` 出现，不进召回排名；" +
-			"按类型开关 MNEMO_REL_TYPES=depends_on,runs_on（任一类 <50% 只关那一类）"},
+		Note: "**已判否（2026-11-29，四轮实验）：密度 0.31/0.35/0.10/0.28/0.13、精度 71%→38%**，" +
+			"瓶颈在素材（卡片是摘要不是断言集）。能力保留作底座，默认关不变；" +
+			"关系现在走写时声明（`note rel`，declared 边），不再从摘要里批量抽；" +
+			"只在 `ent find --rel` / `ent graph` 出现，不进召回排名"},
 	{Key: "note-contradict", Name: "笔记边判「结论相反」（结论的演化关系）", Kind: ModelOffline, Default: false,
 		Note: "两段式：只在已有 related 边里挑近邻对判矛盾，判过的写 contradicts / compatible 不再重问。" +
 			"不参与召回排序（边先存在，要不要进排名得先量）"},

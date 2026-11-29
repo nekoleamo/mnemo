@@ -16,13 +16,21 @@ import (
 // 两条都只用**零模型**规则先落地（base 档红线），并且默认不改变召回排序：
 // 边先存在，importance 只做同分 tie-break。要不要进排名，得拿全量评测集量。
 
-// NoteLink 一条边（src → dst）。kind: related | duplicates | contradicts。
+// NoteLink 一条边（src → dst）。
+//
+// kind: supersedes | contradicts | depends_on | derived_from | related | duplicates | compatible
+// origin: declared（写时声明）| judged（模型事后判）| lexical（零模型现算）
+// —— v15 起三种来路共享一张表，靠这两列分辨；判定/重建**只能动自己的那一类**。
 type NoteLink struct {
-	Src     int64   `json:"src"`
-	Dst     int64   `json:"dst"`
-	Kind    string  `json:"kind"`
-	Weight  float64 `json:"weight"`
-	BuiltAt int64   `json:"built_at"`
+	Src      int64   `json:"src"`
+	Dst      int64   `json:"dst"`
+	Kind     string  `json:"kind"`
+	Weight   float64 `json:"weight"`
+	Origin   string  `json:"origin"`
+	Evidence string  `json:"evidence,omitempty"`
+	Why      string  `json:"why,omitempty"`
+	Stale    bool    `json:"stale,omitempty"`
+	BuiltAt  int64   `json:"built_at"`
 }
 
 // 建边时参与比较的笔记：非 rejected、非空文本。
@@ -123,15 +131,28 @@ func (d *DB) BuildNoteLinks(minWeight float64, topK int) (int, int, error) {
 	defer tx.Rollback()
 	// 只删**零模型算出来的**边（related/duplicates）—— contradict 与 compatible 是模型判的结论，
 	// 重建一次就清掉等于每轮 maintain 都要重花一遍钱（2026-11-28 实跑踩到：25 条 compatible 一次 --build 全没了）。
-	if _, err := tx.Exec(`DELETE FROM note_links WHERE kind IN ('related','duplicates')`); err != nil {
+	// v15 起还要避开 `origin='declared'`：写时声明的关系是人的判断，重建一次就没了等于
+	// "记下来的东西会自己消失"，这比多花一遍钱严重得多。
+	if _, err := tx.Exec(`DELETE FROM note_links WHERE kind IN ('related','duplicates') AND origin = 'lexical'`); err != nil {
 		return 0, 0, err
 	}
-	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO note_links(src, dst, kind, weight, built_at) VALUES(?1,?2,?3,?4,?5)`)
+	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO note_links(src, dst, kind, weight, built_at, origin)
+		VALUES(?1,?2,?3,?4,?5,'lexical')`)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer stmt.Close()
 	for _, p := range pairs {
+		// declared 优先：同一对同一 kind 已经有声明边时，别用相似度把它盖掉
+		// （权重会从 1.0 降到 bigram 系数，`note rels` 里那条证据也跟着被清空）。
+		var declared int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM note_links WHERE src = ?1 AND dst = ?2 AND origin = 'declared'`,
+			p.src, p.dst).Scan(&declared); err != nil {
+			return 0, 0, err
+		}
+		if declared > 0 {
+			continue
+		}
 		if _, err := stmt.Exec(p.src, p.dst, p.kind, math.Round(p.w*1000)/1000, now); err != nil {
 			return 0, 0, err
 		}
@@ -153,8 +174,8 @@ func (d *DB) ListNoteLinks(noteID int64, limit int) ([]NoteLink, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	rows, err := d.R().Query(`SELECT src, dst, kind, weight, built_at FROM note_links
-		WHERE src = ?1 ORDER BY weight DESC, dst LIMIT ?2`, noteID, limit)
+	rows, err := d.R().Query(`SELECT src, dst, kind, weight, origin, evidence, why, stale, built_at FROM note_links
+		WHERE src = ?1 ORDER BY stale, weight DESC, dst LIMIT ?2`, noteID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -162,9 +183,11 @@ func (d *DB) ListNoteLinks(noteID int64, limit int) ([]NoteLink, error) {
 	var out []NoteLink
 	for rows.Next() {
 		var l NoteLink
-		if err := rows.Scan(&l.Src, &l.Dst, &l.Kind, &l.Weight, &l.BuiltAt); err != nil {
+		var stale int
+		if err := rows.Scan(&l.Src, &l.Dst, &l.Kind, &l.Weight, &l.Origin, &l.Evidence, &l.Why, &stale, &l.BuiltAt); err != nil {
 			return nil, err
 		}
+		l.Stale = stale == 1
 		out = append(out, l)
 	}
 	return out, rows.Err()
@@ -191,6 +214,7 @@ func (d *DB) DuplicateNotes(threshold float64) ([]NoteLink, error) {
 			return nil, err
 		}
 		l.Kind = "duplicates"
+		l.Origin = "lexical"
 		out = append(out, l)
 	}
 	return out, rows.Err()
@@ -294,8 +318,10 @@ func (d *DB) NoteNeighborSessions(seeds []string, limit int) (map[string]float64
 		  AND n.state IN ('accepted','provisional') AND n.superseded_by IS NULL
 	), edges AS (
 		SELECT nl.dst AS other, nl.weight AS w FROM seed_notes sn JOIN note_links nl ON nl.src = sn.id
+		WHERE COALESCE(nl.stale,0) = 0
 		UNION ALL
 		SELECT nl.src AS other, nl.weight AS w FROM seed_notes sn JOIN note_links nl ON nl.dst = sn.id
+		WHERE COALESCE(nl.stale,0) = 0
 	)
 	SELECT n.source_session, MAX(e.w) AS w
 	FROM edges e JOIN notes n ON n.id = e.other
@@ -428,12 +454,21 @@ func (d *DB) replaceNoteLink(src, dst int64, kind string, weight float64) error 
 	defer tx.Rollback()
 	now := NowMS()
 	for _, dir := range [][2]int64{{src, dst}, {dst, src}} {
+		// v15：声明边优先。模型判出来的东西不能覆盖人的判断 —— 跳过，不动那一行。
+		var declared int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM note_links
+			WHERE src = ?1 AND dst = ?2 AND (origin = 'declared' OR stale = 1)`, dir[0], dir[1]).Scan(&declared); err != nil {
+			return err
+		}
+		if declared > 0 {
+			continue
+		}
 		if _, err := tx.Exec(`DELETE FROM note_links WHERE src = ?1 AND dst = ?2 AND kind = 'related'`,
 			dir[0], dir[1]); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO note_links(src, dst, kind, weight, built_at)
-			VALUES(?1,?2,?3,?4,?5)`, dir[0], dir[1], kind, weight, now); err != nil {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO note_links(src, dst, kind, weight, built_at, origin)
+			VALUES(?1,?2,?3,?4,?5,'judged')`, dir[0], dir[1], kind, weight, now); err != nil {
 			return err
 		}
 	}
