@@ -442,6 +442,30 @@ func RelTypesFromEnvList(spec string) (map[string]bool, error) {
 	return out, nil
 }
 
+// SessionsWithCards 所有"有卡且事件 ≥N"的会话（--redo 用：不管水位、重新导出）。
+func (d *DB) SessionsWithCards(minEvents, limit int) ([]string, error) {
+	q := `SELECT c.session_id FROM cards c JOIN sessions s ON s.id = c.session_id
+		WHERE c.events_n >= ?1 AND COALESCE(s.deleted_at,0) = 0
+		ORDER BY c.built_at DESC`
+	if limit > 0 {
+		q += fmt.Sprintf(" LIMIT %d", limit)
+	}
+	rows, err := d.R().Query(q, minEvents)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			return nil, err
+		}
+		out = append(out, sid)
+	}
+	return out, rows.Err()
+}
+
 // RelationsBacklog 待抽关系的会话数（`llm status` 的口径，与 SessionsNeedingRelations 同源）。
 func (d *DB) RelationsBacklog(minEvents int) (int, error) {
 	n := 0

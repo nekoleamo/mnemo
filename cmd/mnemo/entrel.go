@@ -56,7 +56,8 @@ func entRelExportCmd() *cobra.Command {
 				}
 				sids = []string{sid}
 			} else if redo {
-				all, err := db.SessionsNeedingRelations(minEvents, 0)
+				// --redo：不理会水位，所有有卡会话重新导出（换模型/换实体规则后重跑对照都要它）
+				all, err := db.SessionsWithCards(minEvents, 0)
 				if err != nil {
 					return err
 				}
