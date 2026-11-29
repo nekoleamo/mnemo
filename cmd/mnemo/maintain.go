@@ -217,6 +217,14 @@ func maintainCmd() *cobra.Command {
 				}
 			}
 
+			// 4.58) 实体提及（B1）：零模型、按 (src_kind, src_id) 水位增量。
+			//       放在卡片/笔记之后：这一轮新产生的东西先进库，再一起抽。
+			//       每类源最多 400 行 —— 一轮几千条提及在大库上要几秒，剩下的留给下一轮。
+			if st, err := db.ExtractEntities(400); err != nil {
+				fmt.Fprintf(out, "  实体抽取失败：%v（继续）\n", err)
+			} else if st.Notes+st.Facts+st.DocChunks > 0 {
+				notes = append(notes, fmt.Sprintf("实体提及 +%d（%d 行源）", st.Mentions, st.Notes+st.Facts+st.DocChunks))
+			}
 			// 4.6) 笔记升降级：provisional 被命中够多次就升 accepted（用反馈日志判）。
 			//      只升不降：降级会让人确认过的结论突然减权，那只有人能判。
 			if up, err := promoteNotesByFeedback(db); err != nil {

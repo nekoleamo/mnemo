@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -141,7 +142,7 @@ func TestNoteHitsAndPromote(t *testing.T) {
 	// 3 条召回都命中了这条 provisional 笔记
 	for i := 0; i < 3; i++ {
 		if _, err := db.W().Exec(`INSERT INTO query_log(ts, mode, q, result_n, bytes, latency_ms, picked_ids)
-			VALUES(?1,'inject','沙箱构建',1,80,5,?2)`, NowMS(), "s-abc,note:"+itoa64(id)); err != nil {
+			VALUES(?1,'inject','沙箱构建',1,80,5,?2)`, NowMS(), "s-abc,note:"+strconv.FormatInt(id, 10)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -180,19 +181,4 @@ func TestNoteHitsAndPromote(t *testing.T) {
 	if prov, _ := db.ListNotes("", "", "provisional", 10); len(prov) != 0 {
 		t.Fatalf("provisional 应已清空：%d", len(prov))
 	}
-}
-
-// itoa64 测试内的整数格式化（避免为一处引 strconv）。
-func itoa64(v int64) string {
-	if v == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for v > 0 {
-		i--
-		b[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(b[i:])
 }

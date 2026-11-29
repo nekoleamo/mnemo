@@ -1,0 +1,234 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/nekoleamo/mnemo/internal/entity"
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// entCmd 实体层（B1）：把笔记/事实/文档段里的端口、路径、包、命令、env 键、模型名抽成索引。
+//
+// 为什么是独立命令、不进 MCP 主面：MCP 的 `tools/list` 只有 632 B 的硬预算，
+// 而需求侧目前 0 条实体类查询（168 条注入查询里端口 0、配置键 0）。
+// 这一层先做成"能查、能量、默认不占任何上下文"的第二屏。
+func entCmd() *cobra.Command {
+	c := &cobra.Command{
+		Use:   "ent",
+		Short: "实体层：笔记/事实/文档里的端口、路径、包、命令、env、模型名",
+		Long: `实体是**派生数据**（零模型抽取，可随时重建）：不进 sync、不进 export。
+
+  mnemo ent build            # 增量抽（maintain 也会顺手跑）
+  mnemo ent find 18201       # 哪个端口、谁提过、在哪
+  mnemo ent ls --kind path   # 一类里都有哪些、各被提了几次
+  mnemo ent stats            # 实体/提及计数、未抽水位
+
+n_mentions=1 的实体默认不展示：v1 实测一次性提及占 25%~67%，几乎全是噪声。`,
+	}
+	c.AddCommand(entBuildCmd(), entFindCmd(), entLsCmd(), entStatsCmd())
+	return c
+}
+
+func entBuildCmd() *cobra.Command {
+	var dbPath, format string
+	var limit int
+	var force bool
+	c := &cobra.Command{
+		Use:   "build",
+		Short: "增量抽实体提及（按水位；幂等）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			if force {
+				// 规则改过就必须重建：增量水位会让旧结果永远留着
+				if err := db.ResetEntities(); err != nil {
+					return err
+				}
+			}
+			st, err := db.ExtractEntities(limit)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if format == "json" {
+				return json.NewEncoder(out).Encode(st)
+			}
+			fmt.Fprintf(out, "抽完：notes %d / facts %d / doc_chunks %d 行 → 提及 %d 条，实体 %d 个\n",
+				st.Notes, st.Facts, st.DocChunks, st.Mentions, st.Entities)
+			if st.Notes+st.Facts+st.DocChunks == 0 {
+				fmt.Fprintln(out, "（没有新增行：水位已是最新）")
+			}
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().IntVar(&limit, "limit", 0, "每类源最多处理多少行（0 = 不限）")
+	c.Flags().BoolVar(&force, "force", false, "清空重建（抽取规则改过时必须用）")
+	c.Flags().StringVar(&format, "format", "text", "输出格式：text|json")
+	return c
+}
+
+func entFindCmd() *cobra.Command {
+	var dbPath, kind, format string
+	var limit, mentions, minN int
+	c := &cobra.Command{
+		Use:   "find <词>",
+		Short: "找一个实体：按 kind 分组列提及（带 note:/fact:/doc: 引用）",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			q := strings.Join(args, " ")
+			rows, err := db.EntFind(q, kind, limit, mentions)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			var kept []store.EntRow
+			var hidden int
+			for _, r := range rows {
+				if r.N < minN {
+					hidden++
+					continue
+				}
+				kept = append(kept, r)
+			}
+			if format == "json" {
+				return json.NewEncoder(out).Encode(kept)
+			}
+			if len(kept) == 0 {
+				if hidden > 0 {
+					fmt.Fprintf(out, "没有 ≥%d 次提及的实体（另有 %d 个只被提过一次：加 --min 1 看）\n", minN, hidden)
+					return nil
+				}
+				fmt.Fprintln(out, "没有命中（先 mnemo ent build）")
+				return nil
+			}
+			lastKind := ""
+			for _, r := range kept {
+				if r.Kind != lastKind {
+					fmt.Fprintf(out, "\n[%s]\n", r.Kind)
+					lastKind = r.Kind
+				}
+				fmt.Fprintf(out, "  %s  （%d 次，最近 %s）\n", r.Key, r.N, fmtTS(r.LastTS))
+				for _, m := range r.Mentions {
+					ctx := strings.TrimSpace(m.Snippet)
+					if ctx == "" {
+						ctx = "-"
+					}
+					fmt.Fprintf(out, "    %-34s %s\n", m.Ref, truncRunes(ctx, 70))
+				}
+			}
+			return nil
+		},
+	}
+	f := c.Flags()
+	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	f.StringVar(&kind, "kind", "", "只看一类："+strings.Join(entity.Kinds, "|"))
+	f.IntVar(&limit, "limit", 20, "最多几个实体")
+	f.IntVar(&mentions, "mentions", 3, "每个实体显示几条提及")
+	f.IntVar(&minN, "min", 2, "少于几次提及不展示（默认 2：一次性提及多为噪声）")
+	f.StringVar(&format, "format", "text", "输出格式：text|json")
+	return c
+}
+
+func entLsCmd() *cobra.Command {
+	var dbPath, kind, format string
+	var limit, minN int
+	c := &cobra.Command{
+		Use:   "ls",
+		Short: "列一类实体（各被提了几次）",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			if kind == "" {
+				return fmt.Errorf("要 --kind（%s）", strings.Join(entity.Kinds, "|"))
+			}
+			rows, err := db.EntList(kind, limit, minN)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if format == "json" {
+				return json.NewEncoder(out).Encode(rows)
+			}
+			if len(rows) == 0 {
+				fmt.Fprintf(out, "[%s] 没有 ≥%d 次提及的实体（先 mnemo ent build）\n", kind, minN)
+				return nil
+			}
+			fmt.Fprintf(out, "[%s] 共 %d 个（≥%d 次提及）\n", kind, len(rows), minN)
+			for _, r := range rows {
+				fmt.Fprintf(out, "  %-44s %3d 次  最近 %s\n", truncRunes(r.Key, 42), r.N, fmtTS(r.LastTS))
+			}
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().StringVar(&kind, "kind", "", "一类："+strings.Join(entity.Kinds, "|"))
+	c.Flags().IntVar(&limit, "limit", 20, "最多几条")
+	c.Flags().IntVar(&minN, "min", 2, "少于几次提及不展示")
+	c.Flags().StringVar(&format, "format", "text", "输出格式：text|json")
+	return c
+}
+
+func entStatsCmd() *cobra.Command {
+	var dbPath, format string
+	c := &cobra.Command{
+		Use:   "stats",
+		Short: "实体层账目：计数、按 kind 分布、未抽水位",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			total, mentions, byKind, err := db.EntStats()
+			if err != nil {
+				return err
+			}
+			notesBG, factsBG, docBG, _ := db.EntBacklog()
+			out := cmd.OutOrStdout()
+			if format == "json" {
+				return json.NewEncoder(out).Encode(map[string]any{
+					"entities": total, "mentions": mentions, "by_kind": byKind,
+					"backlog": map[string]int{"notes": notesBG, "facts": factsBG, "doc_chunks": docBG},
+				})
+			}
+			if total == 0 {
+				fmt.Fprintln(out, "实体层：空（mnemo ent build 抽一次；maintain 也会顺手跑）")
+				return nil
+			}
+			fmt.Fprintf(out, "实体 %d 个 / 提及 %d 条\n", total, mentions)
+			for _, k := range byKind {
+				fmt.Fprintf(out, "  %-6s %5d 个 / %6d 次\n", k.Kind, k.Entities, k.Mentions)
+			}
+			fmt.Fprintf(out, "未抽水位：notes %d / facts %d / doc_chunks %d\n", notesBG, factsBG, docBG)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().StringVar(&format, "format", "text", "输出格式：text|json")
+	return c
+}
+
+// fmtTS 毫秒时间戳 → 人读；0 = 从没写过。
+func fmtTS(ms int64) string {
+	if ms <= 0 {
+		return "-"
+	}
+	return time.UnixMilli(ms).Format("01-02 15:04")
+}

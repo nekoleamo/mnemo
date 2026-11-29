@@ -126,7 +126,7 @@ func rootCmd() *cobra.Command {
 	c.AddCommand(hideCmd(blobCmd()), hideCmd(ingestCmd()), hideCmd(domainCmd()),
 		hideCmd(modelCmd()), hideCmd(feedbackCmd()), hideCmd(cardCmd()),
 		hideCmd(injectCmd()), hideCmd(srcCmd()), hideCmd(deepCmd()), hideCmd(factCmd()),
-		hideCmd(llmCmd()), hideCmd(digestCmd()), hideCmd(exportCmd()), advancedCmd())
+		hideCmd(llmCmd()), hideCmd(digestCmd()), hideCmd(exportCmd()), hideCmd(entCmd()), advancedCmd())
 	// ui 是首屏的一员：它已经是"人会主动敲"的命令（M1 只读界面），藏起来等于藏了唯一的人机入口。
 	c.AddCommand(uiCmd())
 	return c
