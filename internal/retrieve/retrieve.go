@@ -86,6 +86,16 @@ type Hit struct {
 	// Tail 表示这是"附在末尾的参考"（目前只有外部文档命中）：它**不占排名名额**，
 	// 只在渲染时跟在真实命中之后。见 retrieve/docs.go 的 docMode。
 	Tail bool `json:"tail,omitempty"`
+	// Conflicts 这条笔记**声明为结论相反**的对端（v15，只收 declared 边）。
+	// 它不是候选、不参与排名，只在渲染时跟一行提醒（“别把两条矛盾结论一起当依据”）。
+	Conflicts []ConflictRef `json:"conflicts,omitempty"`
+}
+
+// ConflictRef 一条“结论相反”的提示（声明边，带证据）。
+type ConflictRef struct {
+	NoteID   int64  `json:"note_id"`
+	Text     string `json:"text"`
+	Evidence string `json:"evidence,omitempty"`
 }
 
 // Stats 一次召回的度量（进 query_log 的原料）。

@@ -194,6 +194,7 @@ func render(hits []Hit, mode Mode, b Budget) string {
 			} else {
 				lines = append(lines, fmt.Sprintf("%s 「%s」 %s · %d 处", ref, firstLine(h.Title, b.TitleChar), agoOf(h.StartedAt), h.Matches))
 			}
+			lines = append(lines, conflictLines(h)...)
 		default: // recall
 			ref := refOf(h)
 			if i == 0 {
@@ -202,6 +203,7 @@ func render(hits []Hit, mode Mode, b Budget) string {
 			} else {
 				lines = append(lines, fmt.Sprintf("%s 「%s」 %s · %d 处", ref, firstLine(h.Title, b.TitleChar), agoOf(h.StartedAt), h.Matches))
 			}
+			lines = append(lines, conflictLines(h)...)
 		}
 	}
 	if earlyStop && len(hits) > 1 {
@@ -221,6 +223,21 @@ func render(hits []Hit, mode Mode, b Budget) string {
 }
 
 func isToolish(kind string) bool { return kind == "tool_result" || kind == "tool_call" }
+
+// conflictLines 一条笔记的“结论相反”提醒（v15，只来自声明边）。
+//
+// 为什么用 ⚠ 而不是把它当成一条命中：它不占名额、不进排名，只是把“这两条相互矛盾”
+// 这件事告诉读者（人或模型）—— 判断谁对是人的事。漏了它，两条矛盾结论会一起被当依据。
+func conflictLines(h Hit) []string {
+	if len(h.Conflicts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(h.Conflicts))
+	for _, c := range h.Conflicts {
+		out = append(out, fmt.Sprintf("  ⚠ 与 #%d 结论相反（已声明，需人裁决）：%s", c.NoteID, firstLine(c.Text, 60)))
+	}
+	return out
+}
 
 func refOf(h Hit) string {
 	if h.Event.TurnIdx > 0 {

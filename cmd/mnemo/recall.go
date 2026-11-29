@@ -130,6 +130,10 @@ func recallCmd() *cobra.Command {
 						i+1, shortSession(h.SessionID), oneLine(h.Title, 48), h.Matches,
 						oneLine(h.Project, 40), h.Score, strings.Join(h.Lanes, "+"))
 					fmt.Fprintf(out, "    [%s|%s] %s\n", h.Event.Role, h.Event.Kind, oneLine(h.Event.Text, 160))
+					// 声明为“结论相反”的对端（v15）：注入里会跟着一行，CLI 输出也看得见
+					for _, c := range h.Conflicts {
+						fmt.Fprintf(out, "    ⚠ 与 #%d 结论相反（已声明）：%s\n", c.NoteID, oneLine(c.Text, 80))
+					}
 				}
 				fmt.Fprintf(out, "会话 %d 个 / %d B / %d ms  候选 %v\n", st.Returned, st.Bytes, st.LatencyMS, st.Cands)
 				return nil

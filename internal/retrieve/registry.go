@@ -107,6 +107,7 @@ var weights = []WeightSpec{
 	{"MNEMO_NOTE_MIN", "笔记", "0.06", "笔记进结果的最小余弦", "float"},
 	{"MNEMO_NOTE_GATE", "笔记", "1", "随机串门（1 = 不像人话就不查笔记层）", "int"},
 	{"MNEMO_PRIOR_IMPORTANCE", "笔记", "0", "importance 进排序的强度（0 = 只做同分 tie-break；w 时笔记分乘 (1-w)+w·importance；**故意不进校准表**：没量出收益前不让校准器自己开它）", "float"},
+	{"MNEMO_NOTE_CONFLICT", "笔记", "1", "命中笔记时附带「结论相反」的声明对端（1 = 带；0 = 关）。**只收 declared 边**：模型判的矛盾不进注入", "int"},
 
 	// ---- 引用链 ----
 	{"MNEMO_ONEHOP", "引用链", "0", "1-hop 传播 0 关 / 1 只在词法饿着时 / 2 总是（默认关：见 bench 对照，达不到「复述 @1 +2、needles/xling 不掉」就不开）", "int"},

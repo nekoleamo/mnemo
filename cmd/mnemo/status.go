@@ -684,6 +684,26 @@ func checkNotesHealth(out io.Writer, warn func(string, ...any), ok func(string, 
 	if h.NoBigram > 0 {
 		warn("%d 条笔记缺 text_bigram（中文查询搜不到它们）→ mnemo note reindex", h.NoBigram)
 	}
+	// 关系层的覆盖率（v15）：声明边是“写结论时顺手说一句”的产物，只能慢慢长。
+	//
+	// 为什么放进 doctor 而不是只靠 `note rels --stats`：没人会主动看那个命令，
+	// 而覆盖率是“关系当一等公民”这个方向唯一能自己证明自己的数字（方案 §4.5，门 15%）。
+	// 不足门不报 warn（它不是错，只是还没长够）。
+	if st, err := db.NoteRelStats(); err == nil {
+		if st.Total == 0 {
+			fmt.Fprintln(out, "· 笔记关系 0 条（写结论时顺手声明：mnemo note add --rel \"supersedes:12\" --evidence \"…\"）")
+		} else {
+			rate := 0.0
+			if st.Accepted > 0 {
+				rate = float64(st.Notes) / float64(st.Accepted)
+			}
+			fmt.Fprintf(out, "  · 声明关系 %d 条（失效 %d），覆盖 %.1f%% 的 accepted 笔记（目标 15%%）：mnemo note rels --stats\n",
+				st.Total, st.Stale, rate*100)
+			if st.NoEvidenc > 0 {
+				warn("%d 条声明关系缺证据（写路径拒收缺证据的边，出现就是被手改过）", st.NoEvidenc)
+			}
+		}
+	}
 	if h.FTSUnchecked {
 		// 只读连接（GUI）查不了这一项：明写"没查"，不要让人误读成"查过没问题"。
 		fmt.Fprintln(out, "· 笔记 FTS 一致性未检查（只读连接：integrity-check 需要写连接）→ mnemo doctor")

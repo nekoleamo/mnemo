@@ -258,6 +258,11 @@ func renderInject(hits []retrieve.Hit, prefix string, cards map[string]string) s
 		if isNote(h) {
 			// 笔记的"标题"就是从正文取的，再拼一次摘要就是同一句话两遍。
 			fmt.Fprintf(&b, "- %s · %s · %s\n", oneLine(h.Event.Text, 80), oneLine(h.Project, 24), shortSession(h.SessionID))
+			// 声明为“结论相反”的对端（v15）：两条矛盾结论一起当依据会直接读错，
+			// 而判断谁对是人的事 —— 所以只提示，不删、不重排。
+			for _, c := range h.Conflicts {
+				fmt.Fprintf(&b, "  ⚠ 与 #%d 结论相反（已声明，需人裁决）：%s\n", c.NoteID, oneLine(c.Text, 60))
+			}
 			continue
 		}
 		title := oneLine(h.Title, 40)

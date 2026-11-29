@@ -305,18 +305,34 @@ func (r *Recaller) hydrateNotes(ctx context.Context, ids []int64, snippet int) (
 	if err != nil {
 		return nil, err
 	}
+	// 声明为“结论相反”的对端（v15）：默认开，`MNEMO_NOTE_CONFLICT=0` 关。
+	//
+	// 为什么默认开而不是像 onehop 那样默认关：这条不改排序、不新增候选，只在一行命中后面
+	// 加一句“另一条结论跟它相反” —— 它防的是正确性问题（两条矛盾结论一起进注入，
+	// 模型会拿其中一条当依据继续推），不是“涨不涨 hit@k”。而且只收 declared 边：
+	// 模型判的矛盾不进注入（库里已经有一对是误判）。
+	var conflicts map[int64][]store.NoteConflict
+	if envInt("MNEMO_NOTE_CONFLICT", 1) != 0 {
+		if cs, err := r.db.NoteConflicts(ids, 80); err == nil {
+			conflicts = cs
+		}
+	}
 	for id, n := range notes {
 		text := n.Text
 		if snippet > 0 && len(text) > snippet {
 			text = trimBrokenTail(text[:snippet])
 		}
-		out[NoteSessionID(id)] = Hit{
+		h := Hit{
 			SessionID: NoteSessionID(id),
 			Project:   n.Project,
 			Title:     noteTitle(n.Text),
 			StartedAt: n.CreatedAt,
 			Event:     EventHit{Kind: "note", Text: text},
 		}
+		for _, c := range conflicts[id] {
+			h.Conflicts = append(h.Conflicts, ConflictRef{NoteID: c.NoteID, Text: c.Text, Evidence: c.Evidence})
+		}
+		out[NoteSessionID(id)] = h
 	}
 	return out, nil
 }
