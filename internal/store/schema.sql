@@ -557,15 +557,25 @@ CREATE INDEX IF NOT EXISTS ix_facts_window ON facts(project, subject, valid_at, 
 
 -- 笔记之间的边（v12）：零模型算（bigram 重合 + 同项目/同 kind 加权），
 -- 建在维护期批量。**默认不参与召回** —— 先让通道存在，涨分不涨分要拿八套集量。
+--
+-- v15：关系提到写路径（Plan/22-记忆系统开源/mnemo-关系当一等公民-写时声明-方案.md）。
+--   origin 把「声明出来的边」和「算出来的边」分开 —— 声明边不被 `note links --build` 清掉，
+--          也不被模型判定覆盖；evidence 对 declared 边必填（没有证据的声明一律拒收）。
 CREATE TABLE IF NOT EXISTS note_links (
   src       INTEGER NOT NULL,
   dst       INTEGER NOT NULL,
-  kind      TEXT NOT NULL DEFAULT 'related',  -- related | duplicates | contradicts
+  kind      TEXT NOT NULL DEFAULT 'related',  -- supersedes|contradicts|depends_on|derived_from|related|duplicates|compatible
   weight    REAL NOT NULL DEFAULT 0,
   built_at  INTEGER NOT NULL DEFAULT 0,
+  origin    TEXT NOT NULL DEFAULT 'lexical',  -- declared | judged | lexical
+  evidence  TEXT NOT NULL DEFAULT '',         -- declared 边必填：原文片段 / note:<id> / <session>#<turn>
+  why       TEXT NOT NULL DEFAULT '',         -- 一行理由（显示用）
+  stale     INTEGER NOT NULL DEFAULT 0,       -- 1 = 目标笔记已失效（被取代/拒绝/删除），不进召回
   PRIMARY KEY (src, dst, kind)
 );
 CREATE INDEX IF NOT EXISTS ix_note_links_dst ON note_links(dst, weight DESC);
+-- 声明边的审计/统计走这条（`note rels <id>`、覆盖率过门都靠它）
+CREATE INDEX IF NOT EXISTS ix_note_links_origin ON note_links(origin, kind);
 
 -- ============ 实体与关系层（v14：表先建、数据后填） ============
 --
@@ -628,9 +638,10 @@ CREATE TABLE IF NOT EXISTS relations (
 -- v14（2026-11-29，v0.1.0 之后第一版）：doc_chunks.heading/text_rel + doc_chunks_fts 重建（A1）、
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
-PRAGMA user_version = 14;
+-- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
+PRAGMA user_version = 15;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '14'),
+  ('schema_version', '15'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

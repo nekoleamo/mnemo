@@ -1,7 +1,6 @@
 package store
 
 import (
-	"database/sql"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -153,94 +152,6 @@ func TestTrigramIndexFilter(t *testing.T) {
 		t.Fatal("删事件后子串索引应同步删除")
 	}
 	trgmIntegrityOk(t, db)
-}
-
-// TestTrigramFilterMigrationV1toV2 老库（v1：无条件索引）打开时会被迁移成 v2 的规则。
-//
-// 模拟方式：拿新 schema 建的库，把触发器换回 v1 的无条件版本 + 灌一条长 turn 进 trgm +
-// 版本号改回 1，然后**重新 Open**（ensureSchema 会跑 schema_v2.sql）。
-func TestTrigramFilterMigrationV1toV2(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "old.db")
-	db, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpsertSource(Source{ID: "pi", Kind: "jsonl", Root: "/tmp"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpsertSession(SessionRow{ID: "s1", SourceID: "pi", Harness: "pi", StartedAt: 1}); err != nil {
-		t.Fatal(err)
-	}
-	longTurn := insertEvent(t, db, "s1", "turn", strings.Repeat("长", 600))
-	longResult := insertEvent(t, db, "s1", "tool_result", strings.Repeat("错", 600))
-	shortID := insertEvent(t, db, "s1", "turn", "短句")
-
-	// 退回 v1 的形态：无条件触发器 + 全量索引 + text_bigram 列（v4 的迁移会读它）+ 版本号 1
-	for _, stmt := range []string{
-		`DROP TRIGGER events_ai`, `DROP TRIGGER events_ad`, `DROP TRIGGER events_au`,
-		`INSERT INTO events_trgm(events_trgm) VALUES('delete-all')`,
-		`INSERT INTO events_trgm(rowid, text_norm) SELECT id, text_norm FROM events`,
-		// v4 的迁移会从 events.text_bigram 灌新表：模拟 v1 时把这一列补回来（新库已没有）
-		`ALTER TABLE events ADD COLUMN text_bigram TEXT`,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS events_cjk USING fts5(
-		   text_bigram, content='events', content_rowid='id',
-		   tokenize="unicode61 remove_diacritics 0")`,
-		`CREATE TRIGGER events_ai AFTER INSERT ON events BEGIN
-		   INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
-		   INSERT INTO events_trgm(rowid, text_norm) VALUES (new.id, new.text_norm);
-		   INSERT INTO events_cjk(rowid, text_bigram) VALUES (new.id, new.text_bigram);
-		 END`,
-		`CREATE TRIGGER events_ad AFTER DELETE ON events BEGIN
-		   INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
-		   INSERT INTO events_trgm(events_trgm, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
-		   INSERT INTO events_cjk(events_cjk, rowid, text_bigram) VALUES ('delete', old.id, old.text_bigram);
-		 END`,
-		`PRAGMA user_version = 1`,
-		`UPDATE meta SET value = '1' WHERE key = 'schema_version'`,
-	} {
-		if _, err := db.W().Exec(stmt); err != nil {
-			t.Fatalf("模拟 v1 失败（%s）: %v", stmt[:40], err)
-		}
-	}
-	if !trgmHas(t, db, longTurn) {
-		t.Fatal("前提没造好：v1 形态下长 turn 应在索引里")
-	}
-	db.Close()
-
-	// 重新打开 → 自动迁移
-	db2, err := Open(path)
-	if err != nil {
-		t.Fatalf("迁移打开失败: %v", err)
-	}
-	defer db2.Close()
-	var v int
-	if err := db2.R().QueryRow("PRAGMA user_version").Scan(&v); err != nil {
-		t.Fatal(err)
-	}
-	if v != SchemaVersion {
-		t.Fatalf("迁移后 user_version = %d，期望 %d", v, SchemaVersion)
-	}
-	if got, _ := db2.MetaGet("schema_version"); got != strconv.Itoa(SchemaVersion) {
-		t.Fatalf("meta.schema_version = %q，期望 %d", got, SchemaVersion)
-	}
-	if trgmHas(t, db2, longTurn) {
-		t.Fatal("迁移后长 turn 应被摘出子串索引")
-	}
-	if !trgmHas(t, db2, longResult) {
-		t.Fatal("迁移后长 tool_result 应保留在子串索引里")
-	}
-	if !trgmHas(t, db2, shortID) {
-		t.Fatal("迁移后短事件应保留在子串索引里")
-	}
-	trgmIntegrityOk(t, db2)
-
-	// 迁移后的触发器也要遵守新规则（防止"迁移写了旧触发器"这种半成品）
-	newLong := insertEvent(t, db2, "s1", "turn", strings.Repeat("新", 600))
-	if trgmHas(t, db2, newLong) {
-		t.Fatal("迁移后的 INSERT 触发器没有过滤长 turn")
-	}
-	_ = sql.ErrNoRows
 }
 
 // TestSyncMetaVersionContract meta.schema_version 与 PRAGMA user_version 必须能对齐。

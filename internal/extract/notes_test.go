@@ -24,7 +24,7 @@ func TestExtractMarkers(t *testing.T) {
 		{"过程描述不要", "我来做一下这个重构，先看一下代码", ""},
 		{"工具载荷不要", `{"command":"cd ~/Documents/Working/mnemo && go build ./...","根因":"x"}`, ""},
 		{"代码行不要", "func TestMigrate(t *testing.T) { if err != nil { t.Fatal(err) } }", ""},
-		{"纯路径不要", "/home/dev/project/internal/store/schema_v11.sql", ""},
+		{"纯路径不要", "/home/dev/project/internal/store/schema.sql", ""},
 		{"太短不要", "结论：好", ""},
 	}
 	for _, c := range cases {

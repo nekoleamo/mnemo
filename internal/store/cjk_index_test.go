@@ -1,8 +1,6 @@
 package store
 
 import (
-	"database/sql"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -94,87 +92,4 @@ func TestCJKIndexWritePaths(t *testing.T) {
 		t.Fatal("硬删会话后 cjk 索引应同步清空")
 	}
 	cjkIntegrityOk(t, db)
-}
-
-// TestCJKIndexMigrationV3toV4 老库（v3：bigram 存在 events 一列 + external-content 索引）打开时
-// 会被迁移成 v4：先灌新表、再删列。
-//
-// 模拟方式：新 schema 建的库把 events_cjk 换回 v3 形态（external content）+ 加回 text_bigram 列 +
-// 版本号改回 3，然后**重新 Open**（ensureSchema 会跑 schema_v4.sql）。
-func TestCJKIndexMigrationV3toV4(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v3.db")
-	db, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpsertSource(Source{ID: "pi", Kind: "jsonl", Root: "/tmp"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpsertSession(SessionRow{ID: "s1", SourceID: "pi", Harness: "pi", StartedAt: 1}); err != nil {
-		t.Fatal(err)
-	}
-	id := insertEvent(t, db, "s1", "turn", "把记忆系统搬到新机器")
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// 用纯 SQL 把库退回 v3 的形态（不走 store，避免又按新规则写回去）
-	raw, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, stmt := range []string{
-		`DROP TABLE events_cjk`,
-		`ALTER TABLE events ADD COLUMN text_bigram TEXT`,
-		`CREATE VIRTUAL TABLE events_cjk USING fts5(
-		   text_bigram, content='events', content_rowid='id',
-		   tokenize="unicode61 remove_diacritics 0")`,
-		`PRAGMA user_version = 3`,
-		`UPDATE meta SET value = '3' WHERE key = 'schema_version'`,
-	} {
-		if _, err := raw.Exec(stmt); err != nil {
-			t.Fatalf("模拟 v3 失败（%s）: %v", stmt[:30], err)
-		}
-	}
-	if _, err := raw.Exec(`UPDATE events SET text_bigram = ?1 WHERE id = ?2`,
-		Bigrams(Normalize("把记忆系统搬到新机器")), id); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec(`INSERT INTO events_cjk(rowid, text_bigram) SELECT id, text_bigram FROM events`); err != nil {
-		t.Fatal(err)
-	}
-	raw.Close()
-
-	// 重新打开 → 自动迁移
-	db2, err := Open(path)
-	if err != nil {
-		t.Fatalf("迁移打开失败: %v", err)
-	}
-	defer db2.Close()
-
-	// ① 列真的没了（contentless 化之后它不该再占空间）
-	var cols int
-	if err := db2.R().QueryRow(`SELECT COUNT(*) FROM pragma_table_info('events') WHERE name = 'text_bigram'`).Scan(&cols); err != nil {
-		t.Fatal(err)
-	}
-	if cols != 0 {
-		t.Fatal("迁移后 events.text_bigram 应被删掉")
-	}
-	// ② 存量 bigram 灌进了新表（不是"迁移完中文全丢"）
-	if cjkMatches(t, db2, "记忆") == 0 {
-		t.Fatal("迁移后存量事件的中文应还能命中")
-	}
-	// ③ 迁移后的写路径照旧生效（触发器不再碰 cjk，全靠 Go 侧）
-	newID := insertEvent(t, db2, "s1", "turn", "另一台机器上的构建报错")
-	if !cjkHas(t, db2, newID) || cjkMatches(t, db2, "构建") == 0 {
-		t.Fatal("迁移后的 INSERT 没写进 cjk 索引")
-	}
-	// ④ 删也照旧
-	if _, err := db2.W().Exec(`DELETE FROM events_cjk WHERE rowid = ?1`, newID); err != nil {
-		t.Fatal(err)
-	}
-	if cjkHas(t, db2, newID) {
-		t.Fatal("DELETE 没生效")
-	}
-	cjkIntegrityOk(t, db2)
 }

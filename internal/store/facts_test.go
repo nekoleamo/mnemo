@@ -492,17 +492,19 @@ func TestSessionFactsRunQueue(t *testing.T) {
 	if n, _ := db.SessionsWithoutFacts(20); n != 0 {
 		t.Fatalf("跑过 0 条的会话不该再算待处理：n=%d", n)
 	}
-	// 迁移回填：已经有事实的会话在升级时就该被标成"跑过了"（否则升级后要白跑一遍）
+	// 迁移回填退场（2026-11-30，单一 schema）：v13 那次“已经有事实的会话在升级时标成跑过”
+	// 只对从 v12 升上来的库有意义，而现在只兼容上一个内部版本（v14）。队列语义本身由上面几条守护：
+	// 标上再清掉，确认它会回到待处理。
 	if err := db.UpsertSession(SessionRow{ID: "s-has", SourceID: "pi", Harness: "pi", Project: "p", StartedAt: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := db.UpsertFacts([]Fact{{Project: "p", Subject: "构建", Claim: "走 pnpm", SessionID: "s-has"}}); err != nil {
+	if err := db.MarkSessionFactsRun("s-has", 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureV13Columns(db.W()); err != nil {
+	if _, err := db.W().Exec(`UPDATE sessions SET facts_at = 0 WHERE id = 's-has'`); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := db.SessionFactsRun("s-has"); err != nil || !ok {
-		t.Fatalf("回填后应算跑过：ok=%v err=%v", ok, err)
+	if ok, err := db.SessionFactsRun("s-has"); err != nil || ok {
+		t.Fatalf("清掉标记后应回到未跑：ok=%v err=%v", ok, err)
 	}
 }

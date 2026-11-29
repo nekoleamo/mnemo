@@ -1,4 +1,4 @@
-// 深挖重排的缓存键（见 schema_v10.sql）：把"查询"与"候选集"各压成一个短 hash。
+// 深挖重排的缓存键（见 schema 的 deep_cache 表）：把"查询"与"候选集"各压成一个短 hash。
 //
 // 为什么不缓存"最终文本"：文本依赖 mode 的字节预算（120 / 800 / 4K 三档），
 // 而重排结果只依赖候选 —— 缓存排名可以让所有 mode 复用，缓存文本只能给一个 mode 用。
@@ -87,7 +87,7 @@ func CacheOn() bool {
 // CacheGet 命中则返回按缓存排名重排后的 hits（长度不变）。
 //
 // 两个 hash 都参与判定：查询相同但候选集变了就 miss —— 那说明库内容变了，
-// 旧排名对新候选不成立（见 schema_v10.sql 的说明）。
+// 旧排名对新候选不成立（见 deep_cache 的注释）。
 func CacheGet(db *store.DB, q string, hits []retrieve.Hit) ([]retrieve.Hit, store.DeepCacheEntry, bool) {
 	if !CacheOn() || len(hits) < 2 {
 		return hits, store.DeepCacheEntry{}, false

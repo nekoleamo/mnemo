@@ -1,8 +1,6 @@
 package store
 
 import (
-	"database/sql"
-	"fmt"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -123,10 +121,11 @@ func TestSchemaFresh(t *testing.T) {
 	if hasPrev != 1 {
 		t.Fatal("notes 应该有 prev_text 列（note review 的 diff 依赖它）")
 	}
-	// v14 的列必须直接在建表语句里（迁移侧走 ensureV14Columns 幂等补列，两边要等价）
+	// v14/v15 的列必须直接在建表语句里（升级侧走 ensureColumns 幂等补列，两条路径必须等价）
 	for _, c := range []struct{ table, column string }{
 		{"doc_chunks", "heading"}, {"doc_chunks", "text_rel"},
 		{"facts", "project_raw"}, {"notes", "project_raw"}, {"cards", "project_raw"},
+		{"note_links", "origin"}, {"note_links", "evidence"}, {"note_links", "why"}, {"note_links", "stale"},
 	} {
 		var n int
 		if err := db.R().QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2`, c.table, c.column).Scan(&n); err != nil {
@@ -208,32 +207,30 @@ func TestSchemaNewerDBUntouched(t *testing.T) {
 	}
 }
 
-// TestMigrationSQLContract 迁移脚本的三条硬规矩。
+// TestEnsureColumnsCoverSchema ensureColumns 里的每一列，在 schema.sql 建出来的新库里都存在。
 //
-// 踩过的坑都写在这里：v2 是第一次真正用迁移机制，所以把它钉死 ——
-//  1. 版本链要连续（1→2 有脚本，SchemaVersion 自己不能有）；
-//  2. **脚本必须自己写 PRAGMA user_version**（ensureSchema 只按本地循环变量推进，
-//     漏了会导致每次打开都重跑迁移，1 GB 库上每次都是十分钟的意外）；
-//  3. 空库不走迁移（直接应用 schema.sql）。
-func TestMigrationSQLContract(t *testing.T) {
-	if got := MigrationSQL(SchemaVersion); got != "" {
-		t.Fatalf("当前版本不该有迁移脚本：%d 字节", len(got))
+// 守的是单一 schema 之后最容易犯的错：加了列、只改了一边。两种写法（建表语句 / ALTER 清单）
+// 不一致时，新库与升级库就会静默分叉，那正是这本文件上面两条测试要盯的“静默”之前的前一步。
+//
+// 反向（schema.sql 有列、清单里没有）由 migrate_release_test 的 assertSameColumns 拓——
+// 它拿上一版库升级，漏写一行就红灯。
+func TestEnsureColumnsCoverSchema(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "fresh.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := MigrationSQL(0); got != "" {
-		t.Fatal("空库不走迁移（直接应用 schema.sql）")
-	}
-	if legit := MigrationSQL(1); len(legit) == 0 {
-		t.Fatal("v1→v2 应有迁移脚本")
-	}
-	// 版本链连续：每个 v < SchemaVersion 都要有脚本，且脚本自己推进版本
-	for v := 1; v < SchemaVersion; v++ {
-		stmt := MigrationSQL(v)
-		if stmt == "" {
-			t.Fatalf("v%d → v%d 缺迁移脚本", v, v+1)
+	defer db.Close()
+	for _, c := range columnSteps() {
+		var n int
+		if err := db.R().QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2`, c.table, c.column).Scan(&n); err != nil {
+			t.Fatalf("%s.%s: %v", c.table, c.column, err)
 		}
-		if !strings.Contains(stmt, fmt.Sprintf("PRAGMA user_version = %d", v+1)) {
-			t.Fatalf("v%d 的迁移脚本没写 PRAGMA user_version = %d（会每次打开都重跑）", v, v+1)
+		if n != 1 {
+			t.Fatalf("schema.sql 里 %s 缺 %s 列（ensureColumns 有、建表语句没有）", c.table, c.column)
 		}
 	}
-	_ = sql.ErrNoRows
 }
+
+// TestMigrationSQLContract 已随“单一 schema”退场（2026-11-30）：
+// 不再有 schema_vN.sql，也就不存在“版本链要连续 / 脚本必须自己写 PRAGMA user_version”这两条规矩。
+// 现在守升级的是本文件上面的 ensureColumns 契约 + migrate_release_test 的“上一版库能升上来”。

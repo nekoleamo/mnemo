@@ -1,7 +1,6 @@
 package store
 
 import (
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -88,103 +87,4 @@ func TestUpdateTextRefreshesIndexes(t *testing.T) {
 	if _, err := db.W().Exec(`INSERT INTO events_fts(events_fts) VALUES('integrity-check')`); err != nil {
 		t.Fatalf("fts integrity-check 失败：%v", err)
 	}
-}
-
-// TestTextNormMigrationV5toV6 v5（生成列 lower(text)）→ v6（实体列 + Go 归一化回填）。
-func TestTextNormMigrationV5toV6(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v5.db")
-	db, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpsertSource(Source{ID: "pi", Kind: "jsonl", Root: "/tmp"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpsertSession(SessionRow{ID: "s1", SourceID: "pi", Harness: "pi", StartedAt: 1}); err != nil {
-		t.Fatal(err)
-	}
-	// 一条含非 ASCII 大写的事件：v5 的生成列会把它原样留在索引里，v6 回填后应折成小写
-	if _, err := db.W().Exec(`INSERT INTO events(session_id, turn_idx, ts, role, kind, text, text_norm, hash)
-		VALUES ('s1',1,1,'assistant','turn','Привет ÉCOLE 沙箱构建','привет école 沙箱构建','h1')`); err != nil {
-		t.Fatal(err)
-	}
-	_ = db.Close()
-
-	// 退回 v5 形态：生成列 + 老触发器（监听 text）+ 版本号 5
-	db2, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, stmt := range []string{
-		`DROP TRIGGER events_ai`, `DROP TRIGGER events_ad`, `DROP TRIGGER events_au`,
-		`ALTER TABLE events DROP COLUMN text_norm`,
-		`ALTER TABLE events ADD COLUMN text_norm TEXT GENERATED ALWAYS AS (lower(text)) VIRTUAL`,
-		`CREATE TRIGGER events_ai AFTER INSERT ON events BEGIN
-		   INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
-		   INSERT INTO events_trgm(rowid, text_norm)
-		     SELECT new.id, new.text_norm WHERE length(new.text_norm) <= 500 OR new.kind = 'tool_result';
-		 END`,
-		`CREATE TRIGGER events_ad AFTER DELETE ON events BEGIN
-		   INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
-		   INSERT INTO events_trgm(events_trgm, rowid, text_norm)
-		     SELECT 'delete', old.id, old.text_norm WHERE length(old.text_norm) <= 500 OR old.kind = 'tool_result';
-		 END`,
-		`CREATE TRIGGER events_au AFTER UPDATE OF text ON events BEGIN
-		   INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
-		   INSERT INTO events_trgm(events_trgm, rowid, text_norm)
-		     SELECT 'delete', old.id, old.text_norm WHERE length(old.text_norm) <= 500 OR old.kind = 'tool_result';
-		   INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
-		   INSERT INTO events_trgm(rowid, text_norm)
-		     SELECT new.id, new.text_norm WHERE length(new.text_norm) <= 500 OR new.kind = 'tool_result';
-		 END`,
-		`INSERT INTO events_fts(events_fts) VALUES('rebuild')`,
-		`PRAGMA user_version = 5`,
-		`UPDATE meta SET value = '5' WHERE key = 'schema_version'`,
-		`DELETE FROM meta WHERE key = 'text_norm_version'`,
-		// v5 的样子：索引里是 lower(text) 的 token（非 ASCII 大写没折）
-		`INSERT INTO events_fts(rowid, text_norm) VALUES (1, 'Привет ÉCOLE 沙箱构建')`,
-	} {
-		if _, err := db2.W().Exec(stmt); err != nil {
-			t.Fatalf("模拟 v5 失败（%s）: %v", stmt[:36], err)
-		}
-	}
-	db2.Close()
-
-	// 重新打开 → v6 迁移
-	db3, err := Open(path)
-	if err != nil {
-		t.Fatalf("迁移打开失败: %v", err)
-	}
-	defer db3.Close()
-	if got := textNormHidden(t, db3); got != 0 {
-		t.Fatalf("迁移后应是普通列，hidden=%d", got)
-	}
-	var norm string
-	if err := db3.R().QueryRow(`SELECT text_norm FROM events`).Scan(&norm); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(norm, "привет") || !strings.Contains(norm, "école") {
-		t.Fatalf("回填没用 Go 归一化：%q", norm)
-	}
-	// 索引也重建成了同一口径
-	var n int
-	if err := db3.R().QueryRow(`SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'привет'`).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	if n == 0 {
-		t.Fatal("迁移后 FTS 查不到归一化小写词（索引没重建）")
-	}
-	var uv int
-	if err := db3.R().QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil || uv != SchemaVersion {
-		t.Fatalf("user_version = %d，期望 %d", uv, SchemaVersion)
-	}
-	if v, _ := db3.MetaGet("text_norm_version"); v != "6" {
-		t.Fatalf("回填标记没写：%q", v)
-	}
-	// 迁移后的写路径照旧
-	newID := insertEvent(t, db3, "s1", "turn", "迁移后新写入 Привет")
-	if !trgmHas(t, db3, newID) {
-		t.Fatal("迁移后 INSERT 没进子串索引")
-	}
-	trgmIntegrityOk(t, db3)
 }

@@ -9,71 +9,51 @@ import (
 
 // SchemaVersion 当前 schema 版本。
 //
-// **未发布前 squash 过一次**（2026-11-25）：14 个增量迁移文件 + 398 行 switch
-// 换成一份完整的 schema.sql。理由是那时项目还没发布（tag v0.0.1、无 remote），
-// 而迁移历史里有一半在"建表 → 又删表"（v3/v7/v11），读它的人会被误导。
-// 发布之后这条路就走不了了：**从 v1 起，改 schema 必须写新的 schema_vN.sql**。
+// # 单一 schema（2026-11-30 定案，替代原来的 14 个 schema_vN.sql）
+//
+// 真相只有一份：`schema.sql`。升级存量库不靠"重放历史脚本"，靠**幂等对齐**：
+//
+//  1. 新表 / 视图 / 索引 / 触发器 —— 已经在 schema.sql 里写好了，`repairSchemaRaw`
+//     会比对 sqlite_master 把缺的补建出来（机制与测试都在 schemadrift.go，2026-11-26 事故后就有）；
+//  2. 新增**列** —— SQLite 没有 `ADD COLUMN IF NOT EXISTS`，所以必须在下面的
+//     `ensureColumns` 清单里加一行（幂等，表不存在或列已存在都跳过）；
+//  3. 改已有结构（重建 FTS、改触发器定义、回填数据）—— 写成 Go 里的一次性函数，
+//     跑完写一个 `meta` 标记（`finishTextNorm` 就是这个模式），不要试图塞进 ensureColumns。
+//
+// 换句话说：**改 schema = 改 schema.sql + 改 ensureColumns（或加一次性 fixup）+ SchemaVersion++**。
+// 为什么可以这么干（以及以前为什么不行）：这条路 2026-11-25 之前走过一次、后来放弃，
+// 理由是"发布之后老库必须能升"。现在的前提变了：仓库未公开、没有外部使用者的库，
+// 唯一需要兼容的起点是**上一个内部版本**（测试里那份 `testdata/schema_v14_release.sql`）。
+// 保住这一条就够 —— 每次改 schema 时把 fixture 换成"上一版的 schema.sql"，升级测试就会盯着你。
+//
+// 版本号还在（`PRAGMA user_version` + `meta.schema_version`）：它不再是"走第几段脚本"的
+// 游标，而是"这份库对齐到哪一版"的标记。库比代码新（v > SchemaVersion）时一律不动。
+//
+// # 版本历史
 //
 // v14（2026-11-29，v0.1.0 之后的第一版）：文档层 heading/text_rel、实体/提及/关系三表、
 // project_raw 回滚三列 —— A/B 两条线共用的一次迁移，只加结构不改数据。
-const SchemaVersion = 14
+//
+// v15（2026-11-30）：note_links 加 origin/evidence/why/stale —— 关系提到写路径。
+// B2 四轮实验证明事后从摘要里挖关系密度上不去（换素材 0.35→0.10 即崩），
+// 而库里唯一那条写时声明的边（notes.superseded_by）成本 0、精度 100%。
+const SchemaVersion = 15
 
-// schemaSQL 建库脚本（完整的最新版 schema，不是增量）。
+// schemaSQL 建库脚本（唯一完整基线；空库直接应用它，存量库靠 ensureColumns 对齐）。
 //
 //go:embed schema.sql
 var schemaSQL string
 
-//go:embed schema_v2.sql
-var schemaV2SQL string
-
-//go:embed schema_v3.sql
-var schemaV3SQL string
-
-//go:embed schema_v4.sql
-var schemaV4SQL string
-
-//go:embed schema_v5.sql
-var schemaV5SQL string
-
-//go:embed schema_v6.sql
-var schemaV6SQL string
-
-//go:embed schema_v7.sql
-var schemaV7SQL string
-
-//go:embed schema_v8.sql
-var schemaV8SQL string
-
-//go:embed schema_v9.sql
-var schemaV9SQL string
-
-//go:embed schema_v10.sql
-var schemaV10SQL string
-
-//go:embed schema_v11.sql
-var schemaV11SQL string
-
-//go:embed schema_v12.sql
-var schemaV12SQL string
-
-//go:embed schema_v13.sql
-var schemaV13SQL string
-
-//go:embed schema_v14.sql
-var schemaV14SQL string
-
 // SchemaSQL 返回建库脚本原文（测试与 init 命令用）。
 func SchemaSQL() string { return schemaSQL }
 
-// ensureSchema 空库建最新版；老库按迁移链升级；库比代码新时原样留着。
+// ensureSchema 把打开的库对齐到 SchemaVersion。
 //
-// 三条规则：
-//  1. **不自动降级**：库比代码新（user_version > SchemaVersion）时什么都不做 ——
-//     用户可能只是临时跑了旧二进制，动它的 schema 比不动更危险；
-//  2. **缺脚本要报错**：user_version 在 1..SchemaVersion 之间却没有迁移脚本时明确报错，
-//     而不是"看起来打开了、其实少一半表"；
-//  3. **迁移前先快照**：真的要改库时先 VACUUM INTO 到 `.backups/`（见 backup.go），
-//     快照失败就不迁移 —— 回滚能力是升级的前提。
+// 三条分支，只有中间那条会动库：
+//   - v == 0：空库，直接应用 schema.sql（带版本号）；
+//   - v == SchemaVersion：already there，什么都不做（这是每次 recall 的常态，必须便宜）；
+//   - v < SchemaVersion：备份快照 → 幂等对齐（加列 + 补缺对象）→ 推进版本号。
+//     v > SchemaVersion 是"库比代码新"，直接放行。
 func ensureSchema(db *sql.DB, dbPath string) error {
 	var v int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
@@ -88,126 +68,128 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 	if v > SchemaVersion {
 		return nil // 库比代码新：不动它
 	}
-	// 只有在**版本号确实要变**时才快照：没有任何迁移要跑的老库不该每次打开都付一次 VACUUM。
-	//
-	// 2026-11-29 修：这里以前是不加判断地调 —— 于是**每次写路径打开**（recall / note ls /
-	// fact build / bench eval…）都对整库做一次 `VACUUM INTO`，在 879 MB 的库上每次多 ~1.6 s
-	// 并写出 879 MB 的新备份、删掉旧备份。注释写的是对的、代码是错的（这个洞藏了很久，
-	// 因为"慢 1.6 秒"看起来像 SQLite 打开大库的正常成本）。
 	if v < SchemaVersion {
+		// 只有在**版本号确实要变**时才快照：已经对齐的库不该每次打开都付一次 VACUUM。
+		//
+		// 2026-11-29 修：这里以前是不加判断地调 —— 于是**每次写路径打开**（recall / note ls /
+		// fact build / bench eval…）都对整库做一次 `VACUUM INTO`，在 879 MB 的库上每次多 ~1.6 s
+		// 并写出 879 MB 的新备份、删掉旧备份。注释写的是对的、代码是错的（这个洞藏了很久，
+		// 因为"慢 1.6 秒"看起来像 SQLite 打开大库的正常成本）。
 		if _, err := preMigrationBackup(db, dbPath, v); err != nil {
 			return err
 		}
 	}
-	for ; v < SchemaVersion; v++ {
-		// 加列必须在**用到它的那一步之前**（v12 的 SQL 要拿 valid_at 回填），而 SQLite
-		// 没有 ADD COLUMN IF NOT EXISTS —— 所以每一步前面都幂等地补一次（表不存在就跳过）。
-		if err := ensureColumnSteps(db, v+1); err != nil {
+
+	if v < SchemaVersion {
+		// 对齐（幂等，跑两遍与跑一遍结果一致 —— 这决定了"中途失败下次重来"是安全的）：
+		//   加列靠 ensureColumns 的清单，建对象靠 schema.sql 与 sqlite_master 的差集。
+		//
+		// **只在换版本时跑**：v == SchemaVersion 是每次 recall/写入的常态，而 repairSchemaRaw
+		// 要把整个 schema.sql 应用到内存库再比 sqlite_master，不是毫秒级的开销。
+		// 同版本的漂移（手改库、从旧备份恢复）交给 `mnemo doctor` / `mnemo db repair` ——
+		// 那两处本来就跑同一套 MissingObjects 检查，且不允许静默。
+		if err := ensureColumns(db); err != nil {
 			return err
 		}
-		stmt := MigrationSQL(v)
-		if stmt == "" {
-			return fmt.Errorf("缺少 v%d → v%d 的迁移脚本（schema 改了却没写迁移）", v, v+1)
+		if _, err := repairSchemaRaw(db); err != nil {
+			return fmt.Errorf("补建 schema.sql 里缺的对象: %w", err)
 		}
-		if _, err := db.Exec(stmt); err != nil {
-			return fmt.Errorf("迁移 v%d→v%d: %w", v, v+1, err)
+		if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
+			return fmt.Errorf("写 user_version: %w", err)
 		}
-	}
-	// v8 的加列在 Go 里（SQLite 没有 ADD COLUMN IF NOT EXISTS，见 schema_v8.sql 顶部）。
-	if err := ensureCardLead(db); err != nil {
-		return fmt.Errorf("v8 加 cards.lead: %w", err)
+		if _, err := db.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', ?1)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, fmt.Sprint(SchemaVersion)); err != nil {
+			return fmt.Errorf("写 meta.schema_version: %w", err)
+		}
 	}
 
 	// v6 的数据步骤在 Go 里（text_norm 必须用 unicode 归一化，SQL 做不到）。
-	// 幂等：完成后写 meta.text_norm_version，后续打开直接跳过。
+	// 幂等：完成后写 meta.text_norm_version，后续打开直接跳过（一次 MetaGet 的开销）。
 	if err := finishTextNorm(db); err != nil {
 		return fmt.Errorf("v6 回填 text_norm: %w", err)
 	}
-	return nil
-}
-
-// ensureColumnSteps 跑到第 to 版为止的**Go 侧幂等加列**（SQL 迁移脚本依赖它们先就位）。
-//
-// 为什么单独抽出来：迁移用例（migrate_release_test 的幂等回放）也必须走同一套前置，
-// 以前那里手抄了一份 `ensureV12Columns` —— 加 v13/v14 时漏改就是"测试通过、真库炸"。
-func ensureColumnSteps(db *sql.DB, to int) error {
-	if to >= 12 {
-		if err := ensureV12Columns(db); err != nil {
-			return err
-		}
-	}
-	if to >= 13 {
-		if err := ensureV13Columns(db); err != nil {
-			return err
-		}
-	}
-	if to >= 14 {
-		if err := ensureV14Columns(db); err != nil {
-			return err
-		}
+	// v15 的数据步骤：把历史 judged 边的 origin 补对（见函数注释）。
+	if err := fixNoteLinkOrigin(db); err != nil {
+		return fmt.Errorf("v15 回填 note_links.origin: %w", err)
 	}
 	return nil
 }
 
-// ensureV14Columns v14 的五处加列：A1 的文档层两列 + B0 的三张回滚列。
+// fixNoteLinkOrigin v15 的数据修复：v15 之前写的 `contradicts`/`compatible` 边在加列时
+// 被默认成了 'lexical'，但那两类**只可能是模型判的**（零模型只产 related/duplicates）。
+// 不补的话 `note links <id>` 会把模型判定显示成普通相似度边，将来任何按 origin 过滤
+// 的逻辑（比如“只信人声明的”）也会误判它们。
 //
-// 必须在 schema_v14.sql 之前跑完 —— 重建的 doc_chunks_fts 直接用 heading/text_rel 当列名，
-// 缺列会在 `rebuild` 那一步报 `no such column`（升级失败而不是静默降级，这点是对的）。
-func ensureV14Columns(db *sql.DB) error {
-	for _, c := range []struct{ table, column, ddl string }{
+// 幂等：跑完写 `meta.note_link_origin_v15`，后续打开一次查询就跳过。
+func fixNoteLinkOrigin(db *sql.DB) error {
+	var v string
+	_ = db.QueryRow(`SELECT COALESCE((SELECT value FROM meta WHERE key = 'note_link_origin_v15'), '')`).Scan(&v)
+	if v == "1" {
+		return nil
+	}
+	if !tableExists(db, "note_links") {
+		return nil
+	}
+	if _, err := db.Exec(`UPDATE note_links SET origin = 'judged'
+		WHERE origin = 'lexical' AND kind IN ('contradicts','compatible')`); err != nil {
+		return err
+	}
+	_, err := db.Exec(`INSERT INTO meta(key, value) VALUES('note_link_origin_v15', '1')
+		ON CONFLICT(key) DO UPDATE SET value = '1'`)
+	return err
+}
+
+// ensureColumns 全部"加列"步骤（幂等：表不存在或列已存在都跳过）。
+//
+// **每次改 schema 加列，就往这里加一行**，同时：
+//   - schema.sql 里对应的 CREATE TABLE 也要有这一列（两条路径必须等价，测试盯着）；
+//   - 把 testdata/schema_v14_release.sql 换成"改动前的 schema.sql"（升级测试的起点）。
+//
+// 为什么不用自动对账（读 CREATE TABLE 文本、解析列定义、自动 ALTER）：解析 SQLite 的
+// 建表语句要处理内联约束/逗号出现在括号里/生成列，写错了是"静默少一列"；
+// 而手写清单 + 两条测试（清单里的列必须在新库里存在、上一版库升级后列集合必须与新建库一致）
+// 已经把"忘记加一行"这件事逼到红灯上。
+// columnStep 一条“加列”步骤。
+type columnStep struct{ table, column, ddl string }
+
+// columnSteps 全部加列步骤（测试会遍历它，确认每一列在 schema.sql 建的新库里也存在）。
+func columnSteps() []columnStep {
+	return []columnStep{
+		// v8
+		{"cards", "lead", `ALTER TABLE cards ADD COLUMN lead TEXT NOT NULL DEFAULT ''`},
+		// v12
+		{"facts", "valid_at", `ALTER TABLE facts ADD COLUMN valid_at INTEGER NOT NULL DEFAULT 0`},
+		{"facts", "invalid_at", `ALTER TABLE facts ADD COLUMN invalid_at INTEGER NOT NULL DEFAULT 0`},
+		{"notes", "importance", `ALTER TABLE notes ADD COLUMN importance REAL NOT NULL DEFAULT 0.5`},
+		// v13
+		{"sessions", "facts_at", `ALTER TABLE sessions ADD COLUMN facts_at INTEGER NOT NULL DEFAULT 0`},
+		// v14
 		{"doc_chunks", "heading", `ALTER TABLE doc_chunks ADD COLUMN heading TEXT NOT NULL DEFAULT ''`},
 		{"doc_chunks", "text_rel", `ALTER TABLE doc_chunks ADD COLUMN text_rel TEXT NOT NULL DEFAULT ''`},
 		{"facts", "project_raw", `ALTER TABLE facts ADD COLUMN project_raw TEXT`},
 		{"notes", "project_raw", `ALTER TABLE notes ADD COLUMN project_raw TEXT`},
 		{"cards", "project_raw", `ALTER TABLE cards ADD COLUMN project_raw TEXT`},
-	} {
+		// v15
+		{"note_links", "origin", `ALTER TABLE note_links ADD COLUMN origin TEXT NOT NULL DEFAULT 'lexical'`},
+		{"note_links", "evidence", `ALTER TABLE note_links ADD COLUMN evidence TEXT NOT NULL DEFAULT ''`},
+		{"note_links", "why", `ALTER TABLE note_links ADD COLUMN why TEXT NOT NULL DEFAULT ''`},
+		{"note_links", "stale", `ALTER TABLE note_links ADD COLUMN stale INTEGER NOT NULL DEFAULT 0`},
+	}
+}
+
+func ensureColumns(db *sql.DB) error {
+	for _, c := range columnSteps() {
 		if !tableExists(db, c.table) {
-			continue
+			continue // 老库可能还没有这张表（它属于更晚的版本，schema.sql 那边会建）
 		}
 		if err := ensureColumn(db, c.table, c.column, c.ddl); err != nil {
-			return fmt.Errorf("v14 加 %s.%s: %w", c.table, c.column, err)
+			return fmt.Errorf("加列 %s.%s: %w", c.table, c.column, err)
 		}
 	}
 	return nil
 }
 
-// ensureV12Columns v12 的三处加列（表不存在或已有列都跳过 —— 迁移脚本自己会建表）。
-func ensureV12Columns(db *sql.DB) error {
-	for _, c := range []struct{ table, column, ddl string }{
-		{"facts", "valid_at", `ALTER TABLE facts ADD COLUMN valid_at INTEGER NOT NULL DEFAULT 0`},
-		{"facts", "invalid_at", `ALTER TABLE facts ADD COLUMN invalid_at INTEGER NOT NULL DEFAULT 0`},
-		{"notes", "importance", `ALTER TABLE notes ADD COLUMN importance REAL NOT NULL DEFAULT 0.5`},
-	} {
-		if !tableExists(db, c.table) {
-			continue
-		}
-		if err := ensureColumn(db, c.table, c.column, c.ddl); err != nil {
-			return fmt.Errorf("v12 加 %s.%s: %w", c.table, c.column, err)
-		}
-	}
-	return nil
-}
-
-// ensureV13Columns v13 的加列：sessions.facts_at（事实层"这轮跑过了"的标记）。
-//
-// 加完顺手回填"已经产出过事实的会话"：不回填的话升级后它们会全部掉回待处理，
-// 等于让用户白花几小时重跑一遍（384 个会话的事实层就是这个量级）。
-func ensureV13Columns(db *sql.DB) error {
-	if !tableExists(db, "sessions") {
-		return nil
-	}
-	if err := ensureColumn(db, "sessions", "facts_at",
-		`ALTER TABLE sessions ADD COLUMN facts_at INTEGER NOT NULL DEFAULT 0`); err != nil {
-		return err
-	}
-	if !tableExists(db, "facts") {
-		return nil
-	}
-	_, err := db.Exec(`UPDATE sessions SET facts_at = (SELECT MIN(f.built_at) FROM facts f WHERE f.session_id = sessions.id)
-		WHERE COALESCE(facts_at, 0) = 0 AND EXISTS (SELECT 1 FROM facts f WHERE f.session_id = sessions.id)`)
-	return err
-}
-
+// tableExists 表在不在（建库/加列前的幂等判断都用它）。
 func tableExists(db *sql.DB, name string) bool {
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1`, name).Scan(&n); err != nil {
@@ -218,8 +200,9 @@ func tableExists(db *sql.DB, name string) bool {
 
 // ensureColumn 幂等加列（表已有该列就跳过）。
 //
-// 为什么不放在 .sql 里：SQLite 没有 ADD COLUMN IF NOT EXISTS，而"表已有列、user_version 还是旧的"
-// 这种状态真实存在（测试 fixture、手改过库、从备份恢复）。纯 SQL 会直接报 duplicate column。
+// 为什么不放进 schema.sql：SQLite 没有 ADD COLUMN IF NOT EXISTS，而"表已有列、user_version
+// 还是旧的"这种状态真实存在（测试 fixture、手改过库、从备份恢复）。纯 SQL 会直接报
+// duplicate column。
 func ensureColumn(db *sql.DB, table, column, ddl string) error {
 	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
@@ -243,72 +226,4 @@ func ensureColumn(db *sql.DB, table, column, ddl string) error {
 	}
 	_, err = db.Exec(ddl)
 	return err
-}
-
-// ensureCardLead v8 的 DDL：cards 加 lead 列（幂等，已有就跳过）。
-//
-// 为什么不在 schema_v8.sql 里：SQLite 没有 `ADD COLUMN IF NOT EXISTS`，而测试（与真实的老库升级）
-// 存在"表已经有这一列、版本号还是旧的"这种状态 —— 纯 SQL 会直接报 duplicate column。
-func ensureCardLead(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(cards)`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid int
-		var name, typ string
-		var notnull, pk int
-		var dflt any
-		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-			return err
-		}
-		if name == "lead" {
-			return nil
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	_, err = db.Exec(`ALTER TABLE cards ADD COLUMN lead TEXT NOT NULL DEFAULT ''`)
-	return err
-}
-
-// MigrationSQL 返回从 v 升到 v+1 的迁移脚本（没有则返回空）。
-//
-// 约定（每次改 schema 都一样）：
-//  1. 新写一个 `schema_vN.sql`，**它必须自己写 `PRAGMA user_version = N`** ——
-//     ensureSchema 的循环只按本地变量推进，不读库里的值，漏写就会导致每次打开都重跑迁移；
-//  2. 同一次改动还要更新 `schema.sql`（新建库直接落到最新版）与 `SchemaVersion`；
-//  3. 迁移只做**增量**（不能依赖 schema.sql 的 drop-and-create 行为）。
-func MigrationSQL(v int) string {
-	switch v {
-	case 1:
-		return schemaV2SQL
-	case 2:
-		return schemaV3SQL
-	case 3:
-		return schemaV4SQL
-	case 4:
-		return schemaV5SQL
-	case 5:
-		return schemaV6SQL
-	case 6:
-		return schemaV7SQL
-	case 7:
-		return schemaV8SQL
-	case 8:
-		return schemaV9SQL
-	case 9:
-		return schemaV10SQL
-	case 10:
-		return schemaV11SQL
-	case 11:
-		return schemaV12SQL
-	case 12:
-		return schemaV13SQL
-	case 13:
-		return schemaV14SQL
-	}
-	return ""
 }
