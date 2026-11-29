@@ -19,11 +19,22 @@
   存量用 `db normalize-projects --apply` 回填（`--revert` 可回滚）。
 - **实体层**（B1/B1.5，零模型）：`mnemo ent find/ls/stats/graph` —— 端口、路径、包、命令、
   env 键、模型名六类形态实体 + 共现边。不参与召回排名、不进 MCP 工具面。
+- **笔记之间的「声明关系」**（v15）：写结论的时候顺手说一句关系，比事后从摘要里挖准。
+  `mnemo note add --rel "supersedes:37" --evidence "…"` / `mnemo note rel <src> <kind> <dst>` /
+  `mnemo note rels <id>`（也看声明边覆盖率）。类型闭集：`supersedes`（顺手把目标标成被取代）/
+  `contradicts` / `depends_on` / `derived_from` / `related`。**声明边必带证据**，且不会被
+  `note links --build` 重建、也不会被模型判定覆盖。不参与召回排名（先让通道存在）。
+- **注入里标出“结论相反”**：一条笔记命中时，若它与人声明过 `contradicts`，注入里会跟一行
+  `⚠ 与 #N 结论相反（已声明，需人裁决）`。只收声明边 —— 模型判的矛盾不进注入（库里真实
+  存在误判）。`MNEMO_NOTE_CONFLICT=0` 关；`mnemo doctor` 会报声明边覆盖率（目标 15%）。
 
 ### 内部/口径
 
-- schema v14（只加列与建表：`doc_chunks.heading/text_rel`、`entities/entity_mentions`、
-  `relations`、三张表的 `project_raw`）。升级前自动快照。
+- schema 归成**单一基线**（2026-11-30）：删掉 14 个 `schema_vN.sql`，只剩 `schema.sql` +
+  `ensureColumns` 幂等加列 + 补建缺对象。升级只兼容**上一版**库（测试 fixture 就是上一个版本的
+  `schema.sql`），更老的库不再保证能升。改 schema 的流程变成：改 `schema.sql` +
+  改 `ensureColumns`（或加一次性 fixup）+ `SchemaVersion++`。
+- schema v15（只加列：`note_links.origin/evidence/why/stale`）。升级前自动快照。
 - `mnemo doc find --format json` 的输出从裸数组变成对象（`{"vector":…,"hits":[…]}`）：
   向量路被跳过时必须能看见**为什么**（`timeout|unconfigured|notbuilt|tier|shape`）。
 
