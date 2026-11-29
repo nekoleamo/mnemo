@@ -157,3 +157,88 @@ func TestEntStatsBacklog(t *testing.T) {
 		t.Fatalf("新增一条后 backlog 应为 1：%d %v", n, err)
 	}
 }
+
+// TestInvolvesEdgesFromFacts 事实主体 → 该事实里提及的实体（B1.5 的 involves 边）。
+//
+// 这条边的用途是"X 涉及 Y"这类问题零成本可答，也是 B2 的对账基线：
+// B2 要证明"带类型的边比无类型的共现边多答对了 ≥3 条"，它的对照组就是这里建出来的边。
+func TestInvolvesEdgesFromFacts(t *testing.T) {
+	db := entTestDB(t)
+	if _, _, _, err := db.UpsertFacts([]Fact{{
+		Project: "mnemo", Subject: "向量服务跑在哪个端口",
+		Claim:   "监听 127.0.0.1:18201，模型用 Qwen3-Embedding-0.6B",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExtractEntities(0); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := db.BuildRuleRelations(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.Topics == 0 || rs.Involves < 2 {
+		t.Fatalf("应建出 topic 与至少 2 条 involves 边：%+v", rs)
+	}
+	// 主题实体能被 graph 展开
+	center, peers, err := db.EntGraph("向量服务跑在哪个端口", "topic", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(center) == 0 || center[0].Kind != "topic" {
+		t.Fatalf("中心应是 topic 实体：%+v", center)
+	}
+	var hasPort, hasModel bool
+	for _, p := range peers {
+		if p.Kind != "involves" {
+			t.Fatalf("事实主体展开的边应全是 involves：%+v", p)
+		}
+		if p.Peer.Kind == "port" && p.Peer.Key == "18201" {
+			hasPort = true
+		}
+		if p.Peer.Kind == "model" {
+			hasModel = true
+		}
+	}
+	if !hasPort || !hasModel {
+		t.Fatalf("involves 边里应含端口与模型：%+v", peers)
+	}
+	// 幂等：再建一次边总数不变
+	total1, _, _, err := db.RelationStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BuildRuleRelations(0); err != nil {
+		t.Fatal(err)
+	}
+	if total2, _, _, _ := db.RelationStats(); total2 != total1 {
+		t.Fatalf("重复建边改变了边数：%d → %d", total1, total2)
+	}
+}
+
+// TestOneOffEntitiesHiddenByDefault 只被提过一次的实体默认不展示（n_mentions=1 是噪声）。
+//
+// v1 实测：一次性提及占 25%~67%（`ent find` 里全是"只出现在一条测试用例里"的串）。
+func TestOneOffEntitiesHiddenByDefault(t *testing.T) {
+	db := entTestDB(t)
+	if _, err := db.AddNote(Note{Project: "mnemo", Kind: "gotcha", Text: "一次性的：端口 19999"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExtractEntities(0); err != nil {
+		t.Fatal(err)
+	}
+	all, err := db.EntList("port", 10, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].Key != "19999" || all[0].N != 1 {
+		t.Fatalf("--min 1 时应看到那个一次性端口：%+v", all)
+	}
+	kept, err := db.EntList("port", 10, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 0 {
+		t.Fatalf("默认（--min 2）不该展示一次性实体：%+v", kept)
+	}
+}

@@ -30,14 +30,14 @@ func entCmd() *cobra.Command {
 
 n_mentions=1 的实体默认不展示：v1 实测一次性提及占 25%~67%，几乎全是噪声。`,
 	}
-	c.AddCommand(entBuildCmd(), entFindCmd(), entLsCmd(), entStatsCmd())
+	c.AddCommand(entBuildCmd(), entFindCmd(), entLsCmd(), entStatsCmd(), entGraphCmd())
 	return c
 }
 
 func entBuildCmd() *cobra.Command {
 	var dbPath, format string
 	var limit int
-	var force bool
+	var force, rel bool
 	c := &cobra.Command{
 		Use:   "build",
 		Short: "增量抽实体提及（按水位；幂等）",
@@ -58,6 +58,15 @@ func entBuildCmd() *cobra.Command {
 				return err
 			}
 			out := cmd.OutOrStdout()
+			if rel {
+				// 零模型共现边（B1.5）：只读 entities/mentions，不调模型
+				rs, err := db.BuildRuleRelations(limit)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "共现边：topic %d 个 / involves %d 条 / co_occurs %d 条（证据不足跳过 %d）\n",
+					rs.Topics, rs.Involves, rs.CoOccurs, rs.Skipped)
+			}
 			if format == "json" {
 				return json.NewEncoder(out).Encode(st)
 			}
@@ -72,6 +81,7 @@ func entBuildCmd() *cobra.Command {
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().IntVar(&limit, "limit", 0, "每类源最多处理多少行（0 = 不限）")
 	c.Flags().BoolVar(&force, "force", false, "清空重建（抽取规则改过时必须用）")
+	c.Flags().BoolVar(&rel, "relations", false, "顺带建零模型共现边（involves / co_occurs，不调模型）")
 	c.Flags().StringVar(&format, "format", "text", "输出格式：text|json")
 	return c
 }
@@ -216,12 +226,76 @@ func entStatsCmd() *cobra.Command {
 			for _, k := range byKind {
 				fmt.Fprintf(out, "  %-6s %5d 个 / %6d 次\n", k.Kind, k.Entities, k.Mentions)
 			}
+			if relTotal, relKinds, pairs, err := db.RelationStats(); err == nil && relTotal > 0 {
+				var parts []string
+				for _, k := range []string{"involves", "co_occurs"} {
+					if n := relKinds[k]; n > 0 {
+						parts = append(parts, fmt.Sprintf("%s %d", k, n))
+					}
+				}
+				fmt.Fprintf(out, "边 %d 条（%s；distinct 实体对 %d）\n", relTotal, strings.Join(parts, " / "), pairs)
+			}
 			fmt.Fprintf(out, "未抽水位：notes %d / facts %d / doc_chunks %d\n", notesBG, factsBG, docBG)
 			return nil
 		},
 	}
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().StringVar(&format, "format", "text", "输出格式：text|json")
+	return c
+}
+
+func entGraphCmd() *cobra.Command {
+	var dbPath, kind, format string
+	var peers int
+	c := &cobra.Command{
+		Use:   "graph <词>",
+		Short: "看一个实体的一跳关系（零模型共现边；不画图，只列文字）",
+		Long: `从某个实体出发列 1-hop 关系：involves（主题涉及什么）、co_occurs（同一段里一起出现）。
+
+为什么只有 1 hop、为什么输出是纯文本：两跳以上的边在这份语料上很稀（note_links 32/124 的教训），
+而"图"要渲染才有用 —— 这里的目标是"能读完的一段文字"，给 B2 留一条零成本对账基线。`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			q := strings.Join(args, " ")
+			center, rels, err := db.EntGraph(q, kind, peers)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if format == "json" {
+				return json.NewEncoder(out).Encode(map[string]any{"center": center, "relations": rels})
+			}
+			if len(center) == 0 {
+				fmt.Fprintln(out, "没有命中（先 mnemo ent build --relations）")
+				return nil
+			}
+			c0 := center[0]
+			fmt.Fprintf(out, "%s（%s，%d 次提及）\n", c0.Key, c0.Kind, c0.N)
+			if len(rels) == 0 {
+				fmt.Fprintln(out, "  （没有边：co_occurs 要求两端各 ≥2 次提及，involves 要求事实主体与实体共现）")
+				return nil
+			}
+			last := ""
+			for _, r := range rels {
+				if r.Kind != last {
+					fmt.Fprintf(out, "  --%s-->\n", r.Kind)
+					last = r.Kind
+				}
+				fmt.Fprintf(out, "    %-6s %-38s %d 次\n", r.Peer.Kind, truncRunes(r.Peer.Key, 36), r.Peer.N)
+			}
+			return nil
+		},
+	}
+	f := c.Flags()
+	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	f.StringVar(&kind, "kind", "", "只在某一类里找中心实体")
+	f.IntVar(&peers, "peers", 20, "最多列几个邻居")
+	f.StringVar(&format, "format", "text", "输出格式：text|json")
 	return c
 }
 
