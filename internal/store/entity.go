@@ -8,7 +8,11 @@ import (
 	"github.com/nekoleamo/mnemo/internal/entity"
 )
 
-// 实体层（B1）：把 notes / facts / cards / doc_chunks 里的形态实体抽成 entities + entity_mentions。
+// 实体层（B1）：把 notes / facts / cards / doc_chunks 里的实体抽成 entities + entity_mentions。
+//
+// v2（2026-11-29）：抽取器多了 `version` / `config` / `component` 三类，其中 component 需要一份
+// **组件词表**——词表从本库自己长出来的 project 名（sessions/facts/notes/cards 的 project 列）里取，
+// 所以换机器、换项目自动适配，不硬编码作者的项目。
 //
 // 为什么把 **cards** 也算一类源（2026-11-29 加，B2 的前置）：B2 的素材就是"一个会话的卡"，
 // 而它的两条硬规矩是"两端必须是本会话提到过的实体"。只从 notes/facts 抽的话，
@@ -60,7 +64,10 @@ func (d *DB) ResetEntities() error {
 	for _, q := range []string{
 		`DELETE FROM entity_mentions`,
 		`DELETE FROM entities`,
-		`DELETE FROM meta WHERE key IN ('` + entWMNote + `','` + entWMFact + `','` + entWMDoc + `')`,
+		// 每个源都要清 —— 漏一个的表现是"重建之后那类源 0 行"，而且不报错
+		// （2026-11-29 实踩：加了 cards 源却忘了这里，重建后卡片提及从 2248 条变 0）。
+		`DELETE FROM meta WHERE key IN ('` + entWMNote + `','` + entWMFact + `','` +
+			entWMCard + `','` + entWMDoc + `')`,
 	} {
 		if _, err := tx.Exec(q); err != nil {
 			return err
@@ -105,8 +112,9 @@ func (d *DB) ExtractEntities(batch int) (EntExtractStats, error) {
 			return st, err
 		}
 		maxID := wm
+		vocab := d.entComponentVocab()
 		for _, r := range rows {
-			mentions := entity.Extract(r.text)
+			mentions := entity.ExtractWith(r.text, vocab)
 			if err := entReplaceMentions(tx, s.kind, r, mentions); err != nil {
 				tx.Rollback()
 				return st, err
@@ -205,6 +213,54 @@ func (d *DB) scanEntRows(q string, wm int64) ([]entSrcRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// entComponentVocab 组件词表：本库里**真正是项目名**的那些值。
+//
+// 三条过滤（都是真库上撞出来的，见 §111.8）：
+//  1. **至少 3 条会话**才算项目 —— 一次性的 project 值（`foo-proj`、`test-proj`）是手误/试验；
+//  2. 通用词不进词表（`notes`/`agent`/`harness`/`tools`/`docs`…）：它们在代码与文档里作为普通单词
+//     出现得比作为项目名多得多 —— 实测 `notes` 一条就贡献 265 次提及，全是 `notes.go` 这种误配；
+//  3. 长度 ≥4（`ui`/`api` 这类两三个字母的词命中太多，不构成"组件"）。
+//
+// 词表本身来自库，不硬编码作者的项目；换机器/换项目自动跟着变。
+func (d *DB) entComponentVocab() []string {
+	skip := map[string]bool{
+		"notes": true, "note": true, "agent": true, "agents": true, "harness": true,
+		"tools": true, "tool": true, "docs": true, "doc": true, "tests": true, "test": true,
+		"ui": true, "web": true, "api": true, "cli": true, "app": true, "apps": true,
+		"tmp": true, "local": true, "artifacts": true, "subagent": true, "plugin": true,
+		"plugins": true, "extensions": true, "scripts": true, "config": true, "*": true,
+	}
+	rows, err := d.R().Query(`SELECT project, COUNT(*) n FROM sessions
+		WHERE COALESCE(project,'') <> '' AND project <> '*'
+		GROUP BY project HAVING n >= 3
+		UNION
+		SELECT project, COUNT(*) n FROM facts
+		WHERE COALESCE(project,'') <> '' AND project <> '*'
+		GROUP BY project HAVING n >= 3
+		ORDER BY project`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	var out []string
+	for rows.Next() {
+		var p string
+		var n int
+		if err := rows.Scan(&p, &n); err != nil {
+			return out
+		}
+		p = strings.TrimSpace(p)
+		low := strings.ToLower(p)
+		if skip[low] || len([]rune(p)) < 4 || seen[low] {
+			continue
+		}
+		seen[low] = true
+		out = append(out, p)
+	}
+	return out
 }
 
 // entReplaceMentions 用新的提及集合替换一条源的全部提及（删旧插新 = 天然幂等）。

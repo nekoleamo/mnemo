@@ -138,3 +138,90 @@ func hasKey(keys []string, want string) bool {
 	}
 	return false
 }
+
+// TestVersionKind 版本号：认得住真版本，挡得住 IP / 尺寸 / 两段裸数字（B2 的前置，§111.8）。
+//
+// 为什么这条重要：`version` 是 `replaced_by` 的主力实体（"myapp 从 0.9.1 升到 0.10.0"）。
+// 放宽松就会把 `127.0.0`（IP 前缀）、`3.2G`（磁盘占用）当成版本，而那两类在语料里比版本号还多。
+func TestVersionKind(t *testing.T) {
+	text := "升级到 v0.8.7 了；旧的是 0.9.1，新的是 0.10.0；IP 127.0.0.1；磁盘 3.2G 降到 2.02G；模型 GLM-4.7-Flash"
+	got := map[string]bool{}
+	for _, m := range Extract(text) {
+		if m.Kind == KindVersion {
+			got[m.Key] = true
+		}
+	}
+	for _, want := range []string{"v0.8.7", "0.9.1", "0.10.0"} {
+		if !got[want] {
+			t.Fatalf("漏了版本号 %q（得到 %v）", want, got)
+		}
+	}
+	for _, bad := range []string{"127.0.0", "3.2", "2.02", "4.7"} {
+		if got[bad] {
+			t.Fatalf("%q 不是版本号（IP/尺寸/模型名内部数字）", bad)
+		}
+	}
+}
+
+// TestConfigVsEnv 配置键与环境的区分：这条区分是上一轮 B2 两类错的直接原因。
+//
+// 上一轮 24 条边里有 2 条把 `EXCLUDED_DIRS` / `SECRET_PATTERNS`（文件里的常量）当成环境变量，
+// 于是"config-backup.ts → EXCLUDED_DIRS"的方向被判反。抽取层先分清楚，关系层才有机会对。
+func TestConfigVsEnv(t *testing.T) {
+	text := "config-backup.ts 里的 EXCLUDED_DIRS 要加 node_modules；环境变量 MNEMO_HOME 指向库目录；" +
+		"VISION_API_KEY 从 ~/.zshenv 导出；常量 FIRST_PARTY_SECTION_ORDER 控制段序"
+	byKind := map[string][]string{}
+	for _, m := range Extract(text) {
+		byKind[m.Kind] = append(byKind[m.Kind], m.Key)
+	}
+	has := func(kind, key string) bool {
+		for _, k := range byKind[kind] {
+			if k == key {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(KindConfig, "EXCLUDED_DIRS") || !has(KindConfig, "FIRST_PARTY_SECTION_ORDER") {
+		t.Fatalf("代码常量应归 config，得到 config=%v", byKind[KindConfig])
+	}
+	if !has(KindEnv, "MNEMO_HOME") || !has(KindEnv, "VISION_API_KEY") {
+		t.Fatalf("环境变量应归 env，得到 env=%v", byKind[KindEnv])
+	}
+	if has(KindConfig, "MNEMO_HOME") || has(KindConfig, "VISION_API_KEY") {
+		t.Fatalf("环境变量不该同时算 config：%v", byKind[KindConfig])
+	}
+}
+
+// TestComponentNeedsVocab 组件名只认词表里的（没有词表就一个都不抽）。
+//
+// 为什么不做成"看起来像项目名就当组件"：非形态实体没有强模式，猜就等于造噪声 ——
+// 词表来自本库自己的 project 值（含 ≥3 条会话、去掉通用词），换机器自动跟着变。
+func TestComponentNeedsVocab(t *testing.T) {
+	text := "fooproj 官网改造完成，acme 是 agent 宿主"
+	noVocab := Extract(text)
+	for _, m := range noVocab {
+		if m.Kind == KindComponent {
+			t.Fatalf("没有词表时不该抽组件：%q", m.Key)
+		}
+	}
+	got := map[string]bool{}
+	for _, m := range ExtractWith(text, []string{"fooproj", "acme", "notes"}) {
+		if m.Kind == KindComponent {
+			got[m.Key] = true
+		}
+	}
+	if !got["fooproj"] || !got["acme"] {
+		t.Fatalf("词表命中应抽出组件，得到 %v", got)
+	}
+	// 词表里的 "notes" 不在文本里，不该出现
+	if got["notes"] {
+		t.Fatal("文本里没有的词不该被抽出来")
+	}
+	// `fooproj.pub` 这种带点的不算独立 token 命中
+	for _, m := range ExtractWith("fooproj.pub 是公钥", []string{"fooproj"}) {
+		if m.Kind == KindComponent && m.Key == "fooproj" {
+			t.Fatal("词后紧跟字母/点是更长串的一部分，不算组件提及")
+		}
+	}
+}
