@@ -191,6 +191,7 @@ type relImportStats struct {
 func entRelImportCmd() *cobra.Command {
 	var dbPath, inPath string
 	var allowMissing int
+	var replace bool
 	c := &cobra.Command{
 		Use:   "import",
 		Short: "回写模型抽的关系（五类拒收一次过；假批处理会明确失败）",
@@ -215,7 +216,7 @@ func entRelImportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			st, err := importRelations(db, inPath, exportSids, enabled)
+			st, err := importRelations(db, inPath, exportSids, enabled, replace)
 			if err != nil {
 				return err
 			}
@@ -253,6 +254,7 @@ func entRelImportCmd() *cobra.Command {
 	f.StringVar(&inPath, "in", "", "批处理结果（JSONL）")
 	f.String("from", "", "导出文件（用它判定「少处理了哪些会话」）")
 	f.IntVar(&allowMissing, "allow-missing", 0, "容忍多少个会话没有回执（默认 0 = 一个都不许缺）")
+	f.BoolVar(&replace, "replace", false, "先删掉这批会话已有的模型边（换模型重抽对照时用，避免新旧混在一起）")
 	_ = c.MarkFlagRequired("in")
 	return c
 }
@@ -261,7 +263,8 @@ func entRelImportCmd() *cobra.Command {
 //
 // 水位只对"有回执"的会话推进：没回执的会话留在待处理里，下一轮自然重挑
 // （与事实层同一套队列纪律；推进未处理的会话会让它永远丢失）。
-func importRelations(db *store.DB, path string, exportSids []string, enabled map[string]bool) (relImportStats, error) {
+func importRelations(db *store.DB, path string, exportSids []string, enabled map[string]bool,
+	replace bool) (relImportStats, error) {
 	st := relImportStats{PerReason: map[string]int{}, PerKind: map[string]int{}}
 	f, err := os.Open(path)
 	if err != nil {
@@ -308,6 +311,11 @@ func importRelations(db *store.DB, path string, exportSids []string, enabled map
 			continue
 		}
 		st.Sessions++
+		if replace {
+			if _, err := db.W().Exec(`DELETE FROM relations WHERE source='llm' AND session_id = ?1`, sid); err != nil {
+				return st, err
+			}
+		}
 		done[sid] = true
 		doneSids = append(doneSids, sid)
 		one, err := db.ApplyLLMRelations(store.LLMRelInput{
