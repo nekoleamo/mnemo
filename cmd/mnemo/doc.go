@@ -215,10 +215,24 @@ func docFindCmd() *cobra.Command {
 			}
 			defer db.Close()
 			q := strings.Join(args, " ")
+			t0 := time.Now()
 			hits, err := docs.Find(db, q, limit)
+			lat := int(time.Since(t0).Milliseconds())
 			if err != nil {
 				return err
 			}
+			// 记一笔使用日志（mode='doc'）。
+			//
+			// 为什么 doc find 也要记账：方案 §1.1 的需求表只有 168 条样本，而“文档类需求到底有多少”
+			// 是 A 线要不要继续投人的依据 —— 这一路以前**完全没有使用日志**。
+			// 失败只忽略：记账不能把检索本身弄挂。
+			nbytes := 0
+			for _, h := range hits {
+				nbytes += len(h.Text)
+			}
+			_ = db.LogQuery(store.QueryLogRow{
+				Mode: "doc", Q: q, ResultN: len(hits), Bytes: nbytes, LatencyMS: lat,
+			})
 			out := cmd.OutOrStdout()
 			if format == "json" {
 				return json.NewEncoder(out).Encode(hits)

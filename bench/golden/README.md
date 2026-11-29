@@ -10,6 +10,7 @@
 | `queries.jsonl` + `slices.jsonl` | 30 + 40 | 手工整理 | 最早的人工基线，`verify_golden.py` 自检用。**2026-11-29 起退出 `eval-sets.txt`**：30 条里 27 条真值不唯一（"记忆""构建"这类 2 字题面，档案自己写着"42/109 匹配"），hit@1 结构性无意义；文件留着当延迟样本，但不再计入分母 |
 | `en-80.jsonl` | 60 | `scripts/gen-en-set.py`（免费通道生成英文提问） | 英文复述类，考"跨语言：中文记忆 + 英文提问" |
 | `en-holdout.jsonl` | 60 | 同上 + `--facts`（问句用 Spark，关键词用 GLM，模型/风格/画像都错开） | 样本外验证：会话与 en-80 不重叠，带 `expect_facts` 量注入事实命中 |
+| `doc-30.jsonl` | 30 | 手工挑 + 回填真值（`scripts/verify-doc-golden.py` 守漂移） | 文档层评测（`mnemo bench doc`）：真值是**文件**而不是会话。四类：释义 12 / 跨语言 8 / 文件定位 4 / 精确串 6。一条形如 `{"q":"向量超时怎么配","kind":"释义","rel":"docs/环境变量.md","phrase":"MNEMO_VECTOR_TIMEOUT_MS"}`；`phrase` 只给校验脚本用，**不参与排名** |
 
 **不发布的原因**：这些集合是从真实会话里生成的，query 文本里带着个人绝对路径、会话标题（也就是你在做什么），
 而 `expect_session` 是本机会话 id——对别人来说既无法复现，又把你自己的历史公开了。发布评测数据没有隐私豁免。
