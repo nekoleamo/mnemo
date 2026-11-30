@@ -311,6 +311,13 @@ func (r *Recaller) vectorHitsPrefetched(ctx context.Context, query string, opt O
 			if d := 1 - min; d > 0 {
 				bonus *= math.Max(0, (s.Score-min)/d)
 			}
+		case 4:
+			// 纯绝对相似度：不除名次。向量 top-k 的长尾里，"第 30 名"和"第 1 名"的余弦常常
+			// 只差 0.1（实测本地英文漏召的 gold 是 0.37~0.55，top1 是 0.52~0.67），
+			// 而按名次衰减会把 30 名压成 1/30 —— 分数直接掉到候选区之外。
+			if d := 1 - min; d > 0 {
+				bonus = w * math.Max(0, (s.Score-min)/d) / k
+			}
 		case 3:
 			// 相对幅度：以本次查询的最高余弦为 1，其余按比例衰减。
 			// 为什么不直接乘 cos（上面 case 1）：那等于把整条通道的均值压到 cos 量级

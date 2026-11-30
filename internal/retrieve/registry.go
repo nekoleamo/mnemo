@@ -169,7 +169,7 @@ var weights = []WeightSpec{
 	{"MNEMO_VECTOR_GATE_EN_STOP", "向量", "2", "软放行要求的虚词个数（错误消息/代码串也是英文多词，靠这条排掉）", "int"},
 	{"MNEMO_VECTOR_GATE_EN_W", "向量", "0.6", "软放行查询的向量权重折扣（不如纯描述句可靠）", "float"},
 	{"MNEMO_VECTOR_EN_BOOST", "向量", "1.45", "英文查询的向量权重倍率（全局调权重会与笔记抢位：3.2 让 notes-20 −1；按语言切 en-80 +6/en-holdout +5 且其余全不变）", "float"},
-	{"MNEMO_VECTOR_SIM", "向量", "0", "向量 bonus 是否保留相似度幅度（0=纯名次；1=乘 cos；2=归一化；3=以本次最高余弦为 1 的相对幅度）", "int"},
+	{"MNEMO_VECTOR_SIM", "向量", "0", "向量 bonus 是否保留相似度幅度（0=纯名次；1=乘 cos；2=归一化；3=相对最高余弦；4=绝对相似度不除名次）", "int"},
 	{"MNEMO_VECTOR_MIN", "向量", "0.35", "向量命中最小余弦", "float"},
 	{"MNEMO_VECTOR_TOP", "向量", "0", "向量路取前几个（0 = 按预算）", "int"},
 	{"MNEMO_VECTOR_WEAK", "向量", "20", "词法候选少于这个数时才补向量（fallback 模式）", "int"},
