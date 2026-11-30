@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
+	"path/filepath"
+	"strings"
 )
 
 // SchemaVersion 当前 schema 版本。
@@ -115,7 +117,59 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 	if err := fixNoteLinkOrigin(db); err != nil {
 		return fmt.Errorf("v15 回填 note_links.origin: %w", err)
 	}
+	// v16 的数据步骤：bench_results 里“相对路径 / 绝对路径”混存的行收成一份。
+	if err := dedupeBenchSetPaths(db); err != nil {
+		return fmt.Errorf("v16 收拢 bench_results.set_path: %w", err)
+	}
 	return nil
+}
+
+// dedupeBenchSetPaths v16 的数据修复：同一个评测集只留一套行。
+//
+// 背景：`bench eval --save` 早期存的是命令行里给的 set_path（可能是相对路径），
+// 后期改成绝对路径 —— 两种键指向同一个文件，`doctor` 就把它当两套集、各自报一条成绩
+// （实测 2026-12-01 盘上就有一对 needles-950.jsonl 同时出现绝对/相对两行）。
+//
+// 只删“同 basename 且有绝对路径同行”的相对路径行；全部是相对/同为相对的旧库不动。
+// 幂等：跑完写 meta.bench_set_path_v16。
+func dedupeBenchSetPaths(db *sql.DB) error {
+	var v string
+	_ = db.QueryRow(`SELECT COALESCE((SELECT value FROM meta WHERE key = 'bench_set_path_v16'), '')`).Scan(&v)
+	if v == "1" {
+		return nil
+	}
+	if !tableExists(db, "bench_results") {
+		return nil
+	}
+	rows, err := db.Query(`SELECT DISTINCT set_path FROM bench_results`)
+	if err != nil {
+		return err
+	}
+	absBase := map[string]bool{}
+	var relative []string
+	for rows.Next() {
+		var p string
+		if rows.Scan(&p) != nil {
+			continue
+		}
+		if strings.HasPrefix(p, "/") {
+			absBase[filepath.Base(p)] = true
+		} else {
+			relative = append(relative, p)
+		}
+	}
+	rows.Close()
+	for _, p := range relative {
+		if !absBase[filepath.Base(p)] {
+			continue
+		}
+		if _, err := db.Exec(`DELETE FROM bench_results WHERE set_path = ?`, p); err != nil {
+			return err
+		}
+	}
+	_, err = db.Exec(`INSERT INTO meta(key, value) VALUES('bench_set_path_v16', '1')
+		ON CONFLICT(key) DO UPDATE SET value = '1'`)
+	return err
 }
 
 // fixNoteLinkOrigin v15 的数据修复：v15 之前写的 `contradicts`/`compatible` 边在加列时

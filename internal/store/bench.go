@@ -44,9 +44,30 @@ func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessio
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM bench_results WHERE set_path = ? AND tier = ? AND COALESCE(mode,'') = ?`,
-		set, tier, mode); err != nil {
-		return err
+	// 覆盖式写入：同一套集 + 档位 + mode 只留最近一次。
+	//
+	// 按 **basename** 清，而不是按完整路径：历史上有相对路径写进来的行
+	// （早期跑 `bench eval --set bench/golden/x.jsonl`），也有绝对路径的行 ——
+	// 混着存会让同一套集在 `doctor` / 趋势页里变成两行（同名、互为“旧成绩”）。
+	base := filepath.Base(set)
+	{
+		rows, qerr := tx.Query(`SELECT DISTINCT set_path FROM bench_results WHERE tier = ? AND COALESCE(mode,'') = ?`, tier, mode)
+		if qerr == nil {
+			var stale []string
+			for rows.Next() {
+				var p string
+				if rows.Scan(&p) == nil && filepath.Base(p) == base {
+					stale = append(stale, p)
+				}
+			}
+			rows.Close()
+			for _, p := range stale {
+				if _, err := tx.Exec(`DELETE FROM bench_results WHERE set_path = ? AND tier = ? AND COALESCE(mode,'') = ?`,
+					p, tier, mode); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	now := time.Now().UnixMilli()
 	for _, r := range rows {
