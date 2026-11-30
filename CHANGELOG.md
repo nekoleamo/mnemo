@@ -29,6 +29,11 @@
   类型闭集：`supersedes`（顺手把目标标成被取代）/
   `contradicts` / `depends_on` / `derived_from` / `related`。**声明边必带证据**，且不会被
   `note links --build` 重建、也不会被模型判定覆盖。不参与召回排名（先让通道存在）。
+- **关系通道默认开**（`MNEMO_NOTE_REL_W=0.9`）：某条笔记被召回时，与它**声明过关系**
+  （`supersedes` / `depends_on`）的另一条会被带进候选，分数跟在源后面（不超过最高分的 0.9 倍）。
+  实测：固定题集 20 对关系里救回 8 对、0 对变差（McNemar p=0.0078）；八套集零损伤
+  （needles 635/642/642、en-80 40/49/53、notes-20 / xling / paraphrase 全部不变）、
+  反例集误召不变、延迟 +0~4 ms。设 `MNEMO_NOTE_REL_W=0` 关闭。
 - **注入里标出“结论相反”**：一条笔记命中时，若它与人声明过 `contradicts`，注入里会跟一行
   `⚠ 与 #N 结论相反（已声明，需人裁决）`。只收声明边 —— 模型判的矛盾不进注入（库里真实
   存在误判）。`MNEMO_NOTE_CONFLICT=0` 关；`mnemo doctor` 会报声明边覆盖率（目标 15%）。

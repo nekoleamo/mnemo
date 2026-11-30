@@ -166,8 +166,16 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 //
 // 背景：B2 四轮证明“事后从摘要抽关系”密度上不去（换素材 0.35→0.10）；而关系问题集上
 // 词面不相似的对照样里，**69% 的题里源已进候选、对端却不在前 3** —— 这就是它要干的活。
+// noteRelDefaultW 关系通道的默认强度（2026-11-30 过门后从 0 改成 0.9）。
+//
+// 过门的实测（方案 §9.11）：固定题集 20 对 → 救回 8 对、变差 0，McNemar p=0.0078；
+// 另外两次独立改写分别 5/10（p=0.0625）与 8/12（p=0.0078）——**0 变差在三次里一致**。
+// 八套集全部零损伤（needles 635/642/642、en-80 40/49/53、notes-20/xling/paraphrase 不变）、
+// 反例集误召不变（1/10）、延迟 +0~4 ms。
+const noteRelDefaultW = 0.9
+
 func (r *Recaller) expandByRelations(raw map[int64]float64, out map[string]float64, lexicalCands int) {
-	w := envFloat("MNEMO_NOTE_REL_W", 0)
+	w := envFloat("MNEMO_NOTE_REL_W", noteRelDefaultW)
 	if w <= 0 || len(raw) == 0 {
 		return
 	}

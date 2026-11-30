@@ -697,8 +697,12 @@ func checkNotesHealth(out io.Writer, warn func(string, ...any), ok func(string, 
 			if st.Accepted > 0 {
 				rate = float64(st.Notes) / float64(st.Accepted)
 			}
-			fmt.Fprintf(out, "  · 声明关系 %d 条（失效 %d），覆盖 %.1f%% 的 accepted 笔记（目标 15%%）：mnemo note rels --stats\n",
-				st.Total, st.Stale, rate*100)
+			goal := "目标 15%"
+			if rate >= 0.15 {
+				goal = "已过 15% 目标"
+			}
+			fmt.Fprintf(out, "  · 声明关系 %d 条（失效 %d），覆盖 %.1f%% 的 accepted 笔记（%s）：mnemo note rels --stats\n",
+				st.Total, st.Stale, rate*100, goal)
 			if st.NoEvidenc > 0 {
 				warn("%d 条声明关系缺证据（写路径拒收缺证据的边，出现就是被手改过）", st.NoEvidenc)
 			}

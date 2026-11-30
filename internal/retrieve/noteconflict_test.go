@@ -237,7 +237,8 @@ func TestNoteRelChannel(t *testing.T) {
 	}
 	r := &Recaller{db: db}
 
-	// 关着：只有源（词法命中）
+	// 关着：只有源（词法命中）。默认已改成 0.9，所以这里要显式设 0。
+	t.Setenv("MNEMO_NOTE_REL_W", "0")
 	off := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0)
 	if _, ok := off[NoteSessionID(dst)]; ok {
 		t.Fatalf("关着时不该带进对端：%+v", off)
