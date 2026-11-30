@@ -525,6 +525,12 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		sort.Strings(hits[i].Lanes)
 		st.Bytes += len(hits[i].Event.Text)
 	}
+	// 名次层重排（D3）：头部按「原分 × 实词覆盖」重排，只动名次、不动分数与候选集。
+	// **必须在上面这个打分循环之后**：hydrate 出来的 Hit.Score 还是 0，掺原分等于白掺。
+	// 依据：兜底之后仍有 13/60 题的正确会话落在 2~8 名，其中 9 题的覆盖度本来就比第一名高。
+	if reranked, rerr := r.coverageRerank(ctx, query, norm, hits); rerr == nil {
+		hits = reranked
+	}
 	// 外部文档命中挂尾（tail 模式）：**不占排名名额**。
 	//
 	// 为什么必须挂在末尾而不是参与排名：文档段和会话是两个证据体系。

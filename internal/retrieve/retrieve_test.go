@@ -980,3 +980,46 @@ func TestWeakFallbackNotInjected(t *testing.T) {
 		t.Fatal("MNEMO_WEAK_INJECT=1 时应渲染 weak")
 	}
 }
+
+// TestCoverageRerank 名次层重排：只在「带问号 + 第一名是 weak」时生效，按覆盖度把更贴题的会话提上来。
+func TestCoverageRerank(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count) VALUES ('x1','pi','pi','/tmp/p',30,'会话x1',1),('x2','pi','pi','/tmp/p',31,'会话x2',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: "x1", TurnIdx: 1, TS: 30, Role: "assistant", Kind: "turn", Text: "sandbox build script permission denied"},
+		{SessionID: "x2", TurnIdx: 1, TS: 31, Role: "assistant", Kind: "turn", Text: "sandbox notes about something else entirely"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(db)
+	// x2 分更高但在前（覆盖只 1/4）；x1 覆盖 3/4 → 重排后 x1 应在前
+	q := "Which sandbox build script did I hit?"
+	hits := []Hit{{SessionID: "x2", Score: 0.020, Weak: true}, {SessionID: "x1", Score: 0.019, Weak: true}}
+	out, err := r.coverageRerank(context.Background(), q, store.Normalize(q), hits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out[0].SessionID != "x1" {
+		t.Fatalf("覆盖高的应先: %+v", out)
+	}
+	// 第一名不 weak（有精确/语义支撑）→ 不动
+	hits[0].Weak = false
+	out, err = r.coverageRerank(context.Background(), q, store.Normalize(q), hits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out[0].SessionID != "x2" {
+		t.Fatalf("强命中不该被重排: %+v", out)
+	}
+	// 不带问号 → 不动（本机英文关键词集就靠这条不被误伤）
+	hits[0].Weak = true
+	out, err = r.coverageRerank(context.Background(), "which sandbox build script", store.Normalize("which sandbox build script"), hits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out[0].SessionID != "x2" {
+		t.Fatalf("关键词串不该重排: %+v", out)
+	}
+}

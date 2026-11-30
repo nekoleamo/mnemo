@@ -87,6 +87,12 @@ var weights = []WeightSpec{
 	{"MNEMO_OR_MIN_WORDS", "融合", "4", "兜底要求的最少词数（低于它按精确查询处理，避免 error code 这类两词查询兜底）", "int"},
 	{"MNEMO_OR_COVER_GATE", "融合", "1", "英文兜底的会话级实词覆盖闸门（精度：hit@1 2→21/60；关掉只作消融。它治不了弃答）", "int"},
 	{"MNEMO_OR_COVER_MIN", "融合", "0.5", "覆盖闸门要求的实词比例（0.5 时 hit@1 21/60、MRR 0.43；0.4 略宽 18/60，0.6 起 hit@8 开始掉）", "float"},
+	{"MNEMO_COV_RERANK_WEAK_ONLY", "融合", "1", "名次重排只在第一名是 weak（仅兜底轮支撑）时生效；关掉会伤本机英文集 en-80 hit@1 37→34", "int"},
+	{"MNEMO_COV_RERANK_QONLY", "融合", "1", "名次重排只对带问号的查询生效（本机英文关键词集不带问号，不加这刀会掉 10 条 @1）", "int"},
+	{"MNEMO_COV_RERANK", "融合", "1", "名次层重排：头部按会话级实词覆盖重排（只动名次；英文 ≥4 词才启用）", "int"},
+	{"MNEMO_COV_RERANK_MIN_WORDS", "融合", "4", "名次重排要求的最少词数", "int"},
+	{"MNEMO_COV_RERANK_W", "融合", "1.0", "重排键 = 原分 ×(1-w+w·实词覆盖)；1 = 只看覆盖（会伤答案不复述问句的会话）", "float"},
+	{"MNEMO_COV_RERANK_TOP", "融合", "20", "名次重排只看头部多少名", "int"},
 	{"MNEMO_WEAK_INJECT", "注入", "0", "允许 weak 命中（只有 OR 兜底轮支撑）进自动注入类 mode；默认关，开了弃答注入率回到 88%", "int"},
 	{"MNEMO_OR_W", "融合", "0.3", "OR 兜底轮的权重（等权时 200 条兜底候选会挤掉唯一一条精确命中：en-80 hit@1 40→2）", "float"},
 
