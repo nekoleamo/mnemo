@@ -80,10 +80,14 @@ func benchRelSetCmd() *cobra.Command {
 				// 双向各一题：从 A 问 B，从 B 问 A。两个方向的词面线索不同，
 				// 只出一题会漏掉"其中一端更容易被词法命中"的那种偏差。
 				rows = append(rows,
+					// note 里带 src：判"关系通道能不能救"时要知道**源侧**有没有进候选
+					// （源没进候选就无从拉起，那类题关系通道救不了）。
 					needle{Q: titleOf(p.SrcText, 40), Kind: "rel",
-						Expect: store.NoteSessionRef(p.Dst), Note: fmt.Sprintf("%s；jac=%.3f", p.Kind, p.Jac)},
+						Expect: store.NoteSessionRef(p.Dst),
+						Note:   fmt.Sprintf("%s；jac=%.3f；src=%s", p.Kind, p.Jac, store.NoteSessionRef(p.Src))},
 					needle{Q: titleOf(p.DstText, 40), Kind: "rel",
-						Expect: store.NoteSessionRef(p.Src), Note: fmt.Sprintf("%s；jac=%.3f（反向）", p.Kind, p.Jac)},
+						Expect: store.NoteSessionRef(p.Src),
+						Note:   fmt.Sprintf("%s；jac=%.3f；src=%s；反向", p.Kind, p.Jac, store.NoteSessionRef(p.Dst))},
 				)
 			}
 
