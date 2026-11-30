@@ -150,3 +150,20 @@ func (d *DB) SetSourceEnabled(id string, on bool) (bool, error) {
 	n, err := res.RowsAffected()
 	return n > 0, err
 }
+
+// TruncatedEvents 统计「正文卡在 inline 上限」的事件数（=长事件的尾巴没进 FTS）。
+//
+// 为什么值得单独看：`mnemo index --inline-max`（默认 2048 字符）把超长事件的尾巴剥离到
+// event_blobs，而召回只用 events.text 的前缀。所以长轮次语料里，答案若在尾巴上，
+// 词法路永远看不见它。2026-11-30 在 LongMemEval-S 上量过：4096 就能把收益吃满
+// （hit@3 +2、R@8 +0.011、库 +0.2%），8192 以上无额外收益；本机 986 道回归题里有 22 道
+// （2.2%）的覆盖率会因为截断而跨过 50% 那道闸门。默认不动（改默认要重建库），
+// 这里只把"值得重建"的信号暴露出来。
+func (d *DB) TruncatedEvents(inlineMax int) (int64, error) {
+	if inlineMax <= 0 {
+		inlineMax = 2048
+	}
+	var n int64
+	err := d.R().QueryRow(`SELECT COUNT(*) FROM events WHERE LENGTH(text) >= ?`, inlineMax).Scan(&n)
+	return n, err
+}

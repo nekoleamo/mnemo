@@ -365,6 +365,18 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 	} else {
 		ok("%d 事件 / %d 会话 / %s", counts.Events, counts.Sessions, humanBytes(size))
 	}
+	// 2.5 长事件截断：尾巴被剥离到 event_blobs，FTS 只看得到前缀。
+	// 只在占比显著时提醒 —— 精确串/命令类查询要的常常正是尾部那行结论或报错。
+	if counts.Events > 0 {
+		if n, err := db.TruncatedEvents(0); err == nil && n > 0 {
+			ratio := float64(n) / float64(counts.Events)
+			if ratio >= 0.005 {
+				warn("%d 条事件正文卡在 2048 字符（%.1f%%）：尾部没进 FTS。长轮次语料可 `mnemo index --inline-max 4096` 后重索引（实测 +2 hit@3、库 +0.2%%）", n, ratio*100)
+			} else {
+				ok("长事件截断 %d 条（%.2f%%）", n, ratio*100)
+			}
+		}
+	}
 
 	// 3. 各源健康度
 	srcs, err := db.SourceHealthAll()
