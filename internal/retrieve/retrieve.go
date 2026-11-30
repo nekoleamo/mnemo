@@ -294,8 +294,13 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	// pro 档向量路：只有 fix/orient（或显式 `MNEMO_VECTOR_MAIN=1`）且打开时才动，
 	// 会调一次本机 embedding 服务。`MNEMO_VECTOR_FALLBACK=1` 时只在词法路饿着时才付这笔延迟
 	// —— 释义/复述类恰恰是"一条事件都没命中"的那种，而其余查询一分钱不花。
+	// "词法够不够用"要看**强候选**（有精确/语义支撑的），不是看候选总数：
+	// OR 兜底一开，任何长问都会有几百条 weak 候选，用总数当闸门等于向量路永不触发
+	// （实测 LongMemEval 12 题：fallback 模式 hit@1 10→5）。
+	lexStrong := len(ids) - len(weakIDs)
 	var vecBonus map[string]float64
-	if !vectorFallbackGate() || len(ids) < envInt("MNEMO_VECTOR_WEAK", 20) {
+	if !vectorFallbackGate() || lexStrong < envInt("MNEMO_VECTOR_WEAK", 20) ||
+		(envInt("MNEMO_VECTOR_ON_WEAK", 1) == 1 && len(ids) > 0 && lexStrong == 0) {
 		vecBonus = r.vectorHitsPrefetched(ctx, query, opt, vecPre)
 	}
 	if len(ids) == 0 && len(synth) == 0 &&

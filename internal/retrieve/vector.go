@@ -120,6 +120,12 @@ func (r *Recaller) startVectorPrefetch(ctx context.Context, query string, opt Op
 	if !r.vectorWanted(opt.Mode, query) {
 		return nil
 	}
+	// fallback 模式（`MNEMO_VECTOR_FALLBACK=1`）不预取：这条路的卖点就是"词法够用的查询一分钱不花"，
+	// 预取等于每个查询都白付一次 embedding（本机 25ms 服务端算力）。饿着时在下面就地请求
+	// （vectorHitsPrefetched 的 prefetch=nil 分支已支持），代价是那条查询串行 +25ms。
+	if vectorFallbackGate() {
+		return nil
+	}
 	emb := r.embedder()
 	p := &vecPrefetch{ch: make(chan []float32, 1)} // 带缓冲：没人收也不会泄漏 goroutine
 	timeout := time.Duration(envInt("MNEMO_VECTOR_TIMEOUT_MS", 300)) * time.Millisecond
