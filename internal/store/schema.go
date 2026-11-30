@@ -37,7 +37,10 @@ import (
 // v15（2026-11-30）：note_links 加 origin/evidence/why/stale —— 关系提到写路径。
 // B2 四轮实验证明事后从摘要里挖关系密度上不去（换素材 0.35→0.10 即崩），
 // 而库里唯一那条写时声明的边（notes.superseded_by）成本 0、精度 100%。
-const SchemaVersion = 15
+//
+// v16（2026-11-30）：bench_results 加 r8 —— 多证据覆盖率 R@8 落库。
+// 以前它只打印、不进趋势，而它正是“平均只读到 65% 证据”这个新盲区的唯一指标。
+const SchemaVersion = 16
 
 // schemaSQL 建库脚本（唯一完整基线；空库直接应用它，存量库靠 ensureColumns 对齐）。
 //
@@ -174,6 +177,8 @@ func columnSteps() []columnStep {
 		{"note_links", "evidence", `ALTER TABLE note_links ADD COLUMN evidence TEXT NOT NULL DEFAULT ''`},
 		{"note_links", "why", `ALTER TABLE note_links ADD COLUMN why TEXT NOT NULL DEFAULT ''`},
 		{"note_links", "stale", `ALTER TABLE note_links ADD COLUMN stale INTEGER NOT NULL DEFAULT 0`},
+		// v16
+		{"bench_results", "r8", `ALTER TABLE bench_results ADD COLUMN r8 REAL`},
 	}
 }
 

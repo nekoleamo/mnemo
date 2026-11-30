@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -22,6 +23,10 @@ type BenchResult struct {
 	FP         int     `json:"fp"`
 	P50MS      int     `json:"p50_ms"`
 	P95MS      int     `json:"p95_ms"`
+	// R8 多证据覆盖率（v16）；R8Set=false 表示这套集没有多真值条目 ——
+	// 落库写成 NULL，而不是 0（0.00 会被当成"一条证据也没读到"）。
+	R8         float64 `json:"r8"`
+	R8Set      bool    `json:"r8_set"`
 	Tier       string  `json:"tier"`
 	Mode       string  `json:"mode,omitempty"`
 	SessionsAt int     `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
@@ -45,10 +50,14 @@ func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessio
 	}
 	now := time.Now().UnixMilli()
 	for _, r := range rows {
+		var r8 any // 单真值集写 NULL
+		if r.R8Set {
+			r8 = r.R8
+		}
 		if _, err := tx.Exec(`INSERT INTO bench_results
-			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, now); err != nil {
+			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at, r8)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, now, r8); err != nil {
 			return err
 		}
 	}
@@ -68,6 +77,8 @@ type BenchTrend struct {
 	Score    string  `json:"score"` // "hit1/hit3/hit8" 三元组
 	N        int     `json:"n"`
 	MRR      float64 `json:"mrr"`
+	R8       float64 `json:"r8,omitempty"`     // v16：多证据覆盖率（单真值集缺省）
+	R8Set    bool    `json:"r8_set,omitempty"` // 没有多真值条目时不写这个字段
 	Sessions int     `json:"sessions"`
 }
 
@@ -96,7 +107,7 @@ func AppendBenchTrend(home string, t BenchTrend) error {
 // LatestBenchResults 每套集的最新一行（按 set 聚合，含"合计"行）。
 func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 	rows, err := d.r[0].Query(`SELECT set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms,
-		tier, COALESCE(mode,''), sessions_at, created_at
+		tier, COALESCE(mode,''), sessions_at, created_at, r8
 		FROM bench_results ORDER BY set_path, tier, kind`)
 	if err != nil {
 		return nil, err
@@ -105,9 +116,13 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 	var out []BenchResult
 	for rows.Next() {
 		var r BenchResult
+		var r8 sql.NullFloat64
 		if err := rows.Scan(&r.Set, &r.Kind, &r.N, &r.Hit1, &r.Hit3, &r.Hit8, &r.MRR, &r.FP,
-			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt); err != nil {
+			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt, &r8); err != nil {
 			return nil, err
+		}
+		if r8.Valid {
+			r.R8, r.R8Set = r8.Float64, true
 		}
 		out = append(out, r)
 	}

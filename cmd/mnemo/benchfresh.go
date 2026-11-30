@@ -64,8 +64,14 @@ func (b benchScore) Name() string {
 
 // Line 一行成绩的紧凑写法：needles-950.jsonl[base] 655/660/660（n=707, 11/51 ms）。
 func (b benchScore) Line() string {
-	return fmt.Sprintf("%s %d/%d/%d（n=%d, %d/%d ms）", b.Name(),
+	s := fmt.Sprintf("%s %d/%d/%d（n=%d, %d/%d ms）", b.Name(),
 		b.Tot.Hit1, b.Tot.Hit3, b.Tot.Hit8, b.Tot.N, b.Tot.P50MS, b.Tot.P95MS)
+	// R@8 只对多证据集存在（单真值集上它恒等于 hit@8，报了只会稀释信号）
+	if b.Tot.R8Set {
+		s = fmt.Sprintf("%s %d/%d/%d R@8 %.2f（n=%d, %d/%d ms）", b.Name(),
+			b.Tot.Hit1, b.Tot.Hit3, b.Tot.Hit8, b.Tot.R8, b.Tot.N, b.Tot.P50MS, b.Tot.P95MS)
+	}
+	return s
 }
 
 // Stale 这条成绩"还代表不代表现状"。返回等级与人话：

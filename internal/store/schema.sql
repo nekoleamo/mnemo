@@ -512,7 +512,8 @@ CREATE TABLE IF NOT EXISTS bench_results (
   tier        TEXT NOT NULL DEFAULT 'base',
   mode        TEXT,
   sessions_at INTEGER NOT NULL,
-  created_at  INTEGER NOT NULL
+  created_at  INTEGER NOT NULL,
+  r8          REAL -- v16：多证据覆盖率；单真值集为 NULL（分母 0 不是 0 分）
 );
 CREATE INDEX IF NOT EXISTS ix_bench_results_set ON bench_results(set_path, tier);
 
@@ -639,9 +640,9 @@ CREATE TABLE IF NOT EXISTS relations (
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
 -- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
-PRAGMA user_version = 15;
+PRAGMA user_version = 16;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '15'),
+  ('schema_version', '16'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

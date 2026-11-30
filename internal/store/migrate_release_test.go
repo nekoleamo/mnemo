@@ -17,16 +17,16 @@ import (
 //  1. 上一版的库升上来之后，**列集合与对象集合都与新建库逐一对齐**；
 //  2. 对齐是幂等的（跑两遍与跑一遍结果一致 —— 决定了"中途失败下次重来"安全）。
 //
-// 每次改 schema 要做的两件事之一：把 testdata/schema_v14_release.sql 换成"改动前的
+// 每次改 schema 要做的两件事之一：把 testdata/schema_v15_release.sql 换成"改动前的
 // schema.sql"（另一件是改 ensureColumns）。忘了加列，这里就是红灯。
 
-// releasedV14Schema 是上一个内部版本（SchemaVersion = 14）的建库脚本原文。
+// releasedV15Schema 是上一个内部版本（SchemaVersion = 15）的建库脚本原文。
 //
-// 取法：`git show <改 schema 前的 commit>:internal/store/schema.sql > testdata/schema_v14_release.sql`。
-const releasedV14Schema = "testdata/schema_v14_release.sql"
+// 取法：`git show <改 schema 前的 commit>:internal/store/schema.sql > testdata/schema_v15_release.sql`。
+const releasedV15Schema = "testdata/schema_v15_release.sql"
 
-// releasedV14 是 fixture 的版本号（改了 fixture 就得一起改这个常量）。
-const releasedV14 = 14
+// releasedV15 是 fixture 的版本号（改了 fixture 就得一起改这个常量）。
+const releasedV15 = 15
 
 // upgradeFromRelease 造一个"上一版库"：应用该版本的 schema.sql 原文，写几行用户数据，
 // 再塞一张升级过程完全不认识的自建表（用户/第三方插件写进去的东西，迁移不该碰）。
@@ -77,7 +77,7 @@ func upgradeFromRelease(t *testing.T, fixPath string, version int) (dbPath strin
 //  3. 列集合与对象集合**逐一对齐**（曾经真出过：`session_vectors` 表在真库里不存在，
 //     而 pro 档英文召回完全依赖它 —— 那时是迁移链只升级已有对象、schema.sql 新增的对象没人补）。
 func TestUpgradeFromReleasedV14(t *testing.T) {
-	assertUpgradeOK(t, upgradeFromRelease(t, releasedV14Schema, releasedV14))
+	assertUpgradeOK(t, upgradeFromRelease(t, releasedV15Schema, releasedV15))
 }
 
 // assertUpgradeOK 升级后的断言（改 schema 后这是第一道验收）。
@@ -251,7 +251,7 @@ func assertSameObjects(t *testing.T, upgraded string) {
 // 为什么守着这条：中途失败（磁盘满、进程被杀）时版本号可能没推进，**下次打开会从头再跑一遍**。
 // 那一步如果不幂等，就是"第二次升级把库改坏"。
 func TestBaselineAlignReplaySafe(t *testing.T) {
-	dbPath := upgradeFromRelease(t, releasedV14Schema, releasedV14)
+	dbPath := upgradeFromRelease(t, releasedV15Schema, releasedV15)
 	first := func() map[string]bool {
 		db, err := Open(dbPath)
 		if err != nil {
@@ -266,7 +266,7 @@ func TestBaselineAlignReplaySafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw.SetMaxOpenConns(1)
-	if _, err := raw.Exec(fmt.Sprintf("PRAGMA user_version = %d", releasedV14)); err != nil {
+	if _, err := raw.Exec(fmt.Sprintf("PRAGMA user_version = %d", releasedV15)); err != nil {
 		t.Fatal(err)
 	}
 	raw.Close()
@@ -320,7 +320,7 @@ func columnSet(t *testing.T, path string) map[string]bool {
 // 这条测的是备份本身而不是升级：出问题时用户要能拿回"升级前那一刻"的库，
 // 所以快照得自带旧版本号（拿它替换回去，旧二进制照样能开）。
 func TestPreMigrationBackupIsPreMigration(t *testing.T) {
-	dbPath := upgradeFromRelease(t, releasedV14Schema, releasedV14)
+	dbPath := upgradeFromRelease(t, releasedV15Schema, releasedV15)
 	dir := filepath.Join(filepath.Dir(dbPath), ".backups")
 
 	raw, err := sql.Open("sqlite", "file:"+dbPath)
@@ -330,7 +330,7 @@ func TestPreMigrationBackupIsPreMigration(t *testing.T) {
 	raw.SetMaxOpenConns(1)
 	defer raw.Close()
 	for i := 0; i < preMigrationKeep+1; i++ {
-		if _, err := preMigrationBackup(raw, dbPath, releasedV14); err != nil {
+		if _, err := preMigrationBackup(raw, dbPath, releasedV15); err != nil {
 			t.Fatalf("第 %d 次快照: %v", i+1, err)
 		}
 	}
@@ -350,9 +350,9 @@ func TestPreMigrationBackupIsPreMigration(t *testing.T) {
 	}
 
 	snap := filepath.Join(dir, snaps[0])
-	// v15 才有的索引不该出现在升级前的快照里
-	if objectSet(t, snap)["index|ix_note_links_origin"] {
-		t.Fatalf("快照里已经有新版的索引：它不是升级前的库（%s）", snaps[0])
+	// v16 才有的列不该出现在升级前的快照里（v16 只加列、没加对象，所以这里查列集合）
+	if columnSet(t, snap)["bench_results.r8"] {
+		t.Fatalf("快照里已经有新版的列：它不是升级前的库（%s）", snaps[0])
 	}
 	snapDB, err := sql.Open("sqlite", "file:"+snap)
 	if err != nil {
@@ -363,7 +363,7 @@ func TestPreMigrationBackupIsPreMigration(t *testing.T) {
 	if err := snapDB.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 		t.Fatal(err)
 	}
-	if v != releasedV14 {
-		t.Fatalf("快照的 user_version = %d，期望 %d（旧二进制要能直接打开它）", v, releasedV14)
+	if v != releasedV15 {
+		t.Fatalf("快照的 user_version = %d，期望 %d（旧二进制要能直接打开它）", v, releasedV15)
 	}
 }

@@ -517,6 +517,13 @@ func benchEvalCmd() *cobra.Command {
 			}
 			sort.Strings(keys)
 			tot := &agg{}
+			// r8frac 落库用的覆盖率（单真值集返回 0，靠 R8Set=false 区分）
+			r8frac := func(a *agg) float64 {
+				if a.nR8 == 0 {
+					return 0
+				}
+				return a.r8Sum / a.nR8
+			}
 			// r8 多证据覆盖率；没有多真值条目时给 "-"（分母 0 不是 0 分）
 			r8 := func(a *agg) string {
 				if a.nR8 == 0 {
@@ -598,6 +605,7 @@ func benchEvalCmd() *cobra.Command {
 					rowsToSave = append(rowsToSave, store.BenchResult{
 						Kind: k, N: a.n, Hit1: a.h1, Hit3: a.h3, Hit8: a.h8, MRR: mrr,
 						FP: a.fp, P50MS: pct50(a.lats), P95MS: pct95(a.lats),
+						R8: r8frac(a), R8Set: a.nR8 > 0,
 					})
 				}
 				for _, k := range keys {
@@ -632,7 +640,13 @@ func benchEvalCmd() *cobra.Command {
 				}
 				var sessionsAt int
 				_ = db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessionsAt)
-				if err := db.SaveBenchResults(setPath, effectiveTierOf(db), mode, rowsToSave, sessionsAt); err != nil {
+				// set_path 统一成绝对路径：历史记录就是这么存的（早期一直是绝对路径），
+				// 混着存会让同一套集在 doctor / 趋势页里变成两行（同名、互为“旧成绩”）。
+				absSet := setPath
+				if p, aerr := filepath.Abs(setPath); aerr == nil {
+					absSet = p
+				}
+				if err := db.SaveBenchResults(absSet, effectiveTierOf(db), mode, rowsToSave, sessionsAt); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
 				} else {
 					fmt.Fprintf(cmd.OutOrStdout(), "已落库：%s（tier=%s）\n", setPath, effectiveTierOf(db))
@@ -670,6 +684,8 @@ func benchEvalCmd() *cobra.Command {
 							Score:    fmt.Sprintf("%d/%d/%d", tot.h1, tot.h3, tot.h8),
 							N:        tot.n,
 							MRR:      tot.rrSum / float64(tot.n),
+							R8:       r8frac(tot),
+							R8Set:    tot.nR8 > 0,
 							Sessions: sessionsAt,
 						}
 						if err := store.AppendBenchTrend(dataRoot(), tr); err != nil {

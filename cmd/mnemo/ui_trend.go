@@ -67,6 +67,8 @@ type trendLine struct {
 	Score    string  `json:"score"` // "hit1/hit3/hit8"
 	N        int     `json:"n"`
 	MRR      float64 `json:"mrr"`
+	R8       float64 `json:"r8"`
+	R8Set    bool    `json:"r8_set"`
 	Sessions int     `json:"sessions"`
 }
 
@@ -115,6 +117,8 @@ type uiTrendRow struct {
 	MRR        float64 `json:"mrr"`
 	P50MS      int     `json:"p50_ms"`
 	P95MS      int     `json:"p95_ms"`
+	R8         float64 `json:"r8"`      // 多证据覆盖率（v16）；HasR8=false 时模板不显示
+	HasR8      bool    `json:"has_r8"`
 	SessionsAt int     `json:"sessions_at"`
 	When       string  `json:"when"`
 	Level      string  `json:"level"` // ok | gap | age
@@ -144,6 +148,8 @@ type uiTrendDay struct {
 	Score    string  `json:"score"`
 	N        int     `json:"n"`
 	MRR      float64 `json:"mrr"`
+	R8       float64 `json:"r8,omitempty"`
+	R8Set    bool    `json:"r8_set,omitempty"`
 	Sessions int     `json:"sessions"`
 }
 
@@ -172,6 +178,7 @@ func (s *uiServer) trendVM() (uiTrend, error) {
 			Name: sc.Name(), Set: sc.Set, Tier: sc.Tier,
 			N: sc.Tot.N, Hit1: sc.Tot.Hit1, Hit3: sc.Tot.Hit3, Hit8: sc.Tot.Hit8,
 			MRR: sc.Tot.MRR, P50MS: sc.Tot.P50MS, P95MS: sc.Tot.P95MS,
+			R8: sc.Tot.R8, HasR8: sc.Tot.R8Set,
 			SessionsAt: sc.SessionsAt, When: agoText(sc.CreatedAt),
 			Level: level, Note: note,
 		})
@@ -192,7 +199,8 @@ func (s *uiServer) trendVM() (uiTrend, error) {
 	for i := len(lines) - 1; i >= 0; i-- { // 新的在前：趋势表是"最近发生了什么"
 		l := lines[i]
 		vm.History = append(vm.History, uiTrendDay{
-			At: l.At, Set: l.Set, Tier: l.Tier, Score: l.Score, N: l.N, MRR: l.MRR, Sessions: l.Sessions,
+			At: l.At, Set: l.Set, Tier: l.Tier, Score: l.Score, N: l.N, MRR: l.MRR,
+			R8: l.R8, R8Set: l.R8Set, Sessions: l.Sessions,
 		})
 	}
 	return vm, nil

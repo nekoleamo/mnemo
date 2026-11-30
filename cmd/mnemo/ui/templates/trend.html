@@ -26,11 +26,12 @@
 <h2>最新成绩（落库）</h2>
 {{if .Rows}}
 <table>
-  <tr><th>集</th><th>hit@1/3/8</th><th>n</th><th>MRR</th><th>p50/p95</th><th>跑于</th><th>状态</th></tr>
+  <tr><th>集</th><th>hit@1/3/8</th><th>R@8</th><th>n</th><th>MRR</th><th>p50/p95</th><th>跑于</th><th>状态</th></tr>
   {{range .Rows}}
   <tr data-row data-id="{{.Name}}">
     <td class="mono nw">{{.Name}}</td>
     <td class="mono nw">{{.Hit1}}/{{.Hit3}}/{{.Hit8}}</td>
+    <td class="mono nw">{{if .HasR8}}{{printf "%.2f" .R8}}{{else}}<span class="muted">-</span>{{end}}</td>
     <td class="muted">{{.N}}</td>
     <td class="muted">{{printf "%.3f" .MRR}}</td>
     <td class="muted nw">{{.P50MS}}/{{.P95MS}} ms</td>
