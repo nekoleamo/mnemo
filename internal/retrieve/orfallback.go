@@ -5,7 +5,8 @@ package retrieve
 // 为什么要有它：兜底能修召回（LongMemEval-S base 原句 hit@8 0/60 → 37/60），但兜底候选
 // 的名次是 bm25 的"一个常用词命中就上榜"，真值会话常被一堆泛词会话压在 4~8 名。
 // 覆盖闸门按「候选人会话里出现了查询的几成实词」过滤，等于给兜底轮补一层 AND-lite：
-// 实测 hit@1 2/60 → 21/60、MRR 0.05 → 0.43（覆盖率 0.5 时最优；0.4 是 18/60，0.6 起 hit@8 开始掉）。
+// 覆盖率阈值 0.4 是当前最优（2026-11-30 复扫，兜底轮深度 800 之后）：0.4 → hit@1 27/hit@8 45/R@8 0.619，
+// 0.5 → 27/43/0.607，0.3 → 23/43/0.594。阈值越低召回越宽、名次越差，反之越严越容易把"覆盖刚够"的真值剔掉。
 //
 // 它**治不了弃答**（这一条别搞错）：外部集的弃答题是「话题在、答案不在」，会话里该话题的
 // 词一个不少，覆盖率天然达标 —— 四档覆盖率（40/60/80/100%）弃答假阳性全是 22/25。
@@ -72,7 +73,7 @@ func (r *Recaller) coverageFilter(ctx context.Context, norm string, results [][]
 	if len(terms) < 2 {
 		return results, nil
 	}
-	need := int(math.Ceil(float64(len(terms)) * envFloat("MNEMO_OR_COVER_MIN", 0.5)))
+	need := int(math.Ceil(float64(len(terms)) * envFloat("MNEMO_OR_COVER_MIN", 0.4)))
 	if need < 2 {
 		need = 2
 	}
