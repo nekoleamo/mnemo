@@ -20,8 +20,10 @@
 - **实体层**（B1/B1.5，零模型）：`mnemo ent find/ls/stats/graph` —— 端口、路径、包、命令、
   env 键、模型名六类形态实体 + 共现边。不参与召回排名、不进 MCP 工具面。
 - **笔记之间的「声明关系」**（v15）：写结论的时候顺手说一句关系，比事后从摘要里挖准。
-  `mnemo note add --rel "supersedes:37" --evidence "…"` / `mnemo note rel <src> <kind> <dst>` /
-  `mnemo note rels <id>`（也看声明边覆盖率）。类型闭集：`supersedes`（顺手把目标标成被取代）/
+  `mnemo note add --rel "supersedes:37" --evidence "…"` / `mnemo note accept <id> --rel …` /
+  `mnemo note rel <src> <kind> <dst>` / `mnemo note rels <id>`（也看声明边覆盖率）。
+  `note review` 过 pending 时会提示“相关 #N”，accept 时可以直接 --rel。
+  类型闭集：`supersedes`（顺手把目标标成被取代）/
   `contradicts` / `depends_on` / `derived_from` / `related`。**声明边必带证据**，且不会被
   `note links --build` 重建、也不会被模型判定覆盖。不参与召回排名（先让通道存在）。
 - **注入里标出“结论相反”**：一条笔记命中时，若它与人声明过 `contradicts`，注入里会跟一行

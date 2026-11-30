@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -220,10 +221,20 @@ func rejectNotes(db *store.DB, ids []int64) (int, error) {
 func noteAcceptCmd() *cobra.Command {
 	var dbPath string
 	var all bool
+	var rels []string
+	var evidence, why string
 	c := &cobra.Command{
 		Use:   "accept <id...>",
-		Short: "接受 pending 笔记（→ accepted，开始参与召回）",
-		Args:  cobra.ArbitraryArgs,
+		Short: "接受 pending 笔记（→ accepted，开始参与召回）；可顺手声明关系",
+		Long: `接受 pending 笔记。
+
+这步是人**必须亲自过**的闸（propose 出来的候选不带上下文，自动入库会污染召回），
+所以关系也在这里落地：accept 的时候人正看着这条结论，最清楚它取代/依赖/矛盾谁。
+
+  mnemo note accept 162 --rel supersedes:37 --evidence "note:37 说默认关；这次实测开了掉 hit@1"
+
+--rel 只能配单个 id（关系要明确"这一条"是源）。`,
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			db, err := store.Open(dbPath)
 			if err != nil {
@@ -250,16 +261,51 @@ func noteAcceptCmd() *cobra.Command {
 			if len(ids) == 0 {
 				return fmt.Errorf("没有指定笔记 id（或当前没有 pending 笔记）")
 			}
+			// 关系参数先校验（与 `note add` 同一套口径）：给了 --rel 却没给 --evidence
+			// 就不要接受 —— 否则会留一条“已接受但关系没写成”的半成品。
+			parsed, err := parseNoteRelArgs(rels)
+			if err != nil {
+				return err
+			}
+			if len(parsed) > 0 {
+				if len(ids) != 1 {
+					return fmt.Errorf("--rel 只能配单个 id（关系要明确这一条是源）：当前给了 %d 个", len(ids))
+				}
+				if strings.TrimSpace(evidence) == "" {
+					return errors.New("--rel 必须配 --evidence：没有证据的关系一律不写")
+				}
+			}
 			n, err := acceptNotes(db, ids)
 			if err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "已接受 %d 条\n", n)
+			// 关系失败不回滚 accept（笔记状态已经是人定的），但必须说清楚哪条没写进去。
+			for _, r := range parsed {
+				created, err := db.DeclareNoteRel(store.NoteRel{
+					Src: ids[0], Dst: r.dst, Kind: r.kind, Evidence: evidence, Why: why,
+				})
+				if err != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "✗ 关系 #%d -%s-> #%d 未写入: %v\n", ids[0], r.kind, r.dst, err)
+					continue
+				}
+				verb := "已改写"
+				if created {
+					verb = "已声明"
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "%s #%d -%s-> #%d\n", verb, ids[0], r.kind, r.dst)
+				if r.kind == "supersedes" {
+					fmt.Fprintf(cmd.OutOrStdout(), "  （#%d 已标为 superseded，不再进召回）\n", r.dst)
+				}
+			}
 			return nil
 		},
 	}
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().BoolVar(&all, "all", false, "接受全部 pending")
+	c.Flags().StringArrayVar(&rels, "rel", nil, "声明关系 kind:id（只能配单个 id）")
+	c.Flags().StringVar(&evidence, "evidence", "", "关系证据（给 --rel 时必填）")
+	c.Flags().StringVar(&why, "why", "", "关系理由（显示用）")
 	return c
 }
 
@@ -331,6 +377,20 @@ func noteReviewCmd() *cobra.Command {
 				// 否则 accept 等于盲签一个不可见的数据修改。
 				if n.PrevText != "" {
 					printDiff(out, n.PrevText, n.Text)
+				}
+				// 相关笔记（零模型候选）：人过 pending 时最清楚“这条取代/推翻了哪条”，
+				// 提示一下，不用让人特意去跑 `note rels`。只在高相似度时显示，免得刷屏。
+				if cands, err := db.NoteRelCandidates(n.ID, 3); err == nil && len(cands) > 0 {
+					var parts []string
+					for _, c := range cands {
+						if c.Weight >= 0.2 {
+							parts = append(parts, fmt.Sprintf("#%d(%.2f)", c.Dst, c.Weight))
+						}
+					}
+					if len(parts) > 0 {
+						fmt.Fprintf(out, "      相关 %s（accept 时可补 --rel：mnemo note accept %d --rel supersedes:<id> --evidence \"…\"）\n",
+							strings.Join(parts, " "), n.ID)
+					}
 				}
 				fmt.Fprint(out, "  y=接受 n=拒绝 s=跳过 q=退出 > ")
 				if !sc.Scan() {
