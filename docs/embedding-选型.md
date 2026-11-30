@@ -99,6 +99,28 @@ MNEMO_VECTOR=1 ./bin/mnemo bench eval --db /tmp/upgrade.db --set bench/golden/ne
 
 线上 embedding 耗时大头是网络往返（400~800 ms/次），并发 4 才真正有效。
 
+## 六点五、reranker 为什么没用上（2026-11-30 实测）
+
+本机在 18202 常驻 `bge-reranker-v2-m3-Q4_K_M`（llama-server，接口 `POST /v1/rerank`，
+`{"model","query","documents"}` → `results[{index,relevance_score}]`）。看着很适合解决
+"候选都在池里、就是名次不对"那类漏召（中文复述 14/28 @1 全是这个问题），实测撞了延迟墙：
+
+| 一次请求的文档数 | 延迟（warm，两次一致） |
+|---|---|
+| 1 | 750 ~ 830 ms |
+| 5 | 3.2 ~ 3.6 s |
+| 10 | 6.3 ~ 6.4 s |
+| 20 | **12.4 ~ 12.5 s** |
+
+读法：llama.cpp 的 rerank 是**逐对串行** forward，延迟随候选数线性涨。
+- 召回主链路预算是 p95 ≤ 150 ms（`docs/资源与性能预算.md`）——差两个数量级；
+- 即便做成"按需挂档"（像 `--deep` 那样显式要才跑），20 候选 12.4 s 与现有
+  LLM listwise 重排的 ≈16 s 同量级，而后者排序质量更好（复述 @1 15→43，旧分母）。
+
+**结论**：任何重排都得先在"候选数 × 延迟"上做减法（top5 → 3.2 s 仍不可用）。
+要用 cross-encoder，得换更小的模型（base/miniLM 级）并重新量质量，或者走线上服务。
+在那之前，`--deep`（LLM listwise）仍是唯一可用的重排手段。
+
 ## 七、这条决定在别的文档里的位置
 
 | 文档 | 相关处 |
