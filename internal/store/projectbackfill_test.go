@@ -249,3 +249,35 @@ func TestWritePathsNormalizeProject(t *testing.T) {
 		t.Fatalf("sessions 写路径没归一：%q", got)
 	}
 }
+
+// scope='repo' 的笔记**故意**存仓库根绝对路径（见 AddNote 注释）：不该被当成"还没归一"。
+//
+// 2026-11-30 全量测试抓到的误报：doctor 一直催 6 条 repo note 去 normalize-projects，
+// 而它们归一会让两个同名仓库的记忆混成一份。
+func TestRepoScopeNotesNotBackfilled(t *testing.T) {
+	db := declTestDB(t)
+	if _, err := db.AddNote(Note{Project: "/Users/x/Documents/Working/mnemo", Scope: "repo",
+		Kind: "convention", Text: "仓库记忆存的是仓库根路径"}); err != nil {
+		t.Fatal(err)
+	}
+	total, sample, err := db.NonNormalizedProjects(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 0 || len(sample) != 0 {
+		t.Fatalf("repo scope 的笔记不该进回填清单：total=%d sample=%+v", total, sample)
+	}
+	// 但 scope=local 的同类行仍然要报（别把整个 notes 表都放过）。
+	// 必须用裸 SQL：AddNote 对 scope≠repo 会先归一化，造不出"脏数据"。
+	if _, err := db.W().Exec(`INSERT INTO notes(project, scope, kind, state, text, created_at, updated_at)
+		VALUES('/Users/x/Documents/Working/mnemo','local','decision','accepted','裸路径的脏数据',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	total, _, err = db.NonNormalizedProjects(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total == 0 {
+		t.Fatal("scope=local 的绝对路径仍应被报出来")
+	}
+}

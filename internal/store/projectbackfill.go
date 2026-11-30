@@ -207,7 +207,11 @@ func (d *DB) projectRows(table string) ([]projectRow, error) {
 	case "facts":
 		q = `SELECT id, COALESCE(project,''), COALESCE(session_id,'') FROM facts`
 	case "notes":
-		q = `SELECT id, COALESCE(project,''), COALESCE(source_session,'') FROM notes`
+		// 排除 `scope='repo'`：仓库记忆的 project **故意**存仓库根的绝对路径（见 AddNote 的注释
+		// —— 归一成目录名会让两个同名仓库的记忆混成一份）。不排除的话 doctor 会把它们当成
+		// "还没归一"的脏数据一直催（2026-11-30 在做 repo note 时被暴露，库里 13 条）。
+		q = `SELECT id, COALESCE(project,''), COALESCE(source_session,'') FROM notes
+		     WHERE COALESCE(scope,'') != 'repo'`
 	default:
 		q = `SELECT id, COALESCE(project,''), COALESCE(session_id,'') FROM cards`
 	}
