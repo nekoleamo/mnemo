@@ -214,3 +214,75 @@ func TestQueryLogRecordsNoteIDs(t *testing.T) {
 		t.Fatalf("NoteHits 应该数到 #%d：%+v", id, hits)
 	}
 }
+
+// 关系通道（M4）：只在词法饿着时把**声明对端**带进来，分数跟在源后面。
+func TestNoteRelChannel(t *testing.T) {
+	t.Setenv("MNEMO_NOTE_GATE", "0")
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	src, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "备份中心第二轮瘦身删掉了镜像里的大块头"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 对端与源词面不相似（jac < 0.12），所以词法永远看不见它
+	dst, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "13GB 到 0.61GB 的整顿过程"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DeclareNoteRel(store.NoteRel{Src: dst, Dst: src, Kind: "depends_on", Evidence: "第二轮建立在第一轮结果上"}); err != nil {
+		t.Fatal(err)
+	}
+	r := &Recaller{db: db}
+
+	// 关着：只有源（词法命中）
+	off := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0)
+	if _, ok := off[NoteSessionID(dst)]; ok {
+		t.Fatalf("关着时不该带进对端：%+v", off)
+	}
+	// 开着：对端被带进来，且分数低于源（跟在后面而不是抢第一）
+	t.Setenv("MNEMO_NOTE_REL_W", "0.3")
+	on := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0)
+	got, ok := on[NoteSessionID(dst)]
+	if !ok {
+		t.Fatalf("开着时该把声明对端带进来：%+v", on)
+	}
+	if srcScore := on[NoteSessionID(src)]; got > srcScore {
+		t.Fatalf("对端分数 %v 不该超过源 %v（关系是\"跟在后面\"不是\"抢第一\"）", got, srcScore)
+	}
+	// 词法没饿着（候选 ≥ 5）+ 显式开了旧门：不许开发现通道。
+	// 默认不 gate（判据坏的，见 notes.go 与 registry 的注释），所以这里要显式设 GATE=1。
+	t.Setenv("MNEMO_NOTE_REL_GATE", "1")
+	dense := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 5)
+	if _, ok := dense[NoteSessionID(dst)]; ok {
+		t.Fatalf("词法充足时不该带进对端：%+v", dense)
+	}
+}
+
+// contradicts / related 不参与排名（前者有专门的提示通道，后者是相似度第二遍）。
+func TestNoteRelChannelKindFilter(t *testing.T) {
+	t.Setenv("MNEMO_NOTE_GATE", "0")
+	t.Setenv("MNEMO_NOTE_REL_W", "0.3")
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	src, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "备份中心第二轮瘦身删掉了镜像里的大块头"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "完全无关的另一句结论"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DeclareNoteRel(store.NoteRel{Src: src, Dst: peer, Kind: "contradicts", Evidence: "两条对着干"}); err != nil {
+		t.Fatal(err)
+	}
+	got := (&Recaller{db: db}).noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0)
+	if _, ok := got[NoteSessionID(peer)]; ok {
+		t.Fatalf("contradicts 不该进排名（它有专门的提示通道）：%+v", got)
+	}
+}

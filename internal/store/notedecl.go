@@ -519,3 +519,67 @@ func (d *DB) NoteDeclaredPairs() ([]NoteDeclaredPair, error) {
 	}
 	return out, rows.Err()
 }
+
+// NoteRelPartner 一条声明关系的对端（关系通道用：把对端带进候选，只做排序）。
+type NoteRelPartner struct {
+	NoteID   int64
+	Kind     string
+	Evidence string
+	Text     string
+}
+
+// NoteRelPartners 批量取这些笔记的**声明对端**（M4 关系通道的原料）。
+//
+// 只认 declared + 未失效，且 kind 由调用方限定（默认 supersedes/depends_on）：
+//   - `related` 是弱边（零模型 bigram 也在产同 kind 的边），让它进排序等于把相似度通道做第二遍；
+//   - `contradicts`/`derived_from` 的方向性弱或语义不同（矛盾不是"更相关"），先不参与排名
+//     —— contradicts 已经有专门的提示通道（M3），不需要再进排序。
+//
+// 为什么只回对端 id/文本而不回分数：分数是召回侧的坐标系（RRF + 先验），
+// store 不该知道也不该决定它加多少（这是 MNEMO_PRIOR_IMPORTANCE 那条教训）。
+func (d *DB) NoteRelPartners(ids []int64, kinds []string) (map[int64][]NoteRelPartner, error) {
+	out := map[int64][]NoteRelPartner{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if len(kinds) == 0 {
+		kinds = []string{"supersedes", "depends_on"}
+	}
+	// 参数按 SQL 里占位符**出现的顺序**绑：kind IN (...) 在前，然后 src IN、dst IN。
+	args := make([]any, 0, len(ids)*2+len(kinds))
+	for _, k := range kinds {
+		args = append(args, k)
+	}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	ph := placeholdersN(len(ids))
+	kph := placeholdersN(len(kinds))
+	rows, err := d.R().Query(`SELECT nl.src, nl.dst, nl.kind, nl.evidence,
+		  substr(na.text, 1, 120), substr(nb.text, 1, 120)
+		FROM note_links nl
+		JOIN notes na ON na.id = nl.src
+		JOIN notes nb ON nb.id = nl.dst
+		WHERE nl.origin = 'declared' AND nl.stale = 0
+		  AND nl.kind IN (`+kph+`)
+		  AND (nl.src IN (`+ph+`) OR nl.dst IN (`+ph+`))
+		ORDER BY nl.built_at DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var src, dst int64
+		var kind, evidence, srcText, dstText string
+		if err := rows.Scan(&src, &dst, &kind, &evidence, &srcText, &dstText); err != nil {
+			return nil, err
+		}
+		// 两个方向都补：A 命中时带上 B，B 命中时也带上 A（关系是对称可知的）
+		out[src] = append(out[src], NoteRelPartner{NoteID: dst, Kind: kind, Evidence: evidence, Text: dstText})
+		out[dst] = append(out[dst], NoteRelPartner{NoteID: src, Kind: kind, Evidence: evidence, Text: srcText})
+	}
+	return out, rows.Err()
+}

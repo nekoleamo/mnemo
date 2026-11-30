@@ -237,7 +237,9 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	}
 	// 笔记路：补"语料里根本没有"那一类（只有结论、没有过程的笔记型会话）。
 	// 必须在「没有事件候选就早退」之前跑 —— 一条事件都没命中的问题，恰恰可能答案在笔记里。
-	noteBonus := r.noteHits(ctx, norm, opt.Project)
+	// 词法候选数 = 三路之和：关系通道（M4）只在"词法饿着"时开，与 onehop 同一道门。
+	nLexical := st.Cands["fts"] + st.Cands["cjk"] + st.Cands["trgm"]
+	noteBonus := r.noteHits(ctx, norm, opt.Project, nLexical)
 	// 页路：一段过程/一个主题的聚合（成员是会话）。默认权重 0（关闭），
 	// 打开后才参与 —— 页层先建起来、能量分，再决定它值多少权重。
 	pageBonus := r.pageHits(ctx, norm, opt.Project)

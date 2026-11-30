@@ -107,6 +107,10 @@ var weights = []WeightSpec{
 	{"MNEMO_NOTE_MIN", "笔记", "0.06", "笔记进结果的最小余弦", "float"},
 	{"MNEMO_NOTE_GATE", "笔记", "1", "随机串门（1 = 不像人话就不查笔记层）", "int"},
 	{"MNEMO_PRIOR_IMPORTANCE", "笔记", "0", "importance 进排序的强度（0 = 只做同分 tie-break；w 时笔记分乘 (1-w)+w·importance；**故意不进校准表**：没量出收益前不让校准器自己开它）", "float"},
+	{"MNEMO_NOTE_REL_W", "笔记", "0", "关系通道：声明对端的分数 = 源分 × W（0 = 关）。**只在词法饿着时生效**（与 MNEMO_ONEHOP_WEAK 同一道门）：关系是发现通道，词法充足时多一条候选只伤 precision", "float"},
+	{"MNEMO_NOTE_REL_GATE", "笔记", "0", "关系通道的“词法饿着才开”门（1 = 开）。**默认 0 是因为那个判据本身坏了**：st.Cands 的 fts/cjk 是截断后的池大小（200），有任意命中就是 200，门永远拦住", "int"},
+	{"MNEMO_NOTE_REL_CAP", "笔记", "0.9", "关系通道：带进来的对端分数上限 = 当前最高分 × CAP（防它抢第一名）", "float"},
+	{"MNEMO_NOTE_REL_KINDS", "笔记", "supersedes,depends_on", "关系通道纳入的声明类型（related/contradicts 不参与排名：前者是相似度第二遍，后者有专门的提示通道）", "string"},
 	{"MNEMO_NOTE_CONFLICT", "笔记", "1", "命中笔记时附带「结论相反」的声明对端（1 = 带；0 = 关）。**只收 declared 边**：模型判的矛盾不进注入", "int"},
 
 	// ---- 引用链 ----

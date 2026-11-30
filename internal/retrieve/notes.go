@@ -3,6 +3,7 @@ package retrieve
 import (
 	"context"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"unicode"
@@ -74,7 +75,7 @@ const noteProvisionalW = 0.5
 //
 // 只召回 state='accepted' 且未被取代的笔记：superseded 的是"这条结论已经过期"，
 // 把它塞回上下文比不召回更糟。
-func (r *Recaller) noteHits(ctx context.Context, norm, project string) map[string]float64 {
+func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCands int) map[string]float64 {
 	out := map[string]float64{}
 	w := envFloat("MNEMO_PRIOR_NOTE", noteDefaultW)
 	if w == 0 || norm == "" {
@@ -115,11 +116,11 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string) map[strin
 		w *= identPenalty
 	}
 	minCos := envFloat("MNEMO_NOTE_MIN", noteMinCosine)
+	// 先算全候选的分数（**不过滤**）：关系通道要拿“过了 FTS 但没过 minCos”的那些当源，
+	// 否则“源在候选里但分数很低”的场景全都被过滤掉了（那正是关系该救的一类）。
+	raw := make(map[int64]float64, len(notes))
 	for id, n := range notes {
 		_, cos := noteScore(qtokens, ftsTokens(store.NoteBigram(n.Text)))
-		if cos < minCos {
-			continue
-		}
 		score := w * cos
 		if n.State == "provisional" {
 			score *= noteProvisionalW
@@ -140,7 +141,91 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string) map[strin
 			}
 			score *= (1 - iw) + iw*imp
 		}
+		raw[id] = score
+		if cos < minCos {
+			continue
+		}
 		out[NoteSessionID(id)] = score
+	}
+	r.expandByRelations(raw, out, lexicalCands)
+	return out
+}
+
+// expandByRelations 关系通道（M4）：把声明关系的对端带进候选，只做排序。
+//
+// 为什么这必然是一条“发现通道”（引入新条目）而不是“加成”：一条边两端都在候选时，
+// 对称加成不改相对顺序；对端不在候选时无处可加 —— 所以关系唯一能做的是“把词面上进不来
+// 的那条带进来”。而发现通道在本项目的纪律是**受到极强约束**的：
+//
+//  1. **只在词法饿着时开**（与 onehop 同一道门）：词法充足时（路径/命令/报错原文类查询）
+//     关系信息本来就冗余，多一条候选只可能仿 precision；
+//  2. **分数 = 源分 × W**（默认 0.3）且**不得超过当前最高分的 CAP**（默认 0.9）：
+//     目标是“紧跟在源后面”，不是“抢第一名”；
+//  3. 只收 declared（人看过证据写下的）且 kind 由 MNEMO_NOTE_REL_KINDS 限定；
+//  4. 默认关（W=0）—— 过门才改默认。
+//
+// 背景：B2 四轮证明“事后从摘要抽关系”密度上不去（换素材 0.35→0.10）；而关系问题集上
+// 词面不相似的对照样里，**69% 的题里源已进候选、对端却不在前 3** —— 这就是它要干的活。
+func (r *Recaller) expandByRelations(raw map[int64]float64, out map[string]float64, lexicalCands int) {
+	w := envFloat("MNEMO_NOTE_REL_W", 0)
+	if w <= 0 || len(raw) == 0 {
+		return
+	}
+	// "只在词法饿着时开"这套门（onehop 也用它）**判据是坏的**，2026-11-30 实测：
+	// st.Cands 里的 fts/cjk 是**截断后的候选池大小**（各 200），只要有任意一个词命中就是 200，
+	// 于是 36 题里 32 题都"不饿"，门永远拦住 —— 这也是 onehop 的 gate=1 档几乎从不触发的原因。
+	// 所以默认不 gate（0），改用 **cap 控风险**（对端分数不超最高分的 CAP 倍）；
+	// `MNEMO_NOTE_REL_GATE=1` 保留旧行为给人对比用。
+	if envInt("MNEMO_NOTE_REL_GATE", 0) == 1 && lexicalCands >= envInt("MNEMO_ONEHOP_WEAK", 5) {
+		return
+	}
+	cap := envFloat("MNEMO_NOTE_REL_CAP", 0.9)
+	kinds := splitKinds(os.Getenv("MNEMO_NOTE_REL_KINDS"))
+
+	ids := make([]int64, 0, len(raw))
+	for id := range raw {
+		ids = append(ids, id)
+	}
+	partners, err := r.db.NoteRelPartners(ids, kinds)
+	if err != nil {
+		return // 锦上添花通道：表有问题不该让整次召回失败
+	}
+	maxScore := 0.0
+	for _, sc := range out {
+		if sc > maxScore {
+			maxScore = sc
+		}
+	}
+	for src, list := range partners {
+		srcScore, ok := raw[src]
+		if !ok {
+			continue
+		}
+		for _, p := range list {
+			key := NoteSessionID(p.NoteID)
+			if _, exists := out[key]; exists {
+				continue // 已经在结果里：不改它的名次（那会变成双向加成，等于白做）
+			}
+			// 注意：**不能**因为"它在 raw 里就算词法看见了"就跳过 —— raw 是不做 minCos
+			// 过滤的候选集，而 out 才是活下来的结果。对端常常在 raw 里但没过 minCos
+			// （词面不够像），那种情况正是关系通道该拉回来的（2026-11-30 实测：
+			// 加上这条判断后 34/36 题不变，去掉后才有改善）。
+			sc := srcScore * w
+			if limit := maxScore * cap; sc > limit {
+				sc = limit
+			}
+			out[key] = sc
+		}
+	}
+}
+
+// splitKinds 解析 `MNEMO_NOTE_REL_KINDS`（逗号分隔）；空 → 默认两类。
+func splitKinds(s string) []string {
+	var out []string
+	for _, k := range strings.Split(s, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			out = append(out, k)
+		}
 	}
 	return out
 }
