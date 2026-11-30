@@ -27,3 +27,4 @@ feedback.jsonl
 
 # 评测排除名单：含真实会话 id（本机产物）。格式见 bench/golden/README.md
 bench/golden/exclude-sessions.txt
+__pycache__/
