@@ -100,7 +100,11 @@ func (r *Recaller) SearchWith(ctx context.Context, query string, mode Mode, opt 
 		res.EstTokens = estTokens(res.Bytes)
 		return res, nil
 	}
-	res.Text = render(hits, mode, b)
+	// 与 RenderWith 同一道 weak 闸门（两处渲染口径必须一致，否则 MCP/CLI 与深挖重排会给出不同结论）。
+	res.Text = render(dropWeakFor(mode, hits), mode, b)
+	if res.Text == NoHitText {
+		res.NoHits = true
+	}
 	res.Bytes = len(res.Text)
 	res.EstTokens = estTokens(res.Bytes)
 	if !opt.NoLog {
@@ -122,11 +126,46 @@ func RenderWith(mode Mode, hits []Hit, st Stats) Result {
 		res.EstTokens = estTokens(res.Bytes)
 		return res
 	}
-	res.Text = render(hits, mode, BudgetFor(mode))
+	res.Text = render(dropWeakFor(mode, hits), mode, BudgetFor(mode))
+	if res.Text == NoHitText {
+		// 全是兜底轮命中、被注入闸门挡掉 → 等价于"没有相关记忆"，别让调用方以为有内容。
+		res.NoHits = true
+	}
 	res.Bytes = len(res.Text)
 	res.EstTokens = estTokens(res.Bytes)
 	return res
 }
+
+// dropWeakFor 自动注入类 mode 丢掉 weak 命中（只有 OR 兜底轮支撑的那些）。
+//
+// 为什么在渲染层做而不是在召回层：`recall` 的结构化输出要保留它们（调用方/评测自己要判断），
+// 但**自动进上下文的那些 mode** 不该拿"相关但没答案"的会话去占预算、误导措辞。
+// 实测依据：外部集 25 条弃答题，兜底让 22 条产生命中，而这些命中都是"话题在、答案不在"；
+// 词面信号分不开（正例顶端分数 p50 0.0148 vs 弃答 0.0144）。MNEMO_WEAK_INJECT=1 可放开（只作观测）。
+func dropWeakFor(mode Mode, hits []Hit) []Hit {
+	if weakInjectOn() {
+		return hits
+	}
+	switch mode {
+	case ModeContext, ModeInject, ModeFix, ModeOrient:
+	default:
+		return hits
+	}
+	out := make([]Hit, 0, len(hits))
+	for _, h := range hits {
+		if h.Weak {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
+}
+
+// weakInjectOn 是否允许 weak 命中进自动注入类 mode（默认关）。
+func weakInjectOn() bool { return envInt("MNEMO_WEAK_INJECT", 0) == 1 }
+
+// WeakInjectOn 给 cmd 层用（注入命令的 keepForInject 与渲染层要同一口径）。
+func WeakInjectOn() bool { return weakInjectOn() }
 
 // logQuery 落 query_log（可解释性与离线分析的原料）。失败不影响召回。
 //
@@ -170,6 +209,9 @@ func estTokens(bytes int) int { return (bytes + 3) / 4 }
 
 // render 按 mode 出文本，并在超预算时从尾部裁（永远保留 top1）。
 func render(hits []Hit, mode Mode, b Budget) string {
+	if len(hits) == 0 {
+		return NoHitText
+	}
 	// 早停：top1 分数是第二名的 2 倍以上，就只给 1 条全文
 	earlyStop := len(hits) == 1 || (len(hits) > 1 && hits[0].Score > 2*hits[1].Score)
 	limit := len(hits)

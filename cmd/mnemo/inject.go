@@ -328,6 +328,12 @@ func keepForInject(h retrieve.Hit, englishQuery bool, minScore float64, lexicalO
 	if h.Tail {
 		return false
 	}
+	// weak = 只有 OR 兜底轮支撑的命中（见 retrieve.Hit.Weak）。注入宁缺毋滥：
+	// 兜底能让"话题在、答案不在"的会话进候选，把它拼进上下文只是费 token 且容易误导。
+	// 需要观测兜底效果时用 MNEMO_WEAK_INJECT=1 放开。
+	if h.Weak && !retrieve.WeakInjectOn() {
+		return false
+	}
 	if h.Score < minScore {
 		return false
 	}

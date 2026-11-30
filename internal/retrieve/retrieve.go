@@ -86,6 +86,13 @@ type Hit struct {
 	// Tail 表示这是"附在末尾的参考"（目前只有外部文档命中）：它**不占排名名额**，
 	// 只在渲染时跟在真实命中之后。见 retrieve/docs.go 的 docMode。
 	Tail bool `json:"tail,omitempty"`
+	// Weak 表示这条命中的**唯一来源是 OR 兜底轮**（逐词 OR + 覆盖闸门），没有任何精确路/
+	// 语义路/笔记/页/卡/文档支撑。语义 =「相关但没把握」，不是「不相关」。
+	// 用途：自动注入类 mode（context/inject/fix/orient）默认跳过它 —— 兜底轮能把英文长问的
+	// 候选从 0 抬起来（外部集 LongMemEval-S hit@1 0→21/60），但弃答假阳性也从 1/25 涨到 22/25，
+	// 而这 22 条全是"话题在、答案不在"的真实会话，词法层分不开（见 docs/方法-评测与调参.md §三）。
+	// `recall` 照常返回并标 weak，让调用方自己决定。
+	Weak bool `json:"weak,omitempty"`
 	// Conflicts 这条笔记**声明为结论相反**的对端（v15，只收 declared 边）。
 	// 它不是候选、不参与排名，只在渲染时跟一行提醒（“别把两条矛盾结论一起当依据”）。
 	Conflicts []ConflictRef `json:"conflicts,omitempty"`
@@ -174,6 +181,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	//    （实测 en-80 hit@1 40→2、en-holdout 29→1）→ 因此兜底轮带折扣权重 MNEMO_OR_W（默认 0.3）。
 	var orLanes []lane
 	var orResults [][]int64
+	weakIDs := map[int64]bool{}
 	if lexicalRows(results) == 0 && orFallbackOK(norm) {
 		orLanes = buildLanes(norm, bigram, true, opt.ExcludeSince)
 		var orErrs []error
@@ -206,6 +214,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	for range orResults {
 		weights = append(weights, orW)
 	}
+	orStart := len(results) // 兜底轮在 results 里的起始下标（标记 weak 用）
 	lanes = append(lanes, orLanes...)
 	results = append(results, orResults...)
 	// 三路全错才算失败；单路错降级继续（doctor 通过 query_log 观察）
@@ -237,9 +246,16 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		if i < len(weights) {
 			w = weights[i]
 		}
+		isOR := orStart < len(results) && i >= orStart
 		for rank, id := range list {
 			scores[id] += w / (k + float64(rank+1))
 			lanesOf[id] = append(lanesOf[id], lanes[i].name)
+			// 只有兜底轮命中 → 候选够宽但没把握；自动注入类 mode 会跳过（见 Hit.Weak）。
+			// 只标**新开的英文分支**：中文长句兜底是上线就有的行为，标成 weak 等于改掉
+			// 现有用户的注入结果 —— 那不是这次改动的目标，也过不了「八套 + inject 不变」的判据。
+			if isOR && !longCJKQuery(norm) {
+				weakIDs[id] = true
+			}
 		}
 	}
 	// Doc2Query 路 + 双语锚点路：都必须在「没有事件候选就早退」之前跑，
@@ -278,30 +294,6 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	if !vectorFallbackGate() || len(ids) < envInt("MNEMO_VECTOR_WEAK", 20) {
 		vecBonus = r.vectorHitsPrefetched(ctx, query, opt, vecPre)
 	}
-	// OR 兜底：AND 全空、且语义/笔记/页/卡/文档/合成这一圈**也全空**时，退回逐词 OR 再试一次。
-	// 位置在这里（而不是词法轮之后）是踩过坑的：OR 轮的命中集极大，若与精确/语义通道同场竞争，
-	// RRF 会把唯一一条精确命中挤到第 2 名 —— 实测 en-80 hit@1 40→2、en-holdout 29→1。
-	// 兜底只在真空里填，非空查询一位不变。
-	if len(ids) == 0 && len(synth) == 0 && len(vecBonus) == 0 && len(noteBonus) == 0 &&
-		len(pageBonus) == 0 && len(cardBonus) == 0 && len(docBonus) == 0 && orFallbackOK(norm) {
-		orLanes := buildLanes(norm, bigram, true, opt.ExcludeSince)
-		orResults, orErrs := r.runLanes(ctx, orLanes, opt.ExcludeSince)
-		for i, ln := range orLanes {
-			if orErrs[i] != nil || !ln.ok || ln.arg == "" {
-				continue
-			}
-			st.Cands[ln.name] += len(orResults[i])
-			for rank, id := range orResults[i] {
-				scores[id] += 1.0 / (k + float64(rank+1))
-				lanesOf[id] = append(lanesOf[id], ln.name)
-			}
-		}
-		ids = ids[:0]
-		for id := range scores {
-			ids = append(ids, id)
-		}
-	}
-
 	if len(ids) == 0 && len(synth) == 0 &&
 		len(vecBonus) == 0 && len(noteBonus) == 0 && len(pageBonus) == 0 &&
 		len(cardBonus) == 0 && len(docBonus) == 0 {
@@ -339,11 +331,18 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 			groups[sid] = g
 		}
 		g.n++
+		// 兜底轮来的事件不算强证据：整条会话只有它命中时，这条命中就是 weak。
+		if weakIDs[id] {
+			g.orN++
+		} else {
+			g.strong = true
+		}
 		for _, l := range lanesOf[id] {
 			g.lanes[l] = struct{}{}
 		}
 		if _, ok := titles[sid]; ok {
 			g.titleHit = true
+			g.strong = true
 		}
 		g.top = append(g.top, scores[id]+pr.eventBonus(norm, meta[id]))
 		// 代表事件 = 该会话里分数最高的那条（展示/注入/可读化都基于它）。
@@ -396,6 +395,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 				groups[sid] = g
 			}
 			g.lanes[ch.name] = struct{}{}
+			g.strong = true // 语义/笔记/页/卡/文档支撑 → 不是兜底真空里的孤立命中
 			g.top = append(g.top, bonus)
 		}
 	}
@@ -455,6 +455,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 				}
 				oneHopAdd[sid] = b * w
 				g.lanes["onehop"] = struct{}{}
+				g.strong = true
 			}
 			if len(oneHopAdd) > 0 {
 				st.Cands["onehop"] = len(oneHopAdd)
@@ -517,6 +518,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		g := groups[hits[i].SessionID]
 		hits[i].Score = g.sum(prs, topN) + oneHopAdd[hits[i].SessionID]
 		hits[i].Matches = g.n
+		hits[i].Weak = g.weak()
 		for l := range g.lanes {
 			hits[i].Lanes = append(hits[i].Lanes, l)
 		}
@@ -552,7 +554,14 @@ type sessionAgg struct {
 	bestTS    int64 // 代表事件的时间（近因先验用）
 	lanes     map[string]struct{}
 	titleHit  bool
+	// strong 这条会话有兜底轮以外的证据（精确路/语义路/笔记/页/卡/文档/标题）；
+	// orN 兜底轮贡献了几个事件。两者合起来判 weak，见 hit.Weak。
+	strong bool
+	orN    int
 }
+
+// weak 只有兜底轮命中、且没有任何更强的证据支撑。
+func (g *sessionAgg) weak() bool { return g.orN > 0 && !g.strong }
 
 // sessionPriors 会话级先验的权重（每次召回读一次环境变量：
 // 以前是在 sum() 里读 env + getenv，排序比较里每次都要读一遍，纯浪费）。
@@ -1437,7 +1446,7 @@ func orFallbackOK(norm string) bool {
 	if longCJKQuery(norm) {
 		return true
 	}
-	if envInt("MNEMO_OR_FALLBACK_EN", 0) == 0 {
+	if envInt("MNEMO_OR_FALLBACK_EN", 1) == 0 {
 		return false
 	}
 	if strings.ContainsAny(norm, "/\\_=()$[]{}<>|;") {

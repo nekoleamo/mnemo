@@ -846,14 +846,21 @@ func TestOrFallbackGate(t *testing.T) {
 	}
 }
 
-// TestOrFallbackDefaultOff 英文分支默认是关的（中文长句兜底照旧开）。
-func TestOrFallbackDefaultOff(t *testing.T) {
+// TestOrFallbackDefaultOn 英文分支默认开（命中会标 weak、不进自动注入）；关掉仍回到「仅长中文兜底」。
+func TestOrFallbackDefaultOn(t *testing.T) {
 	t.Setenv("MNEMO_OR_FALLBACK_EN", "")
-	if orFallbackOK(store.Normalize("What degree did I graduate with?")) {
-		t.Fatal("英文兜底应默认关")
+	if !orFallbackOK(store.Normalize("What degree did I graduate with?")) {
+		t.Fatal("英文长问兜底应默认开")
 	}
 	if !orFallbackOK(store.Normalize("沙箱里跑构建脚本总失败因为权限不够啊")) {
 		t.Fatal("中文长句兜底不应受影响")
+	}
+	t.Setenv("MNEMO_OR_FALLBACK_EN", "0")
+	if orFallbackOK(store.Normalize("What degree did I graduate with?")) {
+		t.Fatal("关掉后英文不该兜底")
+	}
+	if !orFallbackOK(store.Normalize("沙箱里跑构建脚本总失败因为权限不够啊")) {
+		t.Fatal("关掉后中文长句仍应兜底（上线就有，不能变）")
 	}
 }
 
@@ -918,5 +925,58 @@ func TestCoverageFilter(t *testing.T) {
 	}
 	if total != 0 {
 		t.Fatalf("覆盖不足时应全剔空: %+v", got)
+	}
+}
+
+// TestWeakFallbackNotInjected 只有兜底轮支撑的命中标 weak，且自动注入类 mode 不给它渲染。
+func TestWeakFallbackNotInjected(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count) VALUES ('w1','pi','pi','/tmp/p',20,'会话w1',1)`); err != nil {
+		t.Fatal(err)
+	}
+	// AND 查不到（没有 eat/today），但实词覆盖 quokka/zoo = 2/4 ≥ 0.5 → OR 兜底能命中
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: "w1", TurnIdx: 1, TS: 20, Role: "assistant", Kind: "turn", Text: "quokka ate pumpkin seeds at the zoo"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(db)
+	q := "What did the quokka eat at the zoo today"
+	hits, _, err := r.Recall(context.Background(), q, Options{Limit: 5, Snippet: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *Hit
+	for i := range hits {
+		if hits[i].SessionID == "w1" {
+			got = &hits[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("兜底应召回 w1: %+v", hits)
+	}
+	if !got.Weak {
+		t.Fatalf("只有兜底轮支撑的命中应标 weak: %+v", *got)
+	}
+	// 自动注入类 mode：weak 被挡掉 → 等价无命中
+	res, err := r.SearchWith(context.Background(), q, ModeContext, Options{NoLog: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.NoHits || res.Text != NoHitText {
+		t.Fatalf("weak 命中不该进 context 渲染: %q %+v", res.Text, res.Hits)
+	}
+	// recall 结构化输出仍保留它（调用方自己判断）
+	if len(res.Hits) == 0 {
+		t.Fatal("Recall 的 Hits 不该被过滤掉")
+	}
+	// 显式放开后回到旧口径
+	t.Setenv("MNEMO_WEAK_INJECT", "1")
+	res2, err := r.SearchWith(context.Background(), q, ModeContext, Options{NoLog: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Text == NoHitText {
+		t.Fatal("MNEMO_WEAK_INJECT=1 时应渲染 weak")
 	}
 }

@@ -83,10 +83,11 @@ var weights = []WeightSpec{
 	{"MNEMO_LANE_TRGM", "融合", "1", "子串路开关（0 = 只做消融用；删掉它会掉 23 条 needles @1，见 bench-tuning §46）", "int"},
 	{"MNEMO_PER_SESSION_TOP", "融合", "1", "每个会话贡献几条分数（1 = 只算最高那条）", "int"},
 	{"MNEMO_TIE_RECENCY", "融合", "0", "同分时按时间倒序（实测有害，默认关）", "int"},
-	{"MNEMO_OR_FALLBACK_EN", "融合", "0", "英文长问的 OR 兜底（默认关：开了 LongMemEval-S 上 hit@1 0→18/60，但弃答假阳性 1/25→22/25，越过基座门禁）", "int"},
+	{"MNEMO_OR_FALLBACK_EN", "融合", "1", "英文长问的 OR 兜底（召回层：LongMemEval-S hit@1 0→21/60；兜底命中标 weak，自动注入类 mode 默认跳过，注入口径与关掉时一致）", "int"},
 	{"MNEMO_OR_MIN_WORDS", "融合", "4", "兜底要求的最少词数（低于它按精确查询处理，避免 error code 这类两词查询兜底）", "int"},
 	{"MNEMO_OR_COVER_GATE", "融合", "1", "英文兜底的会话级实词覆盖闸门（精度：hit@1 2→21/60；关掉只作消融。它治不了弃答）", "int"},
 	{"MNEMO_OR_COVER_MIN", "融合", "0.5", "覆盖闸门要求的实词比例（0.5 时 hit@1 21/60、MRR 0.43；0.4 略宽 18/60，0.6 起 hit@8 开始掉）", "float"},
+	{"MNEMO_WEAK_INJECT", "注入", "0", "允许 weak 命中（只有 OR 兜底轮支撑）进自动注入类 mode；默认关，开了弃答注入率回到 88%", "int"},
 	{"MNEMO_OR_W", "融合", "0.3", "OR 兜底轮的权重（等权时 200 条兜底候选会挤掉唯一一条精确命中：en-80 hit@1 40→2）", "float"},
 
 	// ---- 先验 ----
