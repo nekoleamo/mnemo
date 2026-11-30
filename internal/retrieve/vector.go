@@ -81,9 +81,47 @@ func (r *Recaller) vectorEligible(norm, raw string) bool {
 		return true
 	}
 	if skip, _ := rank.SkipDeep(raw); skip {
+		// 英文长问的软放行（`MNEMO_VECTOR_GATE_EN`，默认 1）。
+		//
+		// 形状门是必要的：关掉它 needles-950 直接从 635 掉到 322、假阳性 0→47 ——
+		// 精确查询要的是逐字命中，向量只会把"语义相近"的邻近会话顶上来。
+		// 但它对英文描述型长问过严：本机 en-holdout 里 5 条 gold 完全进不了候选池，
+		// 查询恰好带 `ECONNREFUSED` / `settings.json` 这类标识符。这类"带标识符的描述句"
+		// 允许走向量、但把权重打折（`MNEMO_VECTOR_GATE_EN_W`），两头都不得罪。
+		// 关掉整道门（`MNEMO_VECTOR_GATE=0`）能拿到同样的英文增益，代价是精确集崩塌。
+		if vectorSoftGate(norm, raw) {
+			return true
+		}
 		return false
 	}
 	return r.synthEligible(norm)
+}
+
+// vectorSoftGate 是否是"形状门本会挡掉、但按英文长问软放行"的查询（用于打折）。
+func vectorSoftGate(norm, raw string) bool {
+	if envInt("MNEMO_VECTOR_GATE", 1) != 1 {
+		return false
+	}
+	if skip, _ := rank.SkipDeep(raw); !skip {
+		return false
+	}
+	if envInt("MNEMO_VECTOR_GATE_EN", 1) != 1 || !store.IsEnglishQuery(norm) {
+		return false
+	}
+	words := strings.Fields(norm)
+	if len(words) < envInt("MNEMO_VECTOR_GATE_EN_WORDS", 6) {
+		return false
+	}
+	// 光看词数不够：错误消息也是"英文多词"（`ERROR: cannot find module 'yaml' at line 42`）。
+	// 再要 ≥2 个虚词 —— 自然语言几乎必然带 I/my/did/when/to/the，错误消息与代码串通常没有。
+	// 这条是单测逼出来的（vectorgate_test 的契约：精确标识符型查询不该走向量路）。
+	stop := 0
+	for _, w := range words {
+		if orStopwords[trimStopPunct(w)] {
+			stop++
+		}
+	}
+	return stop >= envInt("MNEMO_VECTOR_GATE_EN_STOP", 2)
 }
 
 // vectorFallbackGate 只在词法候选很少时才走向量路（默认关：主链路本来就是"能不走就不走"）。
@@ -185,6 +223,10 @@ func (r *Recaller) vectorHitsPrefetched(ctx context.Context, query string, opt O
 	// LongMemEval-S（pro 24 题 20/21/23 → 20/21/23）、`bench inject`（40/58）**全部一位不变**。
 	if store.IsEnglishQuery(store.Normalize(query)) {
 		w *= envFloat("MNEMO_VECTOR_EN_BOOST", 1.45)
+	}
+	// 软放行进来的（形状门本会挡掉）打折：它们是"带标识符的描述句"，语义信号有用但不如纯描述句可靠。
+	if vectorSoftGate(store.Normalize(query), query) {
+		w *= envFloat("MNEMO_VECTOR_GATE_EN_W", 0.6)
 	}
 	if w == 0 {
 		return out
@@ -342,4 +384,15 @@ func (r *Recaller) tier() string {
 		r.tierCache = strings.ToLower(strings.TrimSpace(v))
 	})
 	return r.tierCache
+}
+
+// trimStopPunct 去掉词首尾的标点（停用词判定用；写成函数是为了避开 raw string 里的引号地狱）。
+func trimStopPunct(w string) string {
+	return strings.TrimFunc(w, func(r rune) bool {
+		switch r {
+		case '.', ',', ':', ';', '!', '?', 0x27, '"', '(', ')', '[', ']', '-':
+			return true
+		}
+		return false
+	})
 }
