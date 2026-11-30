@@ -182,13 +182,15 @@ Codex CLI 的 TOML，改前备份 `.mnemo.bak`）。
 
 ### 升级与回滚
 
-换掉二进制就行，库由二进制自己升（`PRAGMA user_version` 迁移链，一版一段增量 SQL）：
+换掉二进制就行，库由二进制自己升（`PRAGMA user_version` 只表示“这份库对齐到哪一版”，结构靠幂等加列 + 补建缺对象对齐）：
 
 - **要改库时先自动快照**：`<库目录>/.backups/mnemo-pre-v<旧版本>-<时间>.db`（保留最近 2 份，
   `VACUUM INTO` 一致快照）；快照失败就不迁移 —— 回滚 = 停进程，把快照拷回原位。
 - **库比代码新时什么都不做**：临时跑一次旧二进制，不会被打回旧 schema，也不会掉表。
-- **迁移只做增量**：不 drop、不重建，你自建的表和数据不受影响（`internal/store/migrate_release_test.go`
-  拿 `v0.1.0-rc2` 的建库脚本造真实老库，升到最新版后与空库逐一对齐）。
+- **只保证兼容上一版库**：升级测试拿上一个版本的 `schema.sql` 当起点（`internal/store/testdata/schema_v14_release.sql`），
+  升到最新版后**列集合与对象集合都与空库逐一对齐**。更老的库先用旧二进制升一次。
+- **对齐只补不删**：加列用 `ADD COLUMN`、缺的表/索引/触发器按 `schema.sql` 补建；
+  不 drop、不重建，你自建的表和数据不受影响。
 - 实在不想让它动库：`MNEMO_NO_PREBACKUP=1` 只跳过快照（不推荐），或者先 `mnemo db backup`。
 
 其余运维动作（备份、裁剪、压缩、跨机同步、图形界面、排障）见 [docs/教程.md](docs/教程.md) §12~§13。
@@ -249,8 +251,8 @@ MCP 单工具 / inject 一小段文本
 ```bash
 go test ./...                # 全包全绿（全量约 60 s）
 go vet ./... && staticcheck ./... && gofmt -l .
-bash scripts/package.sh v0.1.0       # 五平台 tar.gz + Windows zip + SHA256SUMS → dist/（超 20 MB 会 fail）
-bash scripts/gen-packaging.sh v0.1.0 # 渲染 brew formula / scoop 清单
+bash scripts/package.sh v0.2.0       # 五平台 tar.gz + Windows zip + SHA256SUMS → dist/（超 20 MB 会 fail）
+bash scripts/gen-packaging.sh v0.2.0 # 渲染 brew formula / scoop 清单
 ```
 
 **约定**：
