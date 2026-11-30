@@ -210,9 +210,13 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		}
 		weights[i] = 1.0
 	}
-	// 兜底轮的 lane 接在正路之后，权重单独给（见上方注释）
+	// 兜底轮的 lane 接在正路之后，权重单独给（见上方注释）。
+	// 按总预算摊到各路：兜底轮的 lane 数会变（现在 5 路：fts/cjk/trgm + 两个会话聚合路），
+	// 每路都给 orW 会让"5 路全中"的 weak 会话拿到 5×orW，实测能反超 synth 命中
+	// （en-80 hit@1 37→36）。摊薄后一个会话最多拿 orW，与原来的量纲对齐。
+	orPerLane := orW / float64(len(orResults)+1)
 	for range orResults {
-		weights = append(weights, orW)
+		weights = append(weights, orPerLane)
 	}
 	orStart := len(results) // 兜底轮在 results 里的起始下标（标记 weak 用）
 	lanes = append(lanes, orLanes...)
@@ -843,6 +847,9 @@ type lane struct {
 	sql  string
 	arg  string
 	ok   bool
+	// limit 每路候选条数（0 = candLimit）。OR 兜底轮要更深：它没有 bm25 排序，
+	// LIMIT 200 等于"随机截断"，实测 gold 会整条掉在候选之外（20 条漏召里 19 条连 top30 都没有）。
+	limit int
 	// args 构造这条 lane 的绑定参数（nil = 默认 arg/limit/[excludeSince]）。
 	// 只有子串路需要它：它要额外绑"精确校验"的原始短语（见 trgmCandidateSQL）。
 	args func(match string, limit int, excludeSince int64) []any
@@ -887,12 +894,29 @@ func buildLanes(norm, bigram string, or bool, excludeSince int64) []lane {
 		_ = trgmParts // 子串路的查询形态换成了"三元组 AND + instr"，见 trgmAndQuery
 		trgmMatch, trgmExact := trgmAndQuery(norm, true)
 
-		return []lane{
+		// OR 兜底轮的候选要更深、还要有"每会话命中词数"这一路：
+		// 这一轮不做 bm25 排序，LIMIT 小 = 随机截断（实测 19/20 条漏召的 gold 连 top30 都没进）；
+		// 而 fts_cnt/trgm_cnt 是按「该会话命中多少条」排的，天然近似"覆盖度"，正好对上这一轮的判据。
+		deep := envInt("MNEMO_OR_CAND", 800)
+		orLanes := []lane{
 			mkLane("fts", laneSQL("events_fts", false, excludeSince), orJoin(ftsParts, " OR "), len(ftsParts) > 0),
 			mkLane("cjk", laneSQL("events_cjk", false, excludeSince), orJoin(cjkParts, " OR "), len(cjkParts) > 0),
 			mkTrgm(trgmCandidateSQL(len(trgmExact), true), trgmMatch,
 				trgmOnFor(norm) && len(trgmExact) > 0, trgmExact),
 		}
+		// 会话聚合路按「该会话命中多少条」排序，天生对上这一轮的覆盖度判据；但它要 GROUP BY
+		// 整个命中集，在 80k 事件的真库上代价高（实测 p50 400ms），只有靠开关留着。
+		if envInt("MNEMO_OR_CNT", 0) == 1 {
+			orLanes = append(orLanes,
+				mkLane("fts_cnt", countLaneSQL("events_fts", excludeSince), orJoin(ftsParts, " OR "), len(ftsParts) > 0),
+				mkTrgmCount(trgmCountSQL(len(trgmExact), true), trgmMatch,
+					trgmOnFor(norm) && len(trgmExact) > 0, trgmExact),
+			)
+		}
+		for i := range orLanes {
+			orLanes[i].limit = deep
+		}
+		return orLanes
 	}
 	// 排序只在 AND 轮做：AND 已经把候选压窄，bm25 排序很便宜；
 	// OR 轮是召回兜底，命中集极大（实测 `"把" OR "agent" OR …` 排序要 100ms），排序收益为零。
@@ -1044,7 +1068,11 @@ func (r *Recaller) runLanes(ctx context.Context, lanes []lane, excludeSince int6
 		wg.Add(1)
 		go func(i int, one lane) {
 			defer wg.Done()
-			args := laneArgs(one, candLimit, excludeSince)
+			lim := one.limit
+			if lim <= 0 {
+				lim = candLimit
+			}
+			args := laneArgs(one, lim, excludeSince)
 			rows, err := r.db.R().QueryContext(ctx, one.sql, args...)
 			if err != nil {
 				errs[i] = err

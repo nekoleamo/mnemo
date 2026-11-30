@@ -85,6 +85,8 @@ var weights = []WeightSpec{
 	{"MNEMO_TIE_RECENCY", "融合", "0", "同分时按时间倒序（实测有害，默认关）", "int"},
 	{"MNEMO_OR_FALLBACK_EN", "融合", "1", "英文长问的 OR 兜底（召回层：LongMemEval-S hit@1 0→21/60；兜底命中标 weak，自动注入类 mode 默认跳过，注入口径与关掉时一致）", "int"},
 	{"MNEMO_OR_MIN_WORDS", "融合", "4", "兜底要求的最少词数（低于它按精确查询处理，避免 error code 这类两词查询兜底）", "int"},
+	{"MNEMO_OR_CNT", "融合", "0", "OR 兜底轮的两条会话聚合路：多 2 条 hit@1，但真库 s50 要 +365ms（GROUP BY 全命中集）→ 默认关", "int"},
+	{"MNEMO_OR_CAND", "融合", "800", "OR 兜底轮每路候选深度（这一轮不做 bm25 排序，200 等于随机截断：19/20 条漏召的 gold 连 top30 都没进）", "int"},
 	{"MNEMO_OR_COVER_GATE", "融合", "1", "英文兜底的会话级实词覆盖闸门（精度：hit@1 2→21/60；关掉只作消融。它治不了弃答）", "int"},
 	{"MNEMO_OR_COVER_MIN", "融合", "0.5", "覆盖闸门要求的实词比例（0.5 时 hit@1 21/60、MRR 0.43；0.4 略宽 18/60，0.6 起 hit@8 开始掉）", "float"},
 	{"MNEMO_COV_RERANK_WEAK_ONLY", "融合", "1", "名次重排只在第一名是 weak（仅兜底轮支撑）时生效；关掉会伤本机英文集 en-80 hit@1 37→34", "int"},
