@@ -110,11 +110,19 @@ func noteRelsCmd() *cobra.Command {
 		dbPath string
 		asJSON bool
 		stats  bool
+		cands  bool
+		limit  int
+		minJac float64
+		maxJac float64
 	)
 	c := &cobra.Command{
 		Use:   "rels [id]",
-		Short: "看一条笔记的声明关系与候选目标；--stats 看覆盖率（过门口径）",
+		Short: "看一条笔记的声明关系与候选目标；--stats 看覆盖率、--cands 列全库候选对",
 		Long: `不带 id 且 --stats：声明边覆盖率（方案 §4.5 的门：覆盖 ≥15% accepted 笔记、证据缺失必须为 0）。
+
+不带 id 且 --cands：列出“相似度在 0.08~0.3、尚未声明关系”的笔记对（M4 的前置工具）。
+这是攒声明边唯一不动用模型的路：人看这几十对，确实有关系的才写一条。
+为什么区间是这么定的：>0.3 是“重复/改写”（走 note dedupe），<0.08 人自己也看不出关系。
 
 覆盖率是"关系当一等公民"这个方向最直接的体检指标：如果两周后它还是个位数，
 结论就不是"抽取算法不行"，而是"连写时都没人愿意声明关系"。`,
@@ -126,6 +134,27 @@ func noteRelsCmd() *cobra.Command {
 			}
 			defer db.Close()
 			out := cmd.OutOrStdout()
+
+			if cands {
+				pairs, err := db.NoteRelPairCandidates(minJac, maxJac, limit)
+				if err != nil {
+					return err
+				}
+				if asJSON {
+					return json.NewEncoder(out).Encode(pairs)
+				}
+				if len(pairs) == 0 {
+					fmt.Fprintf(out, "没有候选对（%.2f ≤ 相似度 ≤ %.2f 且未声明）\n", minJac, maxJac)
+					return nil
+				}
+				fmt.Fprintf(out, "候选对 %d 组（人判定，确有关系的才写；相似度 >0.3 属“重复”，用 note dedupe）\n\n", len(pairs))
+				for i, p := range pairs {
+					fmt.Fprintf(out, "%2d. %.3f  #%d ↔ #%d  %s\n", i+1, p.Jac, p.A, p.B, oneLine(p.AText, 72))
+					fmt.Fprintf(out, "                     %s\n", oneLine(p.BText, 72))
+					fmt.Fprintf(out, "     确有就写：mnemo note rel %d <kind> %d --evidence \"…\"\n\n", p.A, p.B)
+				}
+				return nil
+			}
 
 			if stats || len(args) == 0 {
 				st, err := db.NoteRelStats()
@@ -206,6 +235,10 @@ func noteRelsCmd() *cobra.Command {
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().BoolVar(&asJSON, "json", false, "JSON 输出")
 	c.Flags().BoolVar(&stats, "stats", false, "声明边覆盖率（不带 id 时默认就是它）")
+	c.Flags().BoolVar(&cands, "cands", false, "列出全库“可能该声明关系”的笔记对（人工过滤）")
+	c.Flags().IntVar(&limit, "limit", 40, "（--cands）最多列几对")
+	c.Flags().Float64Var(&minJac, "min", 0.08, "（--cands）相似度下限：再不像的人也看不出关系")
+	c.Flags().Float64Var(&maxJac, "max", 0.3, "（--cands）相似度上限：再像就是重复/改写（走 note dedupe）")
 	return c
 }
 

@@ -355,6 +355,113 @@ func (d *DB) NoteConflicts(ids []int64, snippet int) (map[int64][]NoteConflict, 
 	return out, rows.Err()
 }
 
+// NoteRelPair 一对**可能该声明关系**的笔记（候选，不是断言）。
+type NoteRelPair struct {
+	A, B         int64
+	Jac          float64
+	AText, BText string
+	AProject     string
+}
+
+// NoteRelPairCandidates 列出“相似度在区间内、尚未声明关系”的笔记对（人逐条看）。
+//
+// 这是 M4 的**前置工具**（关系方案 §8.5）：库里的声明边只有个位数时，进排序的实验
+// 无法量；而攒数据的唯一正路是人看候选、只在确实有关系时写一条 —— B2 四轮已经证明
+// 让模型批量抽不行（密度 0.10~0.35、精度 38%~71%）。这个命令把人该看的那几十对排列出来，
+// 省掉“我自己去两两比”那一步。
+//
+// 区间口径（两头的理由不同）：
+//   - 上限 0.3：再像就是“重复/改写”，那要走 note dedupe，不是关系；
+//   - 下限 0.08：再不像的两条，人也难看出关系（而真有的那类由人自己想起来写 --rel）。
+//
+// 只给 `src<dst` 的**无向对**（一对一行），且跳过已有的 declared 边（任意 kind，任意方向）。
+func (d *DB) NoteRelPairCandidates(minJac, maxJac float64, limit int) ([]NoteRelPair, error) {
+	if limit <= 0 {
+		limit = 40
+	}
+	if minJac <= 0 {
+		minJac = 0.08
+	}
+	if maxJac <= 0 {
+		maxJac = 0.3
+	}
+	// 已有声明边的对（无向）—— 别让人重复确认同一对
+	declared := map[[2]int64]bool{}
+	rows, err := d.R().Query(`SELECT src, dst FROM note_links WHERE origin = 'declared'`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var a, b int64
+		if err := rows.Scan(&a, &b); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		key := [2]int64{a, b}
+		if a > b {
+			key = [2]int64{b, a}
+		}
+		declared[key] = true
+	}
+	rows.Close()
+
+	// 只用“还可能进召回”的笔记：rejected/superseded 的是已作废结论，给它声明关系没意义
+	type cand struct {
+		id      int64
+		project string
+		text    string
+		grams   map[string]bool
+	}
+	rows, err = d.R().Query(`SELECT id, project, text FROM notes
+		WHERE state IN ('accepted','provisional') AND superseded_by IS NULL AND length(trim(text)) > 0
+		ORDER BY updated_at DESC LIMIT 5000`)
+	if err != nil {
+		return nil, err
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.id, &c.project, &c.text); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		c.grams = gramSet(Bigrams(Normalize(c.text)))
+		cands = append(cands, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var out []NoteRelPair
+	for i := 0; i < len(cands); i++ {
+		for j := i + 1; j < len(cands); j++ {
+			a, b := cands[i], cands[j]
+			if !sameScope(a.project, b.project) {
+				continue
+			}
+			key := [2]int64{a.id, b.id}
+			if a.id > b.id {
+				key = [2]int64{b.id, a.id}
+			}
+			if declared[key] {
+				continue
+			}
+			w := jaccard(a.grams, b.grams)
+			if w < minJac || w > maxJac {
+				continue
+			}
+			out = append(out, NoteRelPair{A: a.id, B: b.id, Jac: math.Round(w*1000) / 1000,
+				AText: a.text, BText: b.text, AProject: a.project})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Jac > out[j].Jac })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
 func missingNotes(d *DB, ids ...int64) string {
 	var missing []string
 	for _, id := range ids {

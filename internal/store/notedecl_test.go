@@ -259,3 +259,64 @@ func TestSupersedesEdgeStaysFresh(t *testing.T) {
 		t.Fatalf("depends_on 的目标已作废，边应 stale：%+v", rels)
 	}
 }
+
+// M4 的前置工具：列出「可能该声明关系」的笔记对。
+// 它承担的是"把该看的那几十对摆到人面前"，所以**不该出现**的东西比该出现的更重要：
+// 已声明的、作废的、跨项目的、一对两行的，都不许出现在清单里。
+func TestNoteRelPairCandidates(t *testing.T) {
+	db := declTestDB(t)
+	a := mkNote(t, db, "沙箱里跑 pnpm build 必失败，改用 go build")
+	b := mkNote(t, db, "沙箱里跑 pnpm build 会失败，改用 go build 构建")
+	far := mkNote(t, db, "周报每周五由维护任务生成")
+	dead := mkNote(t, db, "沙箱里跑 pnpm build 必失败，改用 go build") // 与 a 几乎一样，但作废
+	if _, err := db.UpdateNote(dead, NotePatch{State: "rejected"}); err != nil {
+		t.Fatal(err)
+	}
+
+	pairs, err := db.NoteRelPairCandidates(0, 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := func(x, y int64) bool {
+		for _, p := range pairs {
+			if (p.A == x && p.B == y) || (p.A == y && p.B == x) {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(a, b) {
+		t.Fatalf("相似的两条应该出现：%+v", pairs)
+	}
+	if has(a, far) {
+		t.Fatal("不相似的（jaccard≈0）不该占名额")
+	}
+	if has(a, dead) || has(dead, b) {
+		t.Fatal("作废的笔记不该进候选（给它声明关系没意义）")
+	}
+	// 无向对：一对只能有一行（否则人会看两遍）
+	if len(pairs) != 1 {
+		t.Fatalf("应有恰好 1 对（无向去重 + 已排除上面那些）：%+v", pairs)
+	}
+
+	// 已声明的对不再出现
+	if _, err := db.DeclareNoteRel(NoteRel{Src: b, Dst: a, Kind: "depends_on", Evidence: "同一套流程"}); err != nil {
+		t.Fatal(err)
+	}
+	pairs, err = db.NoteRelPairCandidates(0, 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 0 {
+		t.Fatalf("已声明的对不该再出现：%+v", pairs)
+	}
+
+	// 区间过滤：上限压低到 0.01 就什么都不该剩
+	pairs, err = db.NoteRelPairCandidates(0, 0.01, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 0 {
+		t.Fatalf("上限 0.01 时不该有候选：%+v", pairs)
+	}
+}
