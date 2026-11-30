@@ -2,6 +2,7 @@ package retrieve
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -126,5 +127,49 @@ func TestNoteConflictsSwitch(t *testing.T) {
 	}
 	if got := hits[NoteSessionID(a)]; len(got.Conflicts) != 0 {
 		t.Fatalf("关掉后不该带提示：%+v", got.Conflicts)
+	}
+}
+
+// 端到端：对端**不在候选**时提示也要出现（M3 的核心场景，方案 §8.4 说的“提示式引入”）。
+//
+// 为什么这条必须独立测：M4 的方案里原本要写一段“把矛盾对端拉进来”的代码，后来发现
+// M3 的 `Conflicts` 已经带着对端正文（渲染只需要 id + 文本，不需要它成为一条命中）。
+// 这条测试把这个判断钉住：A 命中、B 因为词面无关完全没进候选，提示里仍然有 B。
+func TestInjectShowsConflictWhenPeerNotRetrieved(t *testing.T) {
+	t.Setenv("MNEMO_NOTE_GATE", "0") // 笔记层有人话门：测试查询要能进笔记路
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "默认关掉 onehop 引用链加成"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// B 与 A 词面完全无关：它不该被这条查询召回
+	b, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "开关全开更好，实测反而降了准确率"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DeclareNoteRel(store.NoteRel{Src: a, Dst: b, Kind: "contradicts",
+		Evidence: "note:12 实测开了掉 hit@1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &Recaller{db: db}
+	res, err := r.Search(context.TODO(), "onehop 引用链加成", ModeInject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Text, fmt.Sprintf("与 #%d 结论相反", b)) {
+		t.Fatalf("对端没进候选时也该提示它相反：\n%s", res.Text)
+	}
+	if strings.Contains(res.Text, "开关全开更好") && !strings.Contains(res.Text, "⚠") {
+		t.Fatalf("对端不该作为命中行出现（只该出现在提示里）：\n%s", res.Text)
+	}
+	for _, h := range res.Hits {
+		if h.SessionID == NoteSessionID(b) {
+			t.Fatalf("对端不该成为一条命中（它词面无关）：%+v", h)
+		}
 	}
 }
