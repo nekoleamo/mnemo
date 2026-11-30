@@ -1,6 +1,7 @@
 package retrieve
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -111,7 +112,7 @@ func TestNoteConflictsSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &Recaller{db: db}
-	hits, err := r.hydrateNotes(nil, []int64{a}, 80)
+	hits, err := r.hydrateNotes(context.TODO(), []int64{a}, 80)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +120,7 @@ func TestNoteConflictsSwitch(t *testing.T) {
 		t.Fatalf("默认应带矛盾提示：%+v", got.Conflicts)
 	}
 	t.Setenv("MNEMO_NOTE_CONFLICT", "0")
-	hits, err = r.hydrateNotes(nil, []int64{a}, 80)
+	hits, err = r.hydrateNotes(context.TODO(), []int64{a}, 80)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -44,13 +44,6 @@ func (d *DB) BuildRuleRelations(limit int) (RuleRelationStats, error) {
 	defer tx.Rollback()
 
 	// ---- 1) topic 实体：facts.subject（"测试怎么跑" 这种主题） ----
-	type factRow struct {
-		id        int64
-		subject   string
-		project   string
-		sessionID string
-		ts        int64
-	}
 	facts, err := scanRuleFacts(tx, limit)
 	if err != nil {
 		return st, err

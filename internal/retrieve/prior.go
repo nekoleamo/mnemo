@@ -9,10 +9,10 @@ import (
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
-// getenv 便于测试时替换。
-var getenv = os.Getenv
-
 // Prior 打分先验的权重。全部走环境变量，方便离线扫参（默认值即"线上配置"）。
+//
+// 注：以前这里有个 `var getenv = os.Getenv` 给测试打桩用；现在测试统一走 `t.Setenv`，
+// 那个变量成了死代码（staticcheck U1000），已删。
 //
 // 为什么要先验：RRF 只认名次，候选路里"整段文本里出现过查询词"的会话权重是一样的，
 // 于是「标题就是这句话」的会话与「某条 tool 输出里碰巧提到」的会话同分。
