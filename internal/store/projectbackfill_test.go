@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,10 @@ func legacyDB(t *testing.T) *DB {
 	t.Cleanup(func() { db.Close() })
 
 	home, _ := os.UserHomeDir()
+	// 「相对形态家目录」（无前导斜杠）必须用**当前机器的 home** 推导，
+	// 不能写死某个用户名：CI 的 runner 跑上去用户名不是同一个，测试会红
+	// （2026-11-30 发版时踩到：本地过、macos-latest 挂，顺带也是隐私问题）。
+	homeRel := strings.TrimPrefix(home, string(filepath.Separator))
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := db.W().Exec(q, args...); err != nil {
@@ -32,14 +37,14 @@ func legacyDB(t *testing.T) *DB {
 		VALUES('s-home','pi','pi',?1,?1,1,2,1,''), ('s-proj','pi','pi','/w/fooproj','/w/fooproj',1,2,1,'')`, home)
 	// facts：①家目录 + 有 cwd 的项目会话（能靠 cwd 找回）②相对形态家目录 ③普通路径
 	exec(`INSERT INTO facts(project, subject, subject_raw, claim, state, session_id, event_ids, built_at, model)
-		VALUES(?1,'a','a','c','active','s-proj','',1,''), ('Users/you','b','b','c','active','','',1,''),
-		       ('/Users/x/Documents/Working/mnemo','c','c','c','active','','',1,'')`, home)
+		VALUES(?1,'a','a','c','active','s-proj','',1,''), (?2,'b','b','c','active','','',1,''),
+		       ('/Users/x/Documents/Working/mnemo','c','c','c','active','','',1,'')`, home, homeRel)
 	// notes：普通路径
 	exec(`INSERT INTO notes(project, scope, kind, state, text, created_at, updated_at)
 		VALUES('/Users/x/Documents/Working/mnemo','local','decision','accepted','笔记',1,1)`)
 	// cards：相对形态家目录
 	exec(`INSERT INTO cards(session_id, project, title, digest, text, text_bigram, ts, built_at)
-		VALUES('s-proj','Users/you','t','d','x','',1,1)`)
+		VALUES('s-proj',?1,'t','d','x','',1,1)`, homeRel)
 	return db
 }
 
@@ -150,6 +155,7 @@ func TestProjectBackfillFromCwd(t *testing.T) {
 func TestProjectBackfillRevert(t *testing.T) {
 	db := legacyDB(t)
 	home, _ := os.UserHomeDir()
+	homeRel := strings.TrimPrefix(home, string(filepath.Separator))
 	if _, err := db.NormalizeProjects(false); err != nil {
 		t.Fatal(err)
 	}
@@ -165,8 +171,8 @@ func TestProjectBackfillRevert(t *testing.T) {
 	if err := db.R().QueryRow(`SELECT project FROM facts WHERE id = 2`).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got != "Users/you" {
-		t.Fatalf("revert 后 facts#2 应回到 %q，得到 %q", "Users/you", got)
+	if got != homeRel {
+		t.Fatalf("revert 后 facts#2 应回到 %q，得到 %q", homeRel, got)
 	}
 	// facts#1 原本是家目录
 	if err := db.R().QueryRow(`SELECT project FROM facts WHERE id = 1`).Scan(&got); err != nil {
