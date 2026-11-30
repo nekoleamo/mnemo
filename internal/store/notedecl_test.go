@@ -320,3 +320,33 @@ func TestNoteRelPairCandidates(t *testing.T) {
 		t.Fatalf("上限 0.01 时不该有候选：%+v", pairs)
 	}
 }
+
+// 评测集生成用的声明对：要两端正文 + jaccard（`bench relset` 只留词面不相似的对）。
+func TestNoteDeclaredPairs(t *testing.T) {
+	db := declTestDB(t)
+	a := mkNote(t, db, "沙箱里跑 pnpm build 必失败，改用 go build")
+	b := mkNote(t, db, "事件去重键是会话内唯一，不是全局唯一")
+	if _, err := db.DeclareNoteRel(NoteRel{Src: a, Dst: b, Kind: "depends_on", Evidence: "同一套流程"}); err != nil {
+		t.Fatal(err)
+	}
+	pairs, err := db.NoteDeclaredPairs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pairs) != 1 {
+		t.Fatalf("应只有 1 条声明边：%+v", pairs)
+	}
+	p := pairs[0]
+	if p.Src != a || p.Dst != b || p.Kind != "depends_on" {
+		t.Fatalf("边属性不对：%+v", p)
+	}
+	if p.SrcText == "" || p.DstText == "" {
+		t.Fatal("两端正文都要带上（生成问题要用）")
+	}
+	if p.Jac < 0 || p.Jac > 1 {
+		t.Fatalf("jaccard 应在 0~1：%v", p.Jac)
+	}
+	if NoteSessionRef(7) != "note:7" {
+		t.Fatalf("伪会话 id 形态变了：%q", NoteSessionRef(7))
+	}
+}

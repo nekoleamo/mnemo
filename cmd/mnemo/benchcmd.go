@@ -40,7 +40,7 @@ func benchCmd() *cobra.Command {
 	}
 	c.AddCommand(calibrateCmd(), benchVerifyCmd(), contaminateCmd(), benchNeedlesCmd(), benchEvalCmd(),
 		benchDocCmd(), benchDeepCmd(), benchDistillCmd(), benchTitlefitCmd(), benchScheduleCmd(), benchSweepCmd(),
-		benchInjectCmd())
+		benchInjectCmd(), benchRelSetCmd())
 	return c
 }
 

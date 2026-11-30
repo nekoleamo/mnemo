@@ -475,3 +475,47 @@ func missingNotes(d *DB, ids ...int64) string {
 	}
 	return strings.Join(missing, ", ")
 }
+
+// NoteSessionRef 笔记的伪会话 id（`note:12`）。
+//
+// 召回侧用同一形态当 session id（`retrieve.NoteSessionID`）；这里导出是因为
+// `bench relset` 要把对端写成评测集的真值，而 cmd 层不该自己拼这个前缀。
+func NoteSessionRef(id int64) string { return fmt.Sprintf("note:%d", id) }
+
+// NoteDeclaredPair 一条声明边的两端（评测集生成用：要文本、要 jaccard）。
+type NoteDeclaredPair struct {
+	Src, Dst int64
+	Kind     string
+	Evidence string
+	SrcText  string
+	DstText  string
+	Jac      float64
+}
+
+// NoteDeclaredPairs 全部声明边（含两端正文与 bigram 相似度），给 `bench relset` 用。
+//
+// 为什么把 jaccard 一起算好：关系问题集只保留**词面不相似**的对（jac < 0.12）——
+// 词面相似的对照样是词法通道本来就能连上的，考它们不说明关系通道有用。
+// 判定放在调用方（阈值可调），这里只如实给数。
+func (d *DB) NoteDeclaredPairs() ([]NoteDeclaredPair, error) {
+	rows, err := d.R().Query(`SELECT nl.src, nl.dst, nl.kind, nl.evidence, a.text, b.text
+		FROM note_links nl
+		JOIN notes a ON a.id = nl.src
+		JOIN notes b ON b.id = nl.dst
+		WHERE nl.origin = 'declared' AND nl.stale = 0
+		ORDER BY nl.src, nl.dst`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []NoteDeclaredPair
+	for rows.Next() {
+		var p NoteDeclaredPair
+		if err := rows.Scan(&p.Src, &p.Dst, &p.Kind, &p.Evidence, &p.SrcText, &p.DstText); err != nil {
+			return nil, err
+		}
+		p.Jac = math.Round(jaccard(gramSet(Bigrams(Normalize(p.SrcText))), gramSet(Bigrams(Normalize(p.DstText))))*1000) / 1000
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
