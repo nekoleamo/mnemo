@@ -567,6 +567,11 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	// 同时"顺带看见相关文档"这个价值还留着。
 	// inject 档不算 doc 尾部：注入会丢弃 Tail（见 cmd/mnemo/inject.go），
 	// 算了纯浪费 —— 而 inject 是每轮都要跑的路径，这几毫秒必须省。
+	// 页通道（P3-2，默认关）：查询命中一个页时，把该页的成员会话补进头部。
+	// 放在重排之后、文档尾之前：文档尾是“另算一类”，而页成员是会话，得参与名次。
+	if pageExpandOn() {
+		hits = r.pageExpand(ctx, query, hits, opt, &st)
+	}
 	if docMode() == "tail" && opt.Mode != string(ModeInject) && r.docTailOn() {
 		if tail := r.hydrateDocTail(ctx, query, opt); len(tail) > 0 {
 			hits = append(hits, tail...)

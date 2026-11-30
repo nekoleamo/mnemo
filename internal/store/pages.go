@@ -556,3 +556,50 @@ func anySlice(ids []int64) []any {
 	}
 	return out
 }
+
+// PageMatch 页匹配候选（「页通道」用：查询词 vs 页的 question+keywords，命中就把成员补进来）。
+type PageMatch struct {
+	ID       int64
+	Question string
+	Keywords string
+	Members  []string // 按页内 weight 降序
+}
+
+// PageMatchCandidates 全部页的 (id, question, keywords, 成员)。
+//
+// 为什么整表读出：页是"主题聚合"，一张库通常只有几十条（本机 21 条），
+// 而匹配要用查询词做子串比 —— 走 FTS 反而要多拼一套查询语法。
+func (d *DB) PageMatchCandidates() ([]PageMatch, error) {
+	rows, err := d.r[0].Query(`SELECT id, COALESCE(question,''), COALESCE(keywords,'') FROM pages ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PageMatch
+	idx := map[int64]int{}
+	for rows.Next() {
+		var p PageMatch
+		if err := rows.Scan(&p.ID, &p.Question, &p.Keywords); err != nil {
+			return nil, err
+		}
+		idx[p.ID] = len(out)
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(out))
+	for _, p := range out {
+		ids = append(ids, p.ID)
+	}
+	mem, err := d.pageSessionsOf(ids)
+	if err != nil {
+		return nil, err
+	}
+	for id, sids := range mem {
+		if i, ok := idx[id]; ok {
+			out[i].Members = sids
+		}
+	}
+	return out, nil
+}
