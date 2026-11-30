@@ -540,6 +540,22 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	if reranked, rerr := r.coverageRerank(ctx, query, norm, hits); rerr == nil {
 		hits = reranked
 	}
+	// 本地 cross-encoder 重排（可选通道，默认关）：头部按"这段能不能回答这句话"重排。
+	// 放在覆盖重排之后：覆盖是**零模型**的廉价先验，cross-encoder 更强但要走服务，
+	// 两者都只动名次，顺序上让更强的那个最后说话（前一条的结论见 coverageRerank 注释）。
+	//
+	// **不扩候选**：只在已经返回的这些里重排。曾经试过"先把深度抬到 20 再重排"，
+	// 实测更差（en-holdout 37→26：把 9~20 名里"分高但不对"的会话顶上来），而且改动
+	// 候选集会破坏"通道只动名次"的纪律。
+	if r.rerankOn() && rerankLangOK(query) && rerankWorthIt(hits) {
+		if reranked, ok := r.rerankHead(ctx, query, hits); ok {
+			hits = reranked
+			st.Cands["rerank"] = len(hits)
+		}
+		if len(hits) > opt.Limit {
+			hits = hits[:opt.Limit]
+		}
+	}
 	// 外部文档命中挂尾（tail 模式）：**不占排名名额**。
 	//
 	// 为什么必须挂在末尾而不是参与排名：文档段和会话是两个证据体系。

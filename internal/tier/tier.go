@@ -123,6 +123,10 @@ var All = []Capability{
 			"本机只常驻 0.6B（200 MB / 25 ms）；4B 与线上是升级项，见 docs/embedding-选型.md"},
 	{Key: "vector-build", Name: "构建会话向量（调 embedding 服务）", Kind: Model, Default: false,
 		Note: "离线一次，480 会话约 3.5 分钟"},
+	{Key: "rerank-local", Name: "本地 cross-encoder 重排（llama.cpp --rerank，只动头部名次）", Kind: Model, Default: false,
+		Note: "默认关（MNEMO_RERANK_URL 留空即完全回滚）；开时头部 20 候选重排，" +
+			"20 段 p50 215 ms / p95 290 ms（M3，-ngl 99 -t 8），服务挂了/超时一律放行原顺序。" +
+			"paraphrase-60 hit@1 实测见 docs/embedding-选型.md §6.6"},
 	{Key: "doc-vector", Name: "文档段向量（doc find 内部两路 RRF）", Kind: Model, Default: false,
 		Note: "离线一次 `vector build --kind doc`（5810 段 / 1.5~3 分钟，int8 只占 5.9 MB）；" +
 			"查：pro 档下 doc find 自动融合，跨语言问是它唯一的战场；超时/服务不在线静默退回纯 FTS；" +

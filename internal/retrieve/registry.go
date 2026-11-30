@@ -95,6 +95,12 @@ var weights = []WeightSpec{
 	{"MNEMO_COV_RERANK_MIN_WORDS", "融合", "4", "名次重排要求的最少词数", "int"},
 	{"MNEMO_COV_RERANK_W", "融合", "1.0", "重排键 = 原分 ×(1-w+w·实词覆盖)；1 = 只看覆盖（会伤答案不复述问句的会话）", "float"},
 	{"MNEMO_COV_RERANK_TOP", "融合", "20", "名次重排只看头部多少名", "int"},
+	{"MNEMO_RERANK_URL", "融合", "", "本地 cross-encoder 重排端点（llama.cpp `--rerank`）；留空 = 通道关闭（完全回滚）。只动头部名次，失败一律放行原顺序", "string"},
+	{"MNEMO_RERANK_TOPN", "融合", "20", "重排只看头部多少名（20 段 p50 215 ms / p95 290 ms，M3）", "int"},
+	{"MNEMO_RERANK_TIMEOUT_MS", "融合", "600", "单次重排超时；超时放行原顺序（召回是每轮都跑的路径）", "int"},
+	{"MNEMO_RERANK_DOC_BYTES", "融合", "240", "送去重排的每段字节上限（文本长度直接决定延迟：200 字/段 ≈45 ms、120 字/段 ≈28 ms）", "int"},
+	{"MNEMO_RERANK_GATE", "融合", "lex", "重排闸门：lex = 首名有任何词法路命中就不重排（默认，零回归）；trgm = 只有子串命中才跳过（paraphrase @1 +7，但 xling −1、p95 360ms）", "string"},
+	{"MNEMO_RERANK_LANG", "融合", "zh", "重排只对中文查询生效（英文查询在中文语料上 cross-encoder 会伤害名次：en-holdout −11）；any = 全语言", "string"},
 	{"MNEMO_WEAK_INJECT", "注入", "0", "允许 weak 命中（只有 OR 兜底轮支撑）进自动注入类 mode；默认关，开了弃答注入率回到 88%", "int"},
 	{"MNEMO_OR_W", "融合", "0.3", "OR 兜底轮的权重（等权时 200 条兜底候选会挤掉唯一一条精确命中：en-80 hit@1 40→2）", "float"},
 

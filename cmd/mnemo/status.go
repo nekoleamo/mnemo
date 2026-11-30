@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -561,6 +562,7 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		if exe, err := os.Executable(); err == nil {
 			checkClaudeHook(out, ok, home, db.Path(), exe)
 		}
+		checkRerankLayer(warn, ok, tierOf(db))
 		checkSkill(out, warn, ok, home)
 	}
 	fmt.Fprintf(out, "· %s\n", maint.Status(db, time.Now()))
@@ -637,6 +639,46 @@ func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, .
 			warn("库里向量是用 %s 建的，当前配置是 %s（整条向量路会被闸掉）→ mnemo vector build", model, cfg.Model)
 		}
 	}
+}
+
+// rerankGateName 当前重排闸门（体检里报给人看：默认 lex）。
+func rerankGateName() string {
+	if strings.TrimSpace(os.Getenv("MNEMO_RERANK_GATE")) == "trgm" {
+		return "trgm（只有子串命中才跳过）"
+	}
+	return "lex（首名有词法命中就不重排）"
+}
+
+// checkRerankLayer 重排通道体检：开了就必须连得上。
+//
+// 为什么必须报：cross-encoder 通道是**失败放行**的（服务挂了/超时都退回原顺序），
+// 好处是召回不会坏，坏处是"以为开着、其实一直在放行"—— 没这条体检，
+// 用户只能从"复述题怎么没涨"里猜。默认关（MNEMO_RERANK_URL 空）时一行都不打。
+func checkRerankLayer(warn func(string, ...any), ok func(string, ...any), tier string) {
+	url := strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL"))
+	if url == "" {
+		return
+	}
+	if tier != "pro" {
+		warn("配了 MNEMO_RERANK_URL（%s）但档位是 base：重排通道不生效（pro 档才允许调模型）", url)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(url, "/rerank")+"/health", nil)
+	if err == nil {
+		if res, rerr := http.DefaultClient.Do(req); rerr == nil {
+			res.Body.Close()
+			if res.StatusCode == 200 {
+				ok("重排通道：%s（只动头部名次；闸门 %s，超时/挂了自动放行原顺序）", url, rerankGateName())
+				return
+			}
+			err = fmt.Errorf("health=%d", res.StatusCode)
+		} else {
+			err = rerr
+		}
+	}
+	warn("配了 MNEMO_RERANK_URL（%s）但服务不可用：%v → 重排静默放行，等于没开", url, err)
 }
 
 // checkRedactHealth 隐私体检：入库打码开着吗、存量明文扫到哪了。
