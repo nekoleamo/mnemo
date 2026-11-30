@@ -111,9 +111,10 @@ func (d *DB) DeclareNoteRel(r NoteRel) (bool, error) {
 			return false, err
 		}
 	}
-	// 新边指向的那条如果早就失效了，立刻标 stale（否则"复活一条旧结论"的边会一直有效）
+	// 新边指向的那条如果**早就**失效了，立刻标 stale（否则“复活一条旧结论”的边会一直有效）。
+	// 排除 supersedes：目标被标成 superseded 正是这种边的语义（同 StaleNoteRels）。
 	if _, err := tx.Exec(`UPDATE note_links SET stale = 1
-		WHERE src = ?1 AND dst = ?2 AND kind = ?3
+		WHERE src = ?1 AND dst = ?2 AND kind = ?3 AND kind != 'supersedes'
 		  AND EXISTS (SELECT 1 FROM notes WHERE id = ?2 AND (state IN ('rejected','superseded') OR superseded_by IS NOT NULL))`,
 		r.Src, r.Dst, r.Kind); err != nil {
 		return false, err
@@ -223,20 +224,35 @@ func (d *DB) NoteRelCandidates(id int64, topK int) ([]NoteRel, error) {
 
 // StaleNoteRels 失效传播（v15，只做一跳）。
 //
-// 触发点：一条笔记被标成 rejected / superseded / 硬删 —— 以它为一端的声明边从此不进召回。
+// 触发点：一条笔记被标成 rejected / superseded —— 以它为一端的声明边从此不进召回。
 // **不删边**：关系本身就是历史（"这条取代了那条"在两年前是真的），删掉等于把审计线烧了。
+//
+// 两类方向分开处理（2026-11-30 实测踩到）：
+//   - 以它为 **src**（这条结论失效了）→ 它的声明全失效；
+//   - 以它为 **dst** 时，`supersedes` 边**不标 stale** —— “B 已被 A 取代”正是那条边要
+//     表达的事，把它标成“失效”会让 `note rels` 显示 × 并（将来）把它从召回里过滤掉。
+//     其它 kind（depends_on / contradicts / derived_from）的目标作废了，边确实失去依凭。
+//
 // 为什么只做一跳：多跳失效在几百条笔记的库上是过度工程，而 Zep 那套双时间轴（t_valid/t_invalid）
 // 的成本远高于它在这里的收益。
 func (d *DB) StaleNoteRels(noteID int64) (int64, error) {
 	if d.w == nil {
 		return 0, ErrReadOnly
 	}
-	res, err := d.w.Exec(`UPDATE note_links SET stale = 1
-		WHERE (src = ?1 OR dst = ?1) AND origin = 'declared' AND stale = 0`, noteID)
-	if err != nil {
-		return 0, err
+	var total int64
+	for _, q := range []string{
+		`UPDATE note_links SET stale = 1 WHERE src = ?1 AND origin = 'declared' AND stale = 0`,
+		`UPDATE note_links SET stale = 1 WHERE dst = ?1 AND origin = 'declared' AND stale = 0
+		   AND kind != 'supersedes'`,
+	} {
+		res, err := d.w.Exec(q, noteID)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
 	}
-	return res.RowsAffected()
+	return total, nil
 }
 
 // NoteRelStat 声明边的覆盖口径（过门用，方案 §4.5）。

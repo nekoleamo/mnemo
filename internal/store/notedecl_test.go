@@ -228,3 +228,34 @@ func TestDeleteNoteKeepsDeclaredEdgesStale(t *testing.T) {
 		t.Fatalf("硬删后声明边应留成 stale：%d", n)
 	}
 }
+
+// supersedes 边不该因为“目标确实被取代了”而标 stale —— 那正是这条边要表达的事。
+// （2026-11-30 端到端试跑踩到：note accept --rel supersedes:1 之后 note rels 里带 ×。）
+func TestSupersedesEdgeStaysFresh(t *testing.T) {
+	db := declTestDB(t)
+	old := mkNote(t, db, "旧结论：sandbox 里 pnpm build 能用")
+	cur := mkNote(t, db, "新结论：sandbox 里 pnpm build 必失败，改用 go build")
+	if _, err := db.DeclareNoteRel(NoteRel{Src: cur, Dst: old, Kind: "supersedes",
+		Evidence: "实测沙箱跑 pnpm 必报 EPERM"}); err != nil {
+		t.Fatal(err)
+	}
+	rels, err := db.NoteRels(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rels) != 1 || rels[0].Stale {
+		t.Fatalf("supersedes 边不该 stale：%+v", rels)
+	}
+	// 但别的类型的目标作废时，边确实失去依凭
+	dep := mkNote(t, db, "另一条结论")
+	if _, err := db.DeclareNoteRel(NoteRel{Src: dep, Dst: old, Kind: "depends_on", Evidence: "前提是 #old"}); err != nil {
+		t.Fatal(err)
+	}
+	rels, err = db.NoteRels(dep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rels) != 1 || !rels[0].Stale {
+		t.Fatalf("depends_on 的目标已作废，边应 stale：%+v", rels)
+	}
+}
