@@ -173,3 +173,44 @@ func TestInjectShowsConflictWhenPeerNotRetrieved(t *testing.T) {
 		}
 	}
 }
+
+// query_log 必须能看出"命中了哪条笔记"（2026-11-30 修的真 bug）。
+//
+// 笔记是伪会话、`Event.EventID` 恒为 0，以前一律写 0 → `store.NoteHits`（数 `note:<id>`）
+// 从来没数据，它支撑的"常被命中的笔记提升 importance"从上线起就是空转。
+func TestQueryLogRecordsNoteIDs(t *testing.T) {
+	t.Setenv("MNEMO_NOTE_GATE", "0")
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "沙箱里跑 pnpm build 必失败，改用 go build"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &Recaller{db: db}
+	if _, err := r.Search(context.TODO(), "pnpm build 沙箱", ModeInject); err != nil {
+		t.Fatal(err)
+	}
+	var picked string
+	if err := db.R().QueryRow(`SELECT COALESCE(picked_ids,'') FROM query_log ORDER BY ts DESC LIMIT 1`).Scan(&picked); err != nil {
+		t.Fatal(err)
+	}
+	want := NoteSessionID(id)
+	if !strings.Contains(picked, want) {
+		t.Fatalf("picked_ids 应含完整的 %s（含则 NoteHits 数得到），得到 %q", want, picked)
+	}
+	if strings.Contains(picked, "0,") || picked == "0" {
+		t.Fatalf("不该再出现凭空写出的 0：%q", picked)
+	}
+	// 端到端：反馈提升那条路真的能数到它
+	hits, err := db.NoteHits(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits[id] == 0 {
+		t.Fatalf("NoteHits 应该数到 #%d：%+v", id, hits)
+	}
+}

@@ -129,10 +129,26 @@ func RenderWith(mode Mode, hits []Hit, st Stats) Result {
 }
 
 // logQuery 落 query_log（可解释性与离线分析的原料）。失败不影响召回。
+//
+// picked_ids 的格式（两种，合成一列）：
+//   - 事件命中 → 事件 id（纯数字，历史格式不变）；
+//   - 伪会话命中（笔记/页/文档）→ 完整 session id（`note:12` / `page:3` / `doc:5`）。
+//
+// 为什么必须写完整 id 而不是 EventID（2026-11-30 修的真 bug）：笔记/页/文档都是伪会话，
+// 没有 events 行，`Event.EventID` 恒为 0 —— 以前一律写 0，于是：
+//  1. `store.NoteHits` 从 query_log 数 `note:<id>` 命中，**从来没有数据**，
+//     它支撑的“常被命中的笔记提升 importance”（maintain 月度那一跑）从上线起就是空转；
+//  2. 任何“某次查询命中了哪条笔记”的离线分析都做不了（234 条历史行里 111 条含 0，含义不明）。
 func (r *Recaller) logQuery(query string, mode Mode, res Result) {
 	ids := make([]string, 0, len(res.Hits))
 	for _, h := range res.Hits {
-		ids = append(ids, strconv.FormatInt(h.Event.EventID, 10))
+		if h.Event.EventID > 0 {
+			ids = append(ids, strconv.FormatInt(h.Event.EventID, 10))
+			continue
+		}
+		if h.SessionID != "" {
+			ids = append(ids, h.SessionID) // 伪会话：note:12 / page:3 / doc:5
+		}
 	}
 	cands := make([]string, 0, len(res.Stats.Cands))
 	for k, v := range res.Stats.Cands {
