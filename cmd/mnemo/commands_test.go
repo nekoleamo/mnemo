@@ -71,6 +71,20 @@ func TestBenchNeedlesThenEval(t *testing.T) {
 		t.Fatalf("评测表格式不对:\n%s", out)
 	}
 
+	// --diagnose：漏召要给出三类归因之一（本 fixture 里必然有 nohit 之外的漏召）
+	out, err = runCLI(t, "bench", "eval", "--db", dbPath, "--set", setPath, "--show-miss", "0", "--diagnose")
+	if err != nil {
+		t.Fatalf("eval --diagnose: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "漏召归因") {
+		t.Fatalf("--diagnose 没打出归因块:\n%s", out)
+	}
+	// 有漏召时必须有归类；没有漏召时打"（没有漏召）"。两者都算合格，但归因块本身必须在。
+	if !strings.Contains(out, "（没有漏召）") && !strings.Contains(out, "beyond_k") &&
+		!strings.Contains(out, "dropped_gate") && !strings.Contains(out, "semantic_gap") {
+		t.Fatalf("有漏召却没归类:\n%s", out)
+	}
+
 	// 不存在的集合文件要报错而不是输出空表
 	if _, err := runCLI(t, "bench", "eval", "--db", dbPath, "--set", filepath.Join(dir, "没有.jsonl")); err == nil {
 		t.Fatal("集合文件不存在时应报错")

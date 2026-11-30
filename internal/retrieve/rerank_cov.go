@@ -142,3 +142,13 @@ func stableSort(hits []Hit, less func(a, b Hit) bool) {
 		}
 	}
 }
+
+// ContentTerms 导出 contentTerms：给 `bench eval --diagnose` 这类离线工具复用
+// 「查询里哪些词算实词」的同一套口径（别在 cmd 里再写一份，否则归因和闸门会对不上）。
+func ContentTerms(norm string) []string { return contentTerms(norm) }
+
+// Coverage 会话级实词覆盖率（0~1）。给离线归因用：覆盖 ≥0.5 却没进候选池，
+// 说明不是"词面不匹配"，而是被某道闸门/候选深度丢了 —— 这两种漏召的修法完全不同。
+func (r *Recaller) Coverage(ctx context.Context, norm string, sids []string) (map[string]float64, error) {
+	return r.sessionCoverage(ctx, contentTerms(norm), sids)
+}

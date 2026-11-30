@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -307,6 +308,7 @@ func benchEvalCmd() *cobra.Command {
 		excludeSince    string
 		evalExclFile    string
 		showMiss        int
+		diagnose        bool
 		outPath         string
 		mode            string
 		save            bool
@@ -337,6 +339,21 @@ func benchEvalCmd() *cobra.Command {
 				n, h1, h3, h8, fp int
 				rrSum             float64
 				lats              []int
+				diag              map[string]int // 漏召归因（--diagnose）
+				diagSamples       []string
+			}
+			// 归因三类：修法完全不同，所以必须分开数。
+			//   beyond_k     —— 正确会话进了候选池，只是排在 k 之后（排序问题）
+			//   dropped_gate —— 该会话实词覆盖 ≥50% 却连候选池都没进（闸门/候选深度/截断）
+			//   semantic_gap —— 覆盖本身就 <50%（库里没这么说，词面手段到顶）
+			diagNote := func(a *agg, cls, line string) {
+				if a.diag == nil {
+					a.diag = map[string]int{}
+				}
+				a.diag[cls]++
+				if len(a.diagSamples) < 3 {
+					a.diagSamples = append(a.diagSamples, fmt.Sprintf("    [%s] %s", cls, line))
+				}
 			}
 			stats := map[string]*agg{}
 			var misses []string
@@ -402,9 +419,15 @@ func benchEvalCmd() *cobra.Command {
 				if rank > 0 && rank <= 8 {
 					a.h8++
 					a.rrSum += 1.0 / float64(rank)
-				} else if len(misses) < showMiss {
-					// 期望会话可能是笔记的伪会话 ID（note:<id>，6~8 字符）：不能直接 nd.Expect[:8]
-					misses = append(misses, fmt.Sprintf("%-6s %-46s → %s", nd.Kind, truncRunes(nd.Q, 44), truncRunes(nd.Expect, 8)))
+				} else {
+					if len(misses) < showMiss {
+						// 期望会话可能是笔记的伪会话 ID（note:<id>，6~8 字符）：不能直接 nd.Expect[:8]
+						misses = append(misses, fmt.Sprintf("%-6s %-46s → %s", nd.Kind, truncRunes(nd.Q, 44), truncRunes(nd.Expect, 8)))
+					}
+					if diagnose {
+						cls, detail := diagnoseMiss(cmd.Context(), rc, nd, since, mode, excl)
+						diagNote(a, cls, fmt.Sprintf("%-34s %s", truncRunes(nd.Q, 32), detail))
+					}
 				}
 			}
 
@@ -437,6 +460,45 @@ func benchEvalCmd() *cobra.Command {
 				lines = append(lines, fmt.Sprintf("| %s | %d | %d | %d | %d | %.2f | %d/%d | %d/%d |", k, a.n,
 					a.h1, a.h3, a.h8, mrr, a.fp, a.n, pct50(a.lats), pct95(a.lats)))
 			}
+			if diagnose {
+				out := cmd.OutOrStdout()
+				fmt.Fprintln(out, "\n漏召归因（只统计没进前 8 的条目）：")
+				// 合计先算：kind 行的 diag 只在有漏召时才建，不能拿 tot 直接判空。
+				total := map[string]int{}
+				for _, k := range keys {
+					for cls, v := range stats[k].diag {
+						total[cls] += v
+					}
+				}
+				if len(total) == 0 {
+					fmt.Fprintln(out, "  （没有漏召）")
+				} else {
+					fmt.Fprint(out, "  合计：")
+					for _, cls := range []string{"beyond_k", "dropped_gate", "semantic_gap"} {
+						if total[cls] > 0 {
+							fmt.Fprintf(out, "%s=%d ", cls, total[cls])
+						}
+					}
+					fmt.Fprintln(out)
+				}
+				for _, k := range keys {
+					a := stats[k]
+					if len(a.diag) == 0 {
+						continue
+					}
+					fmt.Fprintf(out, "  %s：", k)
+					for _, cls := range []string{"beyond_k", "dropped_gate", "semantic_gap"} {
+						if a.diag[cls] > 0 {
+							fmt.Fprintf(out, "%s=%d ", cls, a.diag[cls])
+						}
+					}
+					fmt.Fprintln(out)
+					for _, line := range a.diagSamples {
+						fmt.Fprintln(out, line)
+					}
+				}
+			}
+
 			if tot.n > 0 {
 				lines = append(lines, fmt.Sprintf("| **合计** | %d | %d | %d | %d | %.2f | %d/%d | %d/%d |", tot.n,
 					tot.h1, tot.h3, tot.h8, tot.rrSum/float64(tot.n), tot.fp, tot.n, pct50(tot.lats), pct95(tot.lats)))
@@ -459,6 +521,30 @@ func benchEvalCmd() *cobra.Command {
 				for _, k := range keys {
 					add(k, stats[k])
 				}
+				if diagnose {
+					out := cmd.OutOrStdout()
+					fmt.Fprintln(out, "\n漏召归因（只统计没进前 8 的条目）：")
+					for _, k := range append(keys, "合计") {
+						a := stats[k]
+						if k == "合计" {
+							a = tot
+						}
+						if a == nil || len(a.diag) == 0 {
+							continue
+						}
+						fmt.Fprintf(out, "  %s：", k)
+						for _, cls := range []string{"beyond_k", "dropped_gate", "semantic_gap"} {
+							if a.diag[cls] > 0 {
+								fmt.Fprintf(out, "%s=%d ", cls, a.diag[cls])
+							}
+						}
+						fmt.Fprintln(out)
+						for _, line := range a.diagSamples {
+							fmt.Fprintln(out, line)
+						}
+					}
+				}
+
 				if tot.n > 0 {
 					add("合计", tot)
 				}
@@ -469,6 +555,30 @@ func benchEvalCmd() *cobra.Command {
 				} else {
 					fmt.Fprintf(cmd.OutOrStdout(), "已落库：%s（tier=%s）\n", setPath, effectiveTierOf(db))
 					// 再追加一行历史（趋势页的火花线读它）。合计行不参与就不记。
+					if diagnose {
+						out := cmd.OutOrStdout()
+						fmt.Fprintln(out, "\n漏召归因（只统计没进前 8 的条目）：")
+						for _, k := range append(keys, "合计") {
+							a := stats[k]
+							if k == "合计" {
+								a = tot
+							}
+							if a == nil || len(a.diag) == 0 {
+								continue
+							}
+							fmt.Fprintf(out, "  %s：", k)
+							for _, cls := range []string{"beyond_k", "dropped_gate", "semantic_gap"} {
+								if a.diag[cls] > 0 {
+									fmt.Fprintf(out, "%s=%d ", cls, a.diag[cls])
+								}
+							}
+							fmt.Fprintln(out)
+							for _, line := range a.diagSamples {
+								fmt.Fprintln(out, line)
+							}
+						}
+					}
+
 					if tot.n > 0 {
 						tr := store.BenchTrend{
 							At:       time.Now().Format("2006-01-02T15:04"),
@@ -504,6 +614,7 @@ func benchEvalCmd() *cobra.Command {
 	c.Flags().StringVar(&evalExclFile, "exclude-file", "bench/golden/exclude-sessions.txt",
 		"要排除的出题会话（一行一个 id；与 bench verify 同一份口径）")
 	c.Flags().IntVar(&showMiss, "show-miss", 10, "打印多少条漏召回样例")
+	c.Flags().BoolVar(&diagnose, "diagnose", false, "对每条漏召归因：名次靠后 / 覆盖够却没进池 / 词面不匹配（多跑一次 limit=40）")
 	c.Flags().StringVar(&outPath, "out", "", "把结果表写到文件")
 	c.Flags().StringVar(&mode, "mode", "", "按哪个 mode 评测（fix/orient 才会带上 pro 档向量路）")
 	c.Flags().BoolVar(&save, "save", false, "把结果落库（doctor 会拿它和库里现状对照，判断成绩是否过期）")
@@ -757,4 +868,45 @@ func sweepTotalLine(out string) string {
 		}
 	}
 	return ""
+}
+
+// diagnoseMiss 给一条漏召归因。三类（修法完全不同）：
+//
+//	beyond_k     正确会话进了候选池，只是排在 k 之后   → 排序问题
+//	dropped_gate 实词覆盖 ≥50% 却连候选池都没进        → 闸门/候选深度/长事件截断
+//	semantic_gap 覆盖本身就 <50%                        → 库里没这么说，词面手段到顶
+//
+// 判据用的是跟召回同一套口径（retrieve.ContentTerms / Recaller.Coverage），
+// 否则归因和实际闸门会对不上：那比不给归因更糟。
+func diagnoseMiss(ctx context.Context, rc *retrieve.Recaller, nd needle, since int64, mode string, excl []string) (string, string) {
+	// 深查一次：把候选池放到 40 名，看正确会话到底在不在池里。
+	deep, _, err := rc.Recall(ctx, nd.Q, retrieve.Options{
+		Limit: 40, Snippet: 480, ExcludeSince: since, Mode: mode, Exclude: excl, NoLog: true})
+	if err != nil {
+		return "unknown", "深查失败: " + err.Error()
+	}
+	rank := 0
+	for i, h := range deep {
+		if h.SessionID == nd.Expect {
+			rank = i + 1
+			break
+		}
+	}
+	if rank > 0 {
+		return "beyond_k", fmt.Sprintf("rank@40=%d", rank)
+	}
+	// 伪会话（笔记/页/文档）没有 events 文本，覆盖度无从计算 → 直接按语义缺口记，
+	// 并在详情里标明，避免把"笔记没进池"误读成"库里没这词"。
+	if strings.Contains(nd.Expect, ":") {
+		return "semantic_gap", "伪会话（笔记/页/文档）不在池里"
+	}
+	cov, err := rc.Coverage(ctx, store.Normalize(nd.Q), []string{nd.Expect})
+	if err != nil {
+		return "semantic_gap", "覆盖度算不出来: " + err.Error()
+	}
+	c := cov[nd.Expect]
+	if c >= 0.5 {
+		return "dropped_gate", fmt.Sprintf("覆盖 %.2f 却没进池", c)
+	}
+	return "semantic_gap", fmt.Sprintf("覆盖 %.2f", c)
 }
