@@ -311,10 +311,59 @@ func TestCardLinePrefersLead(t *testing.T) {
 	if got := cardLine(c); !strings.Contains(got, "digest 里的结论段") {
 		t.Fatalf("lead 为空时该退回 digest：%q", got)
 	}
-	// 超长 lead 要按 120 字裁（预算是硬约束）
-	c.Lead = strings.Repeat("长", 300)
-	if n := len([]rune(cardLine(c))); n > 121 {
-		t.Fatalf("lead 没被裁到 120 字：%d", n)
+}
+
+// TestConclusionSegmentCutsOnLabelOnly 结论段只按" / 标签:"切，不按第一个 " / "。
+//
+// 为什么守：digest 的段正文自己就带 " / "（`a / b` 这种并列、文件路径），老代码按
+// 第一个 " / " 粗切，注入块里出现过 "...差点下结论说 ; 三件按 P2 → …" 这种断头句。
+func TestConclusionSegmentCutsOnLabelOnly(t *testing.T) {
+	in := "结论:`depends_on` / `related` 只收这两类 / 文件:a.go b.go / 命令:go test"
+	got := conclusionSegment(in)
+	if !strings.Contains(got, "只收这两类") {
+		t.Fatalf("段正文里的 \" / \" 不该断句：%q", got)
+	}
+	if strings.Contains(got, "文件:") || strings.Contains(got, "命令:") {
+		t.Fatalf("文件/命令段该被切掉：%q", got)
+	}
+	if en := conclusionSegment("Conclusion:settled / Files:a.go / Cmd:go test"); en != "settled" {
+		t.Fatalf("英文标签没认：%q", en)
+	}
+}
+
+// TestRenderInjectBudget 注入块按**名次**分预算：首条摘要长、后面短，总长不越界，
+// 而且预算不够时**先砍摘要、不砍条目**（短 id 在表头里，会话命中靠它）。
+func TestRenderInjectBudget(t *testing.T) {
+	long := strings.Repeat("结论句；", 200)
+	hits := []retrieve.Hit{
+		{SessionID: "aaaaaaaa-1", Project: "p", Title: "会话一", Score: 0.5},
+		{SessionID: "bbbbbbbb-2", Project: "p", Title: "会话二", Score: 0.4},
+		{SessionID: "cccccccc-3", Project: "p", Title: "会话三", Score: 0.3},
+	}
+	cards := map[string]string{
+		"aaaaaaaa-1": long, "bbbbbbbb-2": long, "cccccccc-3": long,
+	}
+	for _, budget := range []int{800, 1200} {
+		out := renderInject(hits, injectPrefixEN, cards, budget)
+		if n := len(out); n > budget {
+			t.Fatalf("预算 %d B 越界：%d B", budget, n)
+		}
+		for _, h := range hits {
+			if !strings.Contains(out, shortSession(h.SessionID)) {
+				t.Fatalf("预算 %d B 下丢了会话 id %s（应砍摘要、不砍条目）：\n%s", budget, h.SessionID, out)
+			}
+		}
+		// 首条摘要应该比其余条长（名次分配）
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) < 4 {
+			t.Fatalf("预算 %d B 下条目数不对：\n%s", budget, out)
+		}
+		first := len(lines[1])
+		for _, l := range lines[2:] {
+			if len(l) > first {
+				t.Fatalf("首条摘要该最长（首条 %d B，特它 %d B）：\n%s", first, len(l), out)
+			}
+		}
 	}
 }
 

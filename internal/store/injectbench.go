@@ -24,8 +24,9 @@ type InjectRecord struct {
 	FactHit    int     `json:"fact_hit"`       // 至少命中一条事实的条数
 	AvgBytes   int     `json:"avg_bytes"`
 	AvgItems   float64 `json:"avg_items"`
-	Empty      int     `json:"empty_blocks"` // 空块或漏命中
-	SessionsAt int     `json:"sessions_at"`  // 跑的时候库里有几个会话
+	Budget     int     `json:"budget,omitempty"` // 注入字节预算：800 与 1200 的命中数不是同一件事
+	Empty      int     `json:"empty_blocks"`     // 空块或漏命中
+	SessionsAt int     `json:"sessions_at"`      // 跑的时候库里有几个会话
 	CreatedAt  int64   `json:"created_at"`
 }
 

@@ -205,6 +205,13 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 				countPct(prev.SessionHit, prev.SessionN), countPct(last.SessionHit, last.SessionN))
 			continue
 		}
+		// 预算变了同理：800 B 与 1200 B 里能装的条目数不同，命中数当然不同。
+		// 老记录没有 budget 字段（0）= 当年那个 800 B 的口径。
+		if b1, b2 := budgetOf(*prev), budgetOf(last); b1 != b2 {
+			ok("%s —— 预算口径变了（%d→%d B），比率 %s → %s（不可按条数比）",
+				line, b1, b2, countPct(prev.SessionHit, prev.SessionN), countPct(last.SessionHit, last.SessionN))
+			continue
+		}
 		// 噪声带宽（§68）：这套度量本身会抖 —— pro 档走向量路，向量超时（默认 300 ms）会让
 		// 个别查询静默降级，同一份库同一份代码实测 43/60 与 41/60 都出现过。
 		// 所以单条差异不当回归：两个指标都按**条数**算带宽，单次快照容忍 ±2 条，
@@ -234,6 +241,14 @@ func countPct(a, b int) string {
 		return "-"
 	}
 	return fmt.Sprintf("%d/%d（%.0f%%）", a, b, float64(a)/float64(b)*100)
+}
+
+// budgetOf 记录里的预算；老记录没有这个字段（0）= 当年的 800 B 口径。
+func budgetOf(r store.InjectRecord) int {
+	if r.Budget > 0 {
+		return r.Budget
+	}
+	return 800
 }
 
 // dbSizeCheck 体检里的「库该不该压实」。

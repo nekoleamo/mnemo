@@ -219,7 +219,7 @@ func benchInjectCmd() *cobra.Command {
 					SessionN: nSess, SessionHit: hitSess,
 					FactN: nFacts, FactHit: hitFacts,
 					AvgBytes: totalBytes / len(rows), AvgItems: float64(totalItems) / float64(len(rows)),
-					Empty: len(fails), SessionsAt: sessionsAt,
+					Budget: budget, Empty: len(fails), SessionsAt: sessionsAt,
 				}
 				if err := db.SaveInjectRecord(rec); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
@@ -240,7 +240,7 @@ func benchInjectCmd() *cobra.Command {
 	f := c.Flags()
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	f.StringVar(&setPath, "set", "bench/golden/paraphrase-60.jsonl", "评测集（可选 expect_facts 字段）")
-	f.IntVar(&budget, "budget", 800, "注入字节预算（与线上 inject 默认一致）")
+	f.IntVar(&budget, "budget", DefaultInjectBudget, "注入字节预算（与线上 inject 默认一致，同一个常量）")
 	f.IntVar(&limit, "limit", 3, "最多几条会话（与线上默认一致）")
 	f.Float64Var(&minScore, "min-score", 0.02, "注入的分数下限（与线上默认一致）")
 	f.BoolVar(&save, "save", false, "把四个数落库（meta.inject_baseline，doctor 会报趋势）")
