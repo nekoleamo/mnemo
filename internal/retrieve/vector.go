@@ -234,8 +234,36 @@ func (r *Recaller) vectorHitsPrefetched(ctx context.Context, query string, opt O
 			evn = m
 		}
 	}
+	// 相似度幅度（`MNEMO_VECTOR_SIM`，默认 0 = 现状纯名次）。
+	//
+	// 现状只吃名次，把 TopSessions 返回的余弦扔了：「相似度 0.91 的第 2 名」和
+	// 「相似度 0.42 的第 2 名」拿一样的分。2026-11-30 在本地英文集上量到这个代价：
+	// en-holdout 11 条漏召里 5 条 gold 与 top1 的分差在 0.005 量级 —— 正是名次台阶本身。
+	// 1 = 线性乘 cos；2 = 归一化到 (cos-min)/(1-min)（会整体压低向量通道的均值）。
+	simMode := envInt("MNEMO_VECTOR_SIM", 0)
+	min := envFloat("MNEMO_VECTOR_MIN", vectorDefMin)
+	simTop := 0.0
+	if len(scored) > 0 {
+		simTop = scored[0].Score
+	}
 	for rank, s := range scored {
 		bonus := w / (k + float64(rank+1))
+		switch simMode {
+		case 1:
+			bonus *= s.Score
+		case 2:
+			if d := 1 - min; d > 0 {
+				bonus *= math.Max(0, (s.Score-min)/d)
+			}
+		case 3:
+			// 相对幅度：以本次查询的最高余弦为 1，其余按比例衰减。
+			// 为什么不直接乘 cos（上面 case 1）：那等于把整条通道的均值压到 cos 量级
+			// （实测 en-80 hit@1 37→34、en-holdout 29→24、paraphrase 14→11），
+			// 与"降低 MNEMO_PRIOR_VECTOR"同效，而那条路早就量过是掉分的。
+			if simTop > 0 {
+				bonus *= s.Score / simTop
+			}
+		}
 		if n := evn[s.ID]; n > 200 {
 			bonus /= 1 + damp*math.Log10(float64(n)/200.0)
 		}

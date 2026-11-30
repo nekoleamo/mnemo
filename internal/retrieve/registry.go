@@ -164,6 +164,7 @@ var weights = []WeightSpec{
 	{"MNEMO_PRIOR_VECTOR", "向量", "2.8", "向量路权重（§60：2.8 是 notes-20 一条不掉的最后一点）", "float"},
 	{"MNEMO_VECTOR", "向量", "按档位", "开/关向量召回（覆盖 tier）", "int"},
 	{"MNEMO_VECTOR_MAIN", "向量", "1", "向量路进主链路（1 = 默认走；0 = 退回只在 fix/orient）", "int"},
+	{"MNEMO_VECTOR_SIM", "向量", "0", "向量 bonus 是否保留相似度幅度（0=纯名次；1=乘 cos；2=归一化；3=以本次最高余弦为 1 的相对幅度）", "int"},
 	{"MNEMO_VECTOR_MIN", "向量", "0.35", "向量命中最小余弦", "float"},
 	{"MNEMO_VECTOR_TOP", "向量", "0", "向量路取前几个（0 = 按预算）", "int"},
 	{"MNEMO_VECTOR_WEAK", "向量", "20", "词法候选少于这个数时才补向量（fallback 模式）", "int"},
