@@ -547,7 +547,9 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	// **不扩候选**：只在已经返回的这些里重排。曾经试过"先把深度抬到 20 再重排"，
 	// 实测更差（en-holdout 37→26：把 9~20 名里"分高但不对"的会话顶上来），而且改动
 	// 候选集会破坏"通道只动名次"的纪律。
-	if r.rerankOn() && rerankLangOK(query) && rerankWorthIt(hits) {
+	// inject 档不开重排：注入只展示 3 条、丢弃尾部，顺序几乎不影响命中（bench inject 开/关
+	// 四组数逐项不变），而每轮注入的 p50 会从 59 → 124 ms（3 段重排 ≈ 65 ms/轮）。
+	if r.rerankOn() && opt.Mode != string(ModeInject) && rerankLangOK(query) && rerankWorthIt(hits) {
 		if reranked, ok := r.rerankHead(ctx, query, hits); ok {
 			hits = reranked
 			st.Cands["rerank"] = len(hits)

@@ -89,12 +89,20 @@ func rerankWorthIt(hits []Hit) bool {
 	}
 	// MNEMO_RERANK_GATE：lex（默认）= 首名有任何词法路命中（cjk/fts/trgm）就不重排；
 	// trgm = 只有子串命中才跳过（放宽：paraphrase @1 +7，但 xling −1、p95 360ms）。
+	// 伪会话（笔记/页/文档）不重排：它们的 lane 是 note/page/doc，不是 cjk/fts/trgm，
+	// 会从词法闸漏过去。实测 notes-20 开重排后 p50 24 → 219 ms / p95 33 → 310 ms，
+	// 命中数一条没变；代价是 needles-950 @1 637→635（2 题的正确会话原本靠"把笔记降下去"才到第 1）。
+	if strings.HasPrefix(hits[0].SessionID, "note:") ||
+		strings.HasPrefix(hits[0].SessionID, "page:") ||
+		strings.HasPrefix(hits[0].SessionID, "doc:") {
+		return false
+	}
 	lexical := strings.TrimSpace(os.Getenv("MNEMO_RERANK_GATE")) != "trgm"
 	for _, l := range hits[0].Lanes {
 		if strings.HasPrefix(l, "trgm") {
 			return false
 		}
-		if lexical && (strings.HasPrefix(l, "cjk") || strings.HasPrefix(l, "fts")) {
+		if lexical && (strings.HasPrefix(l, "cjk") || strings.HasPrefix(l, "fts") || strings.HasPrefix(l, "note")) {
 			return false
 		}
 	}
