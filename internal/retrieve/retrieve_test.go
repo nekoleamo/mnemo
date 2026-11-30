@@ -822,3 +822,101 @@ func TestLooksLikeBlob(t *testing.T) {
 		}
 	}
 }
+
+func TestOrFallbackGate(t *testing.T) {
+	// 英文分支默认关（弃答假阳性 1/25→22/25，见文档）；这里显式打开来验闸门形状。
+	t.Setenv("MNEMO_OR_FALLBACK_EN", "1")
+	cases := []struct {
+		q    string
+		want bool
+	}{
+		{"What degree did I graduate with?", true}, // 英文自然问句：该兜底
+		{"How long is my daily commute to work?", true},
+		{"error code", false},                       // 两词：不兜底
+		{"host_usage_stats error code path", false}, // 含 _ ：标识符查询
+		{"docs/mnemo/readme missing link", false},   // 含 / ：路径查询
+		{"沙箱里跑构建脚本总失败因为权限不够啊", true},                // ≥8 汉字：老行为
+		{"沙箱", false},                               // 短中文：不兜底
+		{"a b c d e", false},                        // 全虚词
+	}
+	for _, c := range cases {
+		if got := orFallbackOK(store.Normalize(c.q)); got != c.want {
+			t.Errorf("orFallbackOK(%q) = %v, want %v", c.q, got, c.want)
+		}
+	}
+}
+
+// TestOrFallbackDefaultOff 英文分支默认是关的（中文长句兜底照旧开）。
+func TestOrFallbackDefaultOff(t *testing.T) {
+	t.Setenv("MNEMO_OR_FALLBACK_EN", "")
+	if orFallbackOK(store.Normalize("What degree did I graduate with?")) {
+		t.Fatal("英文兜底应默认关")
+	}
+	if !orFallbackOK(store.Normalize("沙箱里跑构建脚本总失败因为权限不够啊")) {
+		t.Fatal("中文长句兜底不应受影响")
+	}
+}
+
+// TestCoverageFilter 兜底轮的会话级覆盖闸门：只沾一个实词的会话被剔除，
+// 覆盖够的留下；单实词查询与全中文查询都不启用闸门；全剔光时返回空（上层早退 = 不注入）。
+func TestCoverageFilter(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count) VALUES ('t1','pi','pi','/tmp/p',10,'会话t1',1),('t2','pi','pi','/tmp/p',11,'会话t2',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: "t1", TurnIdx: 1, TS: 10, Role: "assistant", Kind: "turn", Text: "sandbox build script permission denied"},
+		{SessionID: "t2", TurnIdx: 1, TS: 11, Role: "assistant", Kind: "turn", Text: "sandbox unrelated chatter"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventsOf := func(sid string) []int64 {
+		rows, err := db.R().Query(`SELECT id FROM events WHERE session_id = ?`, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, id)
+		}
+		return out
+	}
+	t1, t2 := eventsOf("t1"), eventsOf("t2")
+	r := New(db)
+	// 单实词查询：闸门不启用（原样返回），避免把"精确标识符 + 一个词"的查询削掉
+	got, err := r.coverageFilter(context.Background(), store.Normalize("sandbox"), [][]int64{t1, t2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got[0]) != len(t1) || len(got[1]) != len(t2) {
+		t.Fatalf("单实词查询不该被过滤: %+v", got)
+	}
+	// 三个实词：t1 覆盖 3/3 留下，t2 只 1/3 被剔
+	got, err = r.coverageFilter(context.Background(), store.Normalize("sandbox build script"), [][]int64{t1, t2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got[0]) != len(t1) {
+		t.Fatalf("t1 覆盖 3/3 应留下: %+v", got)
+	}
+	if len(got[1]) != 0 {
+		t.Fatalf("t2 只覆盖 1/3 应被剔: %+v", got)
+	}
+	// 全部覆盖不足 → 全空，上层早退（弃答路径）
+	got, err = r.coverageFilter(context.Background(), store.Normalize("sandbox zzzqqqx wwwvvvy"), [][]int64{t1, t2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, l := range got {
+		total += len(l)
+	}
+	if total != 0 {
+		t.Fatalf("覆盖不足时应全剔空: %+v", got)
+	}
+}

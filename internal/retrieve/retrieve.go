@@ -167,22 +167,34 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	lanes := buildLanes(norm, bigram, false, opt.ExcludeSince)
 	results, errs := r.runLanes(ctx, lanes, opt.ExcludeSince)
 
-	// AND 全空而查询有多个词时，退回 OR 再试一次（多词中文查询按整串短语匹配必然 0 命中）
-	totalRows := 0
-	for _, res := range results {
-		totalRows += len(res)
-	}
-	// 兜底轮的代价是"假阳性"：随机串里也能切出「在的」这类高频 2 字块。
-	// 因此只在「长中文查询」（≥8 字，真的是一句人话）且能切出 ≥2 块时才启用。
-	if totalRows == 0 && longCJKQuery(norm) && len(orTerms(norm)) > 1 {
-		lanes = buildLanes(norm, bigram, true, opt.ExcludeSince)
-		results, errs = r.runLanes(ctx, lanes, opt.ExcludeSince)
+	// AND 全空时退回逐词 OR 再试一次（多词中文按整串短语必 0 命中；英文自然问句逐词 AND 也必 0）。
+	// 两个坑都踩过：
+	// ① 原只在「≥8 汉字」触发 → 英文长问候选恒为 0（LongMemEval-S base 原句 59/60 题候选 = 0）；
+	// ② 兜底结果若与精确/语义通道等权竞争，200 条 OR 候选会把唯一一条精确命中挤到第 2 名
+	//    （实测 en-80 hit@1 40→2、en-holdout 29→1）→ 因此兜底轮带折扣权重 MNEMO_OR_W（默认 0.3）。
+	var orLanes []lane
+	var orResults [][]int64
+	if lexicalRows(results) == 0 && orFallbackOK(norm) {
+		orLanes = buildLanes(norm, bigram, true, opt.ExcludeSince)
+		var orErrs []error
+		orResults, orErrs = r.runLanes(ctx, orLanes, opt.ExcludeSince)
+		// 英文分支补一层「会话级实词覆盖」闸门（AND-lite）：兜底候选的 bm25 名次只反映
+		// "一个常用词命中"，实测不加它 hit@1 2/60、加它 18/60（见 orfallback.go 顶部）。
+		if !longCJKQuery(norm) && envInt("MNEMO_OR_COVER_GATE", 1) == 1 {
+			var cerr error
+			orResults, cerr = r.coverageFilter(ctx, norm, orResults)
+			if cerr != nil {
+				return nil, st, cerr
+			}
+		}
+		errs = append(errs, orErrs...)
 	}
 
 	// PRF：只在第一轮"饿着"的时候补一轮，且权重只有正路的 1/3。
 	// 实测：无条件启用 + 等权会把 hit@1 从 851 打到 735（扩展词把精确命中挤掉）。
 	weights := make([]float64, len(results))
 	cntW := envFloat("MNEMO_LANE_COUNT_W", 0.3)
+	orW := envFloat("MNEMO_OR_W", 0.3)
 	for i, ln := range lanes {
 		if strings.HasSuffix(ln.name, "_cnt") {
 			weights[i] = cntW
@@ -190,6 +202,12 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		}
 		weights[i] = 1.0
 	}
+	// 兜底轮的 lane 接在正路之后，权重单独给（见上方注释）
+	for range orResults {
+		weights = append(weights, orW)
+	}
+	lanes = append(lanes, orLanes...)
+	results = append(results, orResults...)
 	// 三路全错才算失败；单路错降级继续（doctor 通过 query_log 观察）
 	alive := 0
 	var firstErr error
@@ -260,6 +278,30 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	if !vectorFallbackGate() || len(ids) < envInt("MNEMO_VECTOR_WEAK", 20) {
 		vecBonus = r.vectorHitsPrefetched(ctx, query, opt, vecPre)
 	}
+	// OR 兜底：AND 全空、且语义/笔记/页/卡/文档/合成这一圈**也全空**时，退回逐词 OR 再试一次。
+	// 位置在这里（而不是词法轮之后）是踩过坑的：OR 轮的命中集极大，若与精确/语义通道同场竞争，
+	// RRF 会把唯一一条精确命中挤到第 2 名 —— 实测 en-80 hit@1 40→2、en-holdout 29→1。
+	// 兜底只在真空里填，非空查询一位不变。
+	if len(ids) == 0 && len(synth) == 0 && len(vecBonus) == 0 && len(noteBonus) == 0 &&
+		len(pageBonus) == 0 && len(cardBonus) == 0 && len(docBonus) == 0 && orFallbackOK(norm) {
+		orLanes := buildLanes(norm, bigram, true, opt.ExcludeSince)
+		orResults, orErrs := r.runLanes(ctx, orLanes, opt.ExcludeSince)
+		for i, ln := range orLanes {
+			if orErrs[i] != nil || !ln.ok || ln.arg == "" {
+				continue
+			}
+			st.Cands[ln.name] += len(orResults[i])
+			for rank, id := range orResults[i] {
+				scores[id] += 1.0 / (k + float64(rank+1))
+				lanesOf[id] = append(lanesOf[id], ln.name)
+			}
+		}
+		ids = ids[:0]
+		for id := range scores {
+			ids = append(ids, id)
+		}
+	}
+
 	if len(ids) == 0 && len(synth) == 0 &&
 		len(vecBonus) == 0 && len(noteBonus) == 0 && len(pageBonus) == 0 &&
 		len(cardBonus) == 0 && len(docBonus) == 0 {
@@ -1353,6 +1395,65 @@ func longCJKQuery(norm string) bool {
 		}
 	}
 	return cjk >= 8
+}
+
+// lexicalRows 词法轮的总行数（fts + cjk + trgm 三条主路之和）。
+// 等于 0 说明这批查询词一个都没命中，才轮到 OR 兜底。
+func lexicalRows(results [][]int64) int {
+	n := 0
+	for _, r := range results {
+		n += len(r)
+	}
+	return n
+}
+
+// orStopwords 英文虚词表：只用于「这句话是不是真的一问」的判定，不进检索式。
+var orStopwords = map[string]bool{
+	"what": true, "which": true, "who": true, "when": true, "where": true, "why": true, "how": true,
+	"did": true, "do": true, "does": true, "was": true, "were": true, "is": true, "are": true,
+	"the": true, "a": true, "an": true, "i": true, "me": true, "my": true, "we": true, "our": true,
+	"you": true, "your": true, "it": true, "its": true, "he": true, "she": true, "they": true,
+	"of": true, "to": true, "in": true, "on": true, "at": true, "for": true, "with": true,
+	"and": true, "or": true, "but": true, "if": true, "then": true, "that": true, "this": true,
+	"from": true, "by": true, "about": true, "as": true, "not": true, "no": true, "yes": true,
+	"have": true, "has": true, "had": true, "be": true, "been": true, "can": true, "could": true,
+	"would": true, "should": true, "there": true, "their": true, "them": true, "us": true,
+}
+
+// orFallbackOK 判断「AND 全空时该不该退回 OR 兜底」。
+//
+// 为什么要有英文分支（2026-11-29）：兜底原只在「≥8 汉字」触发，英文自然问句
+// （"What car issue did I first report?"）逐词 AND 必然 0 命中 → 候选为空、召回空转。
+// LongMemEval-S 实测：base 档原句 59/60 题候选数 = 0（命中即第 1 名，排名算法没被考到）。
+//
+// 为什么不按「词数够就兜底」：兜底命中集极大，假阳性是最贵的错误（注入错的记忆比不注入更糟）。
+// 所以要求：① ≥4 个词（"error code" 这类两词查询不兜底）② ≥2 个非虚词
+// ③ 不含标识符/代码形状字符（`/ \ _ = ( ) $` 这些要的是逐字命中，OR 只带噪声）。
+// 只在 AND 全空时调用，正常查询的行为一位不变；`MNEMO_OR_FALLBACK_EN=0` 可整条关掉。
+func orFallbackOK(norm string) bool {
+	if len(orTerms(norm)) < 2 {
+		return false
+	}
+	if longCJKQuery(norm) {
+		return true
+	}
+	if envInt("MNEMO_OR_FALLBACK_EN", 0) == 0 {
+		return false
+	}
+	if strings.ContainsAny(norm, "/\\_=()$[]{}<>|;") {
+		return false
+	}
+	words := strings.Fields(norm)
+	if len(words) < envInt("MNEMO_OR_MIN_WORDS", 4) {
+		return false
+	}
+	content := 0
+	for _, w := range words {
+		if len(w) >= 2 && !orStopwords[strings.ToLower(w)] {
+			content++
+		}
+	}
+	return content >= 2
 }
 
 // orTerms 兜底轮的检索词：先按空格切；中文长句（无空格）按不重叠的 2 字块切。
