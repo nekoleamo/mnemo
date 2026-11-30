@@ -8,3 +8,7 @@ xling-69
 notes-20
 en-80
 en-holdout
+# multi-pages：多证据集（真值分布在 2~8 个会话，`expect_sessions`）。它的重点指标是
+# **R@8（证据覆盖率）**，而 bench_results 还没有这一列 —— 落库的只有 hit@k，
+# 所以趋势页只反映"至少命中一个真值会话"，覆盖退化要看 `bench eval` 直接跑出来的表。
+multi-pages

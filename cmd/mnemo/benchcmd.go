@@ -23,15 +23,40 @@ import (
 // needle 一条自带真值的评测查询（真值由数据本身定义：某个路径只被一个会话碰过）。
 type needle struct {
 	Q      string `json:"q"`
-	Kind   string `json:"kind"` // path | title | error | cmd | nohit
+	Kind   string `json:"kind"` // path | title | error | cmd | nohit | multi
 	Expect string `json:"expect_session,omitempty"`
-	Source string `json:"source,omitempty"` // 出处（事件 id / 路径）
-	Note   string `json:"note,omitempty"`
+	// ExpectSessions 多证据集的**全部**真值会话（LoCoMo cat1 那类：一个问题的证据
+	// 分布在好几个会话里）。与 Expect 二选一；两个都有时并成一组真值（去重）。
+	// 有它时 bench eval 额外报 R@k（读到几个真值会话 / 应读几个）。
+	ExpectSessions []string `json:"expect_sessions,omitempty"`
+	// EvidenceTerms 多证据集的"证据词"（页关键词）：每个真值会话至少要命中其中一个。
+	// `bench verify` 靠它在语料变化后复查（会话被删/改写到不再提这个主题 → 真值脏了）。
+	EvidenceTerms []string `json:"evidence_terms,omitempty"`
+	Source        string   `json:"source,omitempty"` // 出处（事件 id / 路径）
+	Note          string   `json:"note,omitempty"`
 	// LabelIssue 真值本身有问题（期望会话里没有查询词）→ 不进 hit@k 分母。
 	LabelIssue bool `json:"label_issue,omitempty"`
 	// Facts 注入评测用：这段记忆里"必须能被说出来"的关键事实（零模型子串判）。
 	// 只测会话命中率的话，"把整段摘要塞进 800 B"也能满分 —— 那不是我们要的注入。
 	Facts []string `json:"expect_facts,omitempty"`
+}
+
+// truths 这条查询的全部真值会话（单真值集就是那一个）。
+//
+// 为什么真值是个**集合**：多证据集的真值本来就多于一个，hit@k 取“命中任意一个”，
+// R@k 取“覆盖了几个” —— 两个指标共用同一份真值，不允许各算一套。
+func (n needle) truths() []string {
+	out := make([]string, 0, len(n.ExpectSessions)+1)
+	seen := map[string]bool{}
+	for _, s := range append([]string{n.Expect}, n.ExpectSessions...) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 func benchCmd() *cobra.Command {
@@ -56,6 +81,7 @@ func benchNeedlesCmd() *cobra.Command {
 		seed            int64
 		profile         string
 		only            string
+		multi           bool
 	)
 	c := &cobra.Command{
 		Use:   "needles",
@@ -97,6 +123,18 @@ func benchNeedlesCmd() *cobra.Command {
 				"path": paths, "title": titles, "error": errorsN, "cmd": cmdsN, "nohit": noHitN,
 			}
 			var set []needle
+			if multi {
+				// 多证据集走另一条生成路（素材是页，不是事件片段），与模板无关。
+				got, err := genMultiNeedles(db)
+				if err != nil {
+					return fmt.Errorf("生成多证据集：%w", err)
+				}
+				if len(got) == 0 {
+					return fmt.Errorf("库里的页没有可用的多证据素材（需要 2~6 个成员、且成员会话里出现该页关键词）")
+				}
+				set = got
+				tmpl = nil
+			}
 			for _, name := range tmpl {
 				t, ok := needleTemplates[name]
 				if !ok {
@@ -135,6 +173,18 @@ func benchNeedlesCmd() *cobra.Command {
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "域包：%s（模板 %s）\n", pack.Name, strings.Join(tmpl, "/"))
 			fmt.Fprintf(cmd.OutOrStdout(), "生成 %d 条 → %s\n分类：%v\n", len(set), outPath, got)
+			if multi {
+				var n int
+				sum := 0
+				for _, x := range set {
+					n++
+					sum += len(x.ExpectSessions)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "多证据集：%d 条查询 · 平均 %.1f 个真值会话（R@8 的分母是覆盖率，不是命中率）\n",
+					n, float64(sum)/float64(n))
+				fmt.Fprintln(cmd.OutOrStdout(), "下一步：mnemo bench eval --set "+outPath+"（看表格里的 R@8 列）")
+				return nil
+			}
 			fmt.Fprintln(cmd.OutOrStdout(), "下一步：mnemo bench verify --set "+outPath+"（污染检查：真值是否唯一）")
 			return nil
 		},
@@ -149,6 +199,8 @@ func benchNeedlesCmd() *cobra.Command {
 	c.Flags().Int64Var(&seed, "seed", 1, "随机种子")
 	c.Flags().StringVar(&profile, "domain", "", "用哪个域包的模板（默认取 meta.domain）")
 	c.Flags().StringVar(&only, "only", "", "只造这几类（逗号分隔，覆盖域包的模板列表）")
+	c.Flags().BoolVar(&multi, "multi", false,
+		"造多证据集（真值分布在多个会话：expect_sessions），素材取 pages 的成员会话，每页一条")
 	return c
 }
 
@@ -338,9 +390,12 @@ func benchEvalCmd() *cobra.Command {
 			type agg struct {
 				n, h1, h3, h8, fp int
 				rrSum             float64
-				lats              []int
-				diag              map[string]int // 漏召归因（--diagnose）
-				diagSamples       []string
+				// R@8 多证据覆盖：nR8 是“带多个真值的条目数”，r8Sum 是逐条的覆盖比例之和。
+				// 分母只算多真值条目 —— 单真值条目上它恒等于 hit@8，掺进平均数只会稀释信号。
+				nR8, r8Sum  float64
+				lats        []int
+				diag        map[string]int // 漏召归因（--diagnose）
+				diagSamples []string
 			}
 			// 归因三类：修法完全不同，所以必须分开数。
 			//   beyond_k     —— 正确会话进了候选池，只是排在 k 之后（排序问题）
@@ -360,10 +415,11 @@ func benchEvalCmd() *cobra.Command {
 			var skipped, labelIssue int
 
 			for _, nd := range set {
-				// 没有 expect_session 的条目（如 slices.jsonl 的事实型基线）不进 hit@k 统计，
+				truths := nd.truths()
+				// 没有真值的条目（如 slices.jsonl 的事实型基线）不进 hit@k 统计，
 				// 但也不能让 [:8] 直接 panic —— 缺真值的集合只能自己另算指标。
 				// note_nohit 例外：它没有真值，但要比「笔记是否被误召」。
-				if nd.Kind != "nohit" && nd.Kind != "note_nohit" && nd.Expect == "" {
+				if nd.Kind != "nohit" && nd.Kind != "note_nohit" && len(truths) == 0 {
 					skipped++
 					continue
 				}
@@ -405,10 +461,21 @@ func benchEvalCmd() *cobra.Command {
 				}
 				rank := 0
 				for i, h := range hits {
-					if h.SessionID == nd.Expect {
+					if containsStr(truths, h.SessionID) {
 						rank = i + 1
 						break
 					}
+				}
+				// 多证据覆盖：前 8 里读到了几个真值会话。
+				if len(truths) > 1 {
+					got := 0
+					for _, h := range hits {
+						if containsStr(truths, h.SessionID) {
+							got++
+						}
+					}
+					a.nR8++
+					a.r8Sum += float64(got) / float64(len(truths))
 				}
 				if rank == 1 {
 					a.h1++
@@ -422,9 +489,15 @@ func benchEvalCmd() *cobra.Command {
 				} else {
 					if len(misses) < showMiss {
 						// 期望会话可能是笔记的伪会话 ID（note:<id>，6~8 字符）：不能直接 nd.Expect[:8]
-						misses = append(misses, fmt.Sprintf("%-6s %-46s → %s", nd.Kind, truncRunes(nd.Q, 44), truncRunes(nd.Expect, 8)))
+						// 多证据集只报共几条真值（逐条列出来会把终端塞满）
+						tag := truncRunes(truths[0], 8)
+						if len(truths) > 1 {
+							tag = fmt.Sprintf("%s+%d", tag, len(truths)-1)
+						}
+						misses = append(misses, fmt.Sprintf("%-6s %-46s → %s", nd.Kind, truncRunes(nd.Q, 44), tag))
 					}
 					if diagnose {
+						nd.Expect = truths[0] // 归因一次只看一条（多证据集取第一条，与 hit@k 同一个口径）
 						cls, detail := diagnoseMiss(cmd.Context(), rc, nd, since, mode, excl)
 						diagNote(a, cls, fmt.Sprintf("%-34s %s", truncRunes(nd.Q, 32), detail))
 					}
@@ -437,13 +510,20 @@ func benchEvalCmd() *cobra.Command {
 			if labelIssue > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "跳过 %d 条已标注 label_issue 的条目（真值本身有问题，不进分母）\n", labelIssue)
 			}
-			lines := []string{"| 类别 | n | hit@1 | hit@3 | hit@8 | MRR | 假阳性 | p50/p95 ms |", "|---|---|---|---|---|---|---|---|"}
+			lines := []string{"| 类别 | n | hit@1 | hit@3 | hit@8 | R@8 | MRR | 假阳性 | p50/p95 ms |", "|---|---|---|---|---|---|---|---|---|"}
 			var keys []string
 			for k := range stats {
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)
 			tot := &agg{}
+			// r8 多证据覆盖率；没有多真值条目时给 "-"（分母 0 不是 0 分）
+			r8 := func(a *agg) string {
+				if a.nR8 == 0 {
+					return "-"
+				}
+				return fmt.Sprintf("%.2f", a.r8Sum/a.nR8)
+			}
 			for _, k := range keys {
 				a := stats[k]
 				tot.n += a.n
@@ -452,13 +532,15 @@ func benchEvalCmd() *cobra.Command {
 				tot.h8 += a.h8
 				tot.fp += a.fp
 				tot.rrSum += a.rrSum
+				tot.nR8 += a.nR8
+				tot.r8Sum += a.r8Sum
 				tot.lats = append(tot.lats, a.lats...)
 				mrr := 0.0
 				if a.n > 0 {
 					mrr = a.rrSum / float64(a.n)
 				}
-				lines = append(lines, fmt.Sprintf("| %s | %d | %d | %d | %d | %.2f | %d/%d | %d/%d |", k, a.n,
-					a.h1, a.h3, a.h8, mrr, a.fp, a.n, pct50(a.lats), pct95(a.lats)))
+				lines = append(lines, fmt.Sprintf("| %s | %d | %d | %d | %d | %s | %.2f | %d/%d | %d/%d |", k, a.n,
+					a.h1, a.h3, a.h8, r8(a), mrr, a.fp, a.n, pct50(a.lats), pct95(a.lats)))
 			}
 			if diagnose {
 				out := cmd.OutOrStdout()
@@ -500,8 +582,8 @@ func benchEvalCmd() *cobra.Command {
 			}
 
 			if tot.n > 0 {
-				lines = append(lines, fmt.Sprintf("| **合计** | %d | %d | %d | %d | %.2f | %d/%d | %d/%d |", tot.n,
-					tot.h1, tot.h3, tot.h8, tot.rrSum/float64(tot.n), tot.fp, tot.n, pct50(tot.lats), pct95(tot.lats)))
+				lines = append(lines, fmt.Sprintf("| **合计** | %d | %d | %d | %d | %s | %.2f | %d/%d | %d/%d |", tot.n,
+					tot.h1, tot.h3, tot.h8, r8(tot), tot.rrSum/float64(tot.n), tot.fp, tot.n, pct50(tot.lats), pct95(tot.lats)))
 			}
 			text := strings.Join(lines, "\n")
 			fmt.Fprintln(cmd.OutOrStdout(), text)
@@ -909,4 +991,14 @@ func diagnoseMiss(ctx context.Context, rc *retrieve.Recaller, nd needle, since i
 		return "dropped_gate", fmt.Sprintf("覆盖 %.2f 却没进池", c)
 	}
 	return "semantic_gap", fmt.Sprintf("覆盖 %.2f", c)
+}
+
+// containsStr 字符串切片里有没有这一项（小集合，线性扫足够）。
+func containsStr(xs []string, want string) bool {
+	for _, x := range xs {
+		if x == want {
+			return true
+		}
+	}
+	return false
 }

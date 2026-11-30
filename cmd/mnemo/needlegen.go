@@ -146,6 +146,185 @@ func genSnippetNeedles(db *store.DB, n int, kind, pred string) ([]needle, error)
 	return out, nil
 }
 
+// genMultiNeedles 多真值评测集：一个"主题"的证据分布在好几个会话里（LoCoMo cat1 那类）。
+//
+// 素材是页（pages）：一页本来就是"一簇会话"的归纳，page_sessions 记着成员会话。
+// 为什么真值只收 2~6 个成员：一个 19 个成员的页，前 8 名最多覆盖 8/19 —— R@8 结构上封顶，
+// 这种题永远拿不到高分，拿来比趋势只会白烧时间。
+//
+// 为什么还要 evidence_terms：页的成员里混着"同项目但没提这个主题"的会话，
+// 直接拿全部成员当真值会把无关会话算成漏召。所以真值 = **成员会话里出现过该页关键词的那些**，
+// 关键词一并写进 JSONL —— `bench verify` 靠它在语料变化后复查（会话被删/被改写时要能发现）。
+func genMultiNeedles(db *store.DB) ([]needle, error) {
+	rows, err := db.R().Query(`SELECT id, question, keywords FROM pages ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	type pageRow struct {
+		id             int64
+		question, kwds string
+	}
+	var pages []pageRow
+	for rows.Next() {
+		var p pageRow
+		if err := rows.Scan(&p.id, &p.question, &p.kwds); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		pages = append(pages, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var out []needle
+	seen := map[string]bool{}
+	for _, p := range pages {
+		terms := multiTerms(p.kwds)
+		if len(terms) == 0 {
+			continue
+		}
+		src := fmt.Sprintf("page:%d", p.id)
+		// ① 整页一条：真值 = 成员会话里**真的提这个主题**的那些（成员未必都提）。
+		ev, err := pageEvidence(db, p.id, terms)
+		if err != nil {
+			return nil, err
+		}
+		if len(ev) >= 2 && len(ev) <= 8 {
+			q := strings.TrimSpace(strings.ReplaceAll(p.question, " · ", " "))
+			if len([]rune(q)) < 6 {
+				q = strings.Join(terms, " ")
+			}
+			addMulti(&out, seen, q, ev, terms, src)
+		}
+		// ② 主题词组合：两三个词一起出现时，命中的会话才是"这一块"的证据（整页的成员
+		// 常有一半只是"同项目"）。这也是本机语料凑出多证据题的主要来源 —— 单个词要么
+		// 太泛（>6 个会话）要么太专（=1 个会话），组合起来才落在 2~6 这个区间。
+		for k := 2; k <= 3; k++ {
+			for _, combo := range combos(terms, k) {
+				ss, err := sessionsWithAll(db, combo)
+				if err != nil {
+					return nil, err
+				}
+				if len(ss) < 2 || len(ss) > 8 {
+					continue
+				}
+				// 查询用"词 · 词"（与 cluster 页的题面同一种形状）：检索侧看到的就是
+				// 这串词，不掺模板话术，免得模板本身影响命中。
+				addMulti(&out, seen, strings.Join(combo, " · "), ss, combo, src)
+			}
+		}
+	}
+	return out, nil
+}
+
+// pageEvidence 一页的证据会话：成员里出现过该页关键词的（按命中词数排序）。
+func pageEvidence(db *store.DB, pageID int64, terms []string) ([]string, error) {
+	rows, err := db.R().Query(`SELECT session_id FROM page_sessions WHERE page_id = ?1`, pageID)
+	if err != nil {
+		return nil, err
+	}
+	var members []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		members = append(members, sid)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	type scored struct {
+		sid string
+		hit int
+	}
+	var ev []scored
+	for _, sid := range members {
+		hit := 0
+		for _, t := range terms {
+			var c int
+			if err := db.R().QueryRow(`SELECT COUNT(*) FROM events
+				WHERE session_id = ?1 AND instr(text_norm, ?2) > 0`, sid, strings.ToLower(t)).Scan(&c); err != nil {
+				return nil, err
+			}
+			if c > 0 {
+				hit++
+			}
+		}
+		if hit > 0 {
+			ev = append(ev, scored{sid, hit})
+		}
+	}
+	sort.SliceStable(ev, func(i, j int) bool { return ev[i].hit > ev[j].hit })
+	out := make([]string, 0, len(ev))
+	for _, e := range ev {
+		out = append(out, e.sid)
+	}
+	return out, nil
+}
+
+// addMulti 去重后追加一条多证据题。
+//
+// 去重按**真值集合**而不是按题面：同一份证据换几个词重问一遍不是新题，
+// 只会把 R@8 的分母灌水（一个主题被问 8 遍，覆盖率就被它带偏）。
+func addMulti(out *[]needle, seen map[string]bool, q string, sids, terms []string, src string) {
+	sorted := append([]string(nil), sids...)
+	sort.Strings(sorted)
+	key := strings.Join(sorted, ",")
+	if seen[key] {
+		return
+	}
+	seen[key] = true
+	*out = append(*out, needle{Q: q, Kind: "multi", ExpectSessions: sids,
+		EvidenceTerms: terms, Source: src})
+}
+
+// combos 从 xs 里取 k 个的组合（k 很小，直接递归）。
+func combos(xs []string, k int) [][]string {
+	var out [][]string
+	var walk func(start int, cur []string)
+	walk = func(start int, cur []string) {
+		if len(cur) == k {
+			out = append(out, append([]string(nil), cur...))
+			return
+		}
+		for i := start; i < len(xs); i++ {
+			walk(i+1, append(cur, xs[i]))
+		}
+	}
+	walk(0, nil)
+	return out
+}
+
+// sessionsWithAll 同时含**全部**这些词的会话（按 text_norm 逐字匹配）。
+func sessionsWithAll(db *store.DB, terms []string) ([]string, error) {
+	conds := make([]string, len(terms))
+	args := make([]any, 0, len(terms))
+	for i, t := range terms {
+		conds[i] = "instr(text_norm, ?) > 0"
+		args = append(args, strings.ToLower(t))
+	}
+	rows, err := db.R().Query(`SELECT DISTINCT session_id FROM events WHERE `+strings.Join(conds, " AND ")+
+		` ORDER BY session_id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			return nil, err
+		}
+		out = append(out, sid)
+	}
+	return out, rows.Err()
+}
+
 func genNoHitNeedles(_ *store.DB, rnd *rand.Rand, n int) ([]needle, error) {
 	out := make([]needle, 0, n)
 	for i := 0; i < n; i++ {
@@ -192,6 +371,51 @@ func VerifySet(db *store.DB, cases []needle, excludes []string) ([]VerifyCase, e
 				c.Reason = fmt.Sprintf("%d 条笔记被这条负例命中（负例已失效）", nn)
 			} else {
 				c.Reason = "按笔记层判定：无笔记命中"
+			}
+			out = append(out, c)
+			continue
+		}
+
+		// 多证据条目（expect_sessions）：真值本来就多于一个，"唯一性"不是它的判据。
+		// 它要防的是另一种脏：语料变了（会话被删、被改写），列出的真值已经不再提这个主题 ——
+		// 那 R@8 的分母就是假的。所以逐条查「会话还在 + 至少命中一个证据词」。
+		if len(g.ExpectSessions) > 0 {
+			c := VerifyCase{Query: g.Q, Kind: g.Kind, Sessions: len(g.ExpectSessions),
+				Expect: strings.Join(g.ExpectSessions, ","), OK: true}
+			var bad []string
+			for _, sid := range g.ExpectSessions {
+				var n int
+				if err := db.R().QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ?1`, sid).Scan(&n); err != nil {
+					return nil, err
+				}
+				if n == 0 {
+					bad = append(bad, sid[:min(8, len(sid))]+" 已不在库里")
+					continue
+				}
+				if len(g.EvidenceTerms) == 0 {
+					continue
+				}
+				likes := make([]string, len(g.EvidenceTerms))
+				for i := range g.EvidenceTerms {
+					likes[i] = "instr(text_norm, ?) > 0"
+				}
+				args := []any{sid}
+				for _, t := range g.EvidenceTerms {
+					args = append(args, strings.ToLower(t))
+				}
+				q := `SELECT COUNT(*) FROM events WHERE session_id = ?1 AND (` + strings.Join(likes, " OR ") + `)`
+				if err := db.R().QueryRow(q, args...).Scan(&n); err != nil {
+					return nil, err
+				}
+				if n == 0 {
+					bad = append(bad, sid[:min(8, len(sid))]+" 已不再提这些证据词")
+				}
+			}
+			if len(bad) > 0 {
+				c.OK = false
+				c.Reason = "真值脏了：" + strings.Join(bad, "；")
+			} else {
+				c.Reason = fmt.Sprintf("多证据：%d 个真值会话都还在、都还提证据词", len(g.ExpectSessions))
 			}
 			out = append(out, c)
 			continue
@@ -264,4 +488,25 @@ func isPseudoSession(expect string) bool {
 		}
 	}
 	return false
+}
+
+// multiTerms 页的关键词里挑出可以当"证据词"的（去太短的、去重，最多 6 个）。
+//
+// 为什么留 6 个：关键词列是"最能代表这一页的若干个词"，组合要靠它们凑出 2~6 个会话的
+// 真值区间 —— 只留 4 个会把组合数砍掉一半（实测本机 18 条 → 13 条）。再往后
+// （第 7 个起）基本是 https/agent/user 这种到处都有的词，组合出来的真值会漂。
+func multiTerms(keywords string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, t := range strings.Fields(keywords) {
+		if len([]rune(t)) < 3 || seen[strings.ToLower(t)] {
+			continue
+		}
+		seen[strings.ToLower(t)] = true
+		out = append(out, t)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
 }
