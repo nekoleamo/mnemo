@@ -96,7 +96,7 @@ var weights = []WeightSpec{
 	{"MNEMO_COV_RERANK_W", "融合", "1.0", "重排键 = 原分 ×(1-w+w·实词覆盖)；1 = 只看覆盖（会伤答案不复述问句的会话）", "float"},
 	{"MNEMO_COV_RERANK_TOP", "融合", "20", "名次重排只看头部多少名", "int"},
 	{"MNEMO_RERANK_URL", "融合", "", "本地 cross-encoder 重排端点（llama.cpp `--rerank`）；留空 = 通道关闭（完全回滚）。只动头部名次，失败一律放行原顺序", "string"},
-	{"MNEMO_PAGE_EXPAND", "融合", "0", "页通道：查询命中页时把该页成员会话补进头部（默认关；用八套集回归证明没换位后再谈默认开）", "int"},
+	{"MNEMO_PAGE_EXPAND", "融合", "1", "页通道：查询命中页时把该页成员会话补进头部。**默认开**（2026-12-01 拍板）：闸门 3 词下 multi-pages R@8 0.63→0.78，八套集+两套注入零回归", "int"},
 	{"MNEMO_PAGE_EXPAND_KEEP", "融合", "2", "页通道插入点（保留前几名不动）", "int"},
 	{"MNEMO_PAGE_EXPAND_MIN_TERMS", "融合", "3", "页通道的闸门：查询至少有这么多词落在页的 question+keywords 里才补（实测 2 会抢真答案的名额，3 零回归）", "int"},
 	{"MNEMO_RERANK_TOPN", "融合", "20", "重排只看头部多少名（20 段 p50 215 ms / p95 290 ms，M3）", "int"},
