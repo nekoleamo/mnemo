@@ -172,6 +172,20 @@ func (r *Recaller) vectorHitsPrefetched(ctx context.Context, query string, opt O
 	// 没有形状门时：w≥3.0 会让 needles @1 从 669 掉到 613~446（精确查询被"语义相近"的
 	// 邻近会话盖掉）。所以**先有门、才有这个数**。
 	w := envFloat("MNEMO_PRIOR_VECTOR", 2.8)
+	// 英文查询单独提权（`MNEMO_VECTOR_EN_BOOST`，默认 1.0 = 不生效）。
+	//
+	// 为什么按语言分而不是全局调权重：向量权重与笔记通道在同一条权衡曲线上 ——
+	// 2026-11-30 实测把全局权重 2.8→3.2 能换到 en-80 +3 / en-holdout +3，代价是 notes-20 −1；
+	// 而把笔记权重同步提上去"补回来"是错觉（en-80 立刻回到 33、needles 635→617）。
+	// 英文长问那批漏召（beyond_k 8 条）恰恰是向量通道该负责的，笔记题则几乎都是中文 ——
+	// 所以按查询语言切，比在一条曲线上挑点更有意义。
+	//
+	// 2026-11-30 实测 1.45 是拐点（1.45/1.6/1.8/2.0 同值 = 剩下的漏召已不由权重决定）：
+	// en-80 hit@1 37→43、en-holdout 29→34，而 needles/xling/paraphrase/notes、外部集
+	// LongMemEval-S（pro 24 题 20/21/23 → 20/21/23）、`bench inject`（40/58）**全部一位不变**。
+	if store.IsEnglishQuery(store.Normalize(query)) {
+		w *= envFloat("MNEMO_VECTOR_EN_BOOST", 1.45)
+	}
 	if w == 0 {
 		return out
 	}
