@@ -17,7 +17,7 @@ func TestRefillInline(t *testing.T) {
 	t.Cleanup(func() { InlineMax = old })
 
 	// 正文 1 KB：前 256 字节是填充，尾巴上有一个只出现在末尾的标记词。
-	head := strings.Repeat("填充内容。", 40)                 // ~500 B
+	head := strings.Repeat("填充内容。", 40) // ~500 B
 	tail := "尾巴标记 zzrefillmarker 只在截断后丢掉的那一半里"
 	full := head + tail
 	if len(full) <= InlineMax {

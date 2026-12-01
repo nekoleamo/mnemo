@@ -161,6 +161,7 @@ func (d *DB) SetSourceEnabled(id string, on bool) (bool, error) {
 //   - `LENGTH(text)` 对 TEXT 返回**字符数**，而截断是按**字节**（TruncateUTF8）。中文多字节
 //     事件永远不会被数进来；
 //   - 截断保证 UTF-8 边界，实际留下来的是 inlineMax−1~−3 字节，`>= inlineMax` 连 ASCII 都漏。
+//
 // 后果：本机报 2100，真实是 **33204**（少报 16 倍），"要不要回填"这个决策的依据一直是错的。
 func (d *DB) TruncatedEvents(inlineMax int) (int64, error) {
 	if inlineMax <= 0 {
