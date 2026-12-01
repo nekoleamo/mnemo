@@ -12,6 +12,13 @@
   `feedback --drain` 落到 `query_log`，`mode=recall`）；新增 `recall --no-log` 给压测/调试。
   以前这条路一次都不记（只读连接上 `LogQuery` 是空操作、CLI 不带 `--mode` 不进记账分支），
   于是"主动查询≈没发生"其实是测量缺口 —— 实测真实调用是 **42 次 / 31 个会话**。
+- **`mnemo bench label`：给评测集里的 `label_issue` 补 reason**。三套集原有 328 条
+  "真值有问题、不进分母"的条目，**没有一条写着当初为什么标** —— 分不清"真值确实脏"和
+  "为了让数字好看而偷偷摘掉"，分母从此无人能复核。新命令用现库重新判一次并分类写回
+  （`dup:N` / `noquery` / `gone` / `contam` / `pseudo` / `stale`），默认 dry-run、`--apply` 才写、
+  写前备份（已有 `.bak` 时改带时间戳，不覆盖上一次的原始集）。`bench verify` 会警告缺 reason 的条数。
+  **不改分母、不改任何评测结果。** 本机实测：needles `dup 201 / noquery 58 / stale 4 / contam 3`、
+  paraphrase `noquery 32`、xling `dup 19 / noquery 11`（`stale` = 复检通过，需人复核）。
 - **`mnemo feedback` 的两个分母修对**：零命中只数主动查询侧（不再把 639 次注入里的 84 次空注入
   算成"召回零命中 100%"），空注入率单独报；`doc`/`ent` 与 `digest` 口径一致不计入召回。
 

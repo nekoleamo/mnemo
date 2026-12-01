@@ -16,6 +16,7 @@ mnemo.db-*
 bench/golden/*.jsonl
 # verify --mark / needles 生成器的备份文件也是本机产物
 bench/golden/*.bak
+bench/golden/*.bak-*
 
 # 编辑器/系统
 .DS_Store

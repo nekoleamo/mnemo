@@ -36,6 +36,9 @@ type needle struct {
 	Note          string   `json:"note,omitempty"`
 	// LabelIssue 真值本身有问题（期望会话里没有查询词）→ 不进 hit@k 分母。
 	LabelIssue bool `json:"label_issue,omitempty"`
+	// LabelReason 为什么摘下它（`mnemo bench label --apply` 复检现库后写回）。
+	// 没有这一列的后果：分不清"真值确实脏"和"为了让数字好看而偷偷摘掉"，两者在文件里一模一样。
+	LabelReason string `json:"label_reason,omitempty"`
 	// Project 这条查询的笔记偏置口径（默认取 --project；单条覆盖用）。
 	// 用来衡量"同一句话在两个项目都有笔记时，排序该信谁"（notes-crossproj 集）。
 	Project string `json:"project,omitempty"`
@@ -69,7 +72,7 @@ func benchCmd() *cobra.Command {
 	}
 	c.AddCommand(calibrateCmd(), benchVerifyCmd(), contaminateCmd(), benchNeedlesCmd(), benchEvalCmd(),
 		benchDocCmd(), benchDeepCmd(), benchDistillCmd(), benchTitlefitCmd(), benchScheduleCmd(), benchSweepCmd(),
-		benchInjectCmd(), benchRelSetCmd())
+		benchInjectCmd(), benchRelSetCmd(), benchLabelCmd())
 	return c
 }
 
@@ -265,6 +268,11 @@ func benchVerifyCmd() *cobra.Command {
 				return enc.Encode(map[string]any{"total": len(res), "bad": bad, "cases": res})
 			}
 			fmt.Fprintf(out, "%s：%d 条，问题 %d 条\n", setPath, len(res), bad)
+			// 分母可信度：label_issue 的 reason 是"真值确实脏"与"被偷偷摘掉"的唯一区别。
+			if miss := labelIssueMissingReason(cases); miss > 0 {
+				fmt.Fprintf(out, "⚠ %d 条 label_issue 没有 reason（`mnemo bench label --set %s --apply` 可批量补）\n",
+					miss, setPath)
+			}
 			shown := 0
 			for _, r := range res {
 				if r.OK {
