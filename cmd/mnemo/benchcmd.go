@@ -478,15 +478,32 @@ func benchEvalCmd() *cobra.Command {
 					}
 				}
 				// 多证据覆盖：前 8 里读到了几个真值会话。
+				gotIDs := make(map[string]bool, len(hits))
+				for _, h := range hits {
+					gotIDs[h.SessionID] = true
+				}
 				if len(truths) > 1 {
 					got := 0
-					for _, h := range hits {
-						if containsStr(truths, h.SessionID) {
+					for _, t := range truths {
+						if gotIDs[t] {
 							got++
 						}
 					}
 					a.nR8++
 					a.r8Sum += float64(got) / float64(len(truths))
+				}
+				// 归因**逐条真值**、且**不管头部有没有命中**：
+				// 多证据集的缺口常常是"5 条真值里只进 2 条"，只在 rank==0 时归因就看不见那 3 条
+				// （2026-12-01 实测：R@8 0.88 时漏 13 条，旧口径只归因出 8 条）。
+				if diagnose {
+					for _, truth := range truths {
+						if gotIDs[truth] {
+							continue
+						}
+						nd.Expect = truth
+						cls, detail := diagnoseMiss(cmd.Context(), rc, nd, since, mode, excl)
+						diagNote(a, cls, fmt.Sprintf("%-34s %s %s", truncRunes(nd.Q, 32), truncRunes(truth, 8), detail))
+					}
 				}
 				if rank == 1 {
 					a.h1++
@@ -506,22 +523,6 @@ func benchEvalCmd() *cobra.Command {
 							tag = fmt.Sprintf("%s+%d", tag, len(truths)-1)
 						}
 						misses = append(misses, fmt.Sprintf("%-6s %-46s → %s", nd.Kind, truncRunes(nd.Q, 44), tag))
-					}
-					if diagnose {
-						// 归因**逐条真值**做：多证据集的漏召往往是"部分证据没进池"，
-						// 只看 truths[0] 会把 5 条里漏的 4 条全部算成 1 条（R@8 的缺口看不见）。
-						gotIDs := make(map[string]bool, len(hits))
-						for _, h := range hits {
-							gotIDs[h.SessionID] = true
-						}
-						for _, truth := range truths {
-							if gotIDs[truth] {
-								continue
-							}
-							nd.Expect = truth
-							cls, detail := diagnoseMiss(cmd.Context(), rc, nd, since, mode, excl)
-							diagNote(a, cls, fmt.Sprintf("%-34s %s %s", truncRunes(nd.Q, 32), truncRunes(truth, 8), detail))
-						}
 					}
 				}
 			}
