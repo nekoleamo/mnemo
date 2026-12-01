@@ -34,6 +34,12 @@ type FeedbackRow struct {
 	LatencyMS int      `json:"latency_ms"`
 	Sids      []string `json:"sids,omitempty"` // 命中的会话（前几条，够做近因分析）
 	Hook      string   `json:"hook,omitempty"` // inject 专用：session_start 等
+	// Session 当前 harness 会话 id（pi/Claude 传进来的），与索引里的会话 id 同源。
+	// 它是"注入采纳率"的钥匙：没有它就无法把注入与"后来发生了什么"对上（见 adopt.go）。
+	Session string `json:"session,omitempty"`
+	// Keys 注入文本里的判别片段（见 InjectKeys）。存这里而不是存全文：一行 ≤6 段 ×40 字，
+	// 落库后能直接做子串匹配，且不把上下文原文再复制一份。
+	Keys []string `json:"keys,omitempty"`
 }
 
 // FeedbackPath 反馈日志路径（与库同目录，便于"整个数据目录备份/搬家"）。
@@ -112,9 +118,14 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 			if hook == "" {
 				hook = "session_start"
 			}
-			items, _ := json.Marshal(row.Sids)
+			// items_json 新格式 {sids,keys}；老行仍是纯数组，读侧两种都认（adopt.go: adoptItems）。
+			items, _ := json.Marshal(map[string]any{"sids": row.Sids, "keys": row.Keys})
+			var sid any
+			if row.Session != "" {
+				sid = row.Session
+			}
 			if _, err := tx.Exec(`INSERT INTO inject_log(session_id, ts, hook, bytes, items_json)
-				VALUES(NULL, ?1, ?2, ?3, ?4)`, row.TS, hook, row.Bytes, string(items)); err != nil {
+				VALUES(?1, ?2, ?3, ?4, ?5)`, sid, row.TS, hook, row.Bytes, string(items)); err != nil {
 				return 0, err
 			}
 		}

@@ -2,7 +2,7 @@
 //
 // ⚠ 这个文件是 **mnemo setup 的内嵌模板**（`go test ./cmd/mnemo` 会校验它存在）；
 // 装到 `~/.pi/agent/extensions/mnemo-inject.ts`。改这里 = 改所有新装机器。
-// 版本标记（doctor 用它判断"装了但可能是手工旧版"）：mnemo-hook-version: 3
+// 版本标记（doctor 用它判断"装了但可能是手工旧版"）：mnemo-hook-version: 4
 // 三道闸（缺一条都会让这层变成负担）：
 //   1. MNEMO_INJECT=0 全局关（默认开，预算 1200 B ≈ 300 token）
 //   2. prompt 少于 6 个字符不注入（"继续"、"ok" 这类追问查不出东西）
@@ -37,9 +37,13 @@ const TIMEOUT_MS = Number(process.env.MNEMO_INJECT_TIMEOUT_MS || "300");
 const MIN_PROMPT = 6;
 
 // 一轮注入的召回（stdin 喂 prompt，stdout 拿块，无命中就是空）。
-function recall(prompt: string): string {
+// sessionId：当前 pi 会话 id，记账用 —— `mnemo feedback adopt` 靠它把"注入了什么"与
+// "后来那个会话里发生了什么"对上。拿不到就照旧不传（只是那条注入无法判采纳，不影响注入本身）。
+function recall(prompt: string, sessionId?: string): string {
+  const args = ["inject", "--db", DB, "--budget", BUDGET];
+  if (sessionId) args.push("--session", sessionId);
   try {
-    return execFileSync(BIN, ["inject", "--db", DB, "--budget", BUDGET], {
+    return execFileSync(BIN, args, {
       windowsHide: true,
       input: prompt,
       encoding: "utf8",
@@ -58,14 +62,19 @@ export default function (pi: any) {
   // 同一段召回不重复注入两次：用户连说两轮一样的话时，第二块只是白烧 token。
   let last = "";
 
-  pi.on("before_agent_start", async (event: any) => {
+  pi.on("before_agent_start", async (event: any, ctx: any) => {
     try {
       if (process.env.MNEMO_INJECT === "0") return;
       if (!event || event.messageType !== "user") return;
       const prompt = String(event.prompt || "").trim();
       if ([...prompt].length < MIN_PROMPT) return;
       if (!existsSync(BIN) || !existsSync(DB)) return;
-      const block = recall(prompt);
+      // pi 的 session id 与索引里的会话 id 同源（adapter 从 session 文件名取），
+      // 所以它可以直接用来对上"后来发生了什么"。
+      const sid = typeof ctx?.sessionManager?.getSessionId === "function"
+        ? ctx.sessionManager.getSessionId()
+        : undefined;
+      const block = recall(prompt, sid);
       if (!block || block === last) return;
       last = block;
       // display: true —— 召回块要让人看得见：看不见的记忆读起来就像模型在猜。

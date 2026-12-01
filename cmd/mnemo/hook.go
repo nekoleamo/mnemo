@@ -21,7 +21,7 @@ import (
 var hookTemplate string
 
 // hookVersion 模板里的版本标记（doctor 用它判断"装的是不是旧手工版"）。
-const hookVersion = "mnemo-hook-version: 3"
+const hookVersion = "mnemo-hook-version: 4"
 
 // hookPath pi 的扩展目录（不存在 = 这台机器没装 pi）。
 func hookPath(home string) string {

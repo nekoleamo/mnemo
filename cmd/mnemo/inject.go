@@ -33,6 +33,7 @@ func injectCmd() *cobra.Command {
 		project     string
 		stdinJSON   string
 		exclFile    string
+		sessionID   string
 	)
 	c := &cobra.Command{
 		Use:   "inject [query]",
@@ -138,6 +139,9 @@ func injectCmd() *cobra.Command {
 					Kind: "inject", Mode: string(retrieve.ModeInject), Q: q,
 					Project: currentProject(project), ResultN: len(kept),
 					Bytes: len(rendered), LatencyMS: res.Stats.LatencyMS, Sids: sids,
+					// 会话归属 + 判别片段：这两个字段是"注入采纳率"的唯一依据（mnemo feedback adopt）。
+					// harness 不传 --session 时 session 为空，那条注入仍会记账，只是无法判采纳。
+					Session: sessionID, Keys: store.InjectKeys(rendered, 6),
 				})
 			}
 			out := cmd.OutOrStdout()
@@ -154,6 +158,8 @@ func injectCmd() *cobra.Command {
 	c.Flags().StringVar(&project, "project", "", "笔记排序偏向的项目（默认取当前目录名）")
 	c.Flags().StringVar(&exclFile, "exclude-sessions", "",
 		"评测用：排除这些会话（一行一个 id；空 = 不排除。出题会话里原样写着评测问题，不排掉会顶掉真值）")
+	c.Flags().StringVar(&sessionID, "session", "",
+		"当前 harness 会话 id（pi 的 ctx.sessionManager.getSessionId()）—— 记账用，`mnemo feedback adopt` 靠它对上\"后来发生了什么\"")
 	c.Flags().StringVar(&stdinJSON, "stdin-json", "",
 		"stdin 是 JSON 时从这个字段取查询（harness 钩子事件；如 Claude Code 的 prompt）")
 	return c

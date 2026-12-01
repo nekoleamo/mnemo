@@ -1,0 +1,235 @@
+package store
+
+// 注入采纳率（D1）：回答"注入了的东西，后来在那个会话里真的被用上了吗"。
+//
+// 为什么需要它（2026-12-01，路线图 §7）：注入是**唯一每轮都跑的路径**（637 次），
+// 而它的价值只有一个间接指标（"命中/空"）—— 没有任何数据回答"帮上忙了吗"。
+// 没有这个数，注入侧的每次调整（预算 / 阈值 / 取段 / 条数）都是盲调；
+// 它也是对外讲"记忆层有效"的唯一硬证据。
+//
+// 判定方式（刻意保持零模型、可解释）：
+//   - 记账时从注入文本里抽几段**判别片段**（标题 + 摘要开头，见 InjectKeys）；
+//   - 统计时在这些片段出现的**同一会话的后续 assistant 事件**里找它们；
+//   - 出现任一 → 记为采納。
+//
+// 已知边界：同一会话继续讨论同一主题时措辞天然会重复，所以这个数是**下界偏高的上限估计**
+// （宁可高估也不漏掉真采纳：漏掉会让"注入有效"被系统性低估，而那是更贵的误判）。
+
+import (
+	"encoding/json"
+	"strings"
+	"unicode/utf8"
+)
+
+// InjectKeys 从注入文本里抽判别片段（最多 max 段）。
+//
+// 注入文本的形状是 `- 标题 · 项目 · 短id：摘要`（见 cmd/mnemo/renderInject），笔记行没有摘要。
+// 所以每行抽两段：标题（判别力最强，通常是会话第一句）与摘要开头（复述概率最高）。
+func InjectKeys(rendered string, max int) []string {
+	if max <= 0 {
+		max = 6
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		if len(out) >= max {
+			return
+		}
+		s = strings.TrimSpace(strings.Trim(s, " \t-·，。、；：（）()[]【】<>《》\"'`"))
+		if utf8.RuneCountInString(s) < 4 || idLike(s) {
+			return
+		}
+		n := Normalize(s)
+		if n == "" || seen[n] {
+			return
+		}
+		seen[n] = true
+		out = append(out, s)
+	}
+	for _, line := range strings.Split(rendered, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, ">") || strings.HasPrefix(line, "⚠") {
+			continue // 前缀提示行与冲突提示行不是"注入的内容"
+		}
+		line = strings.TrimPrefix(line, "- ")
+		head, body := line, ""
+		if i := strings.Index(line, "："); i >= 0 {
+			head, body = line[:i], line[i+len("："):]
+		}
+		if i := strings.Index(head, " · "); i > 0 {
+			head = head[:i] // 表头取标题段（后面是项目与短 id）
+		}
+		add(clipRunes(head, 24))
+		add(clipRunes(body, 40))
+	}
+	return out
+}
+
+// idLike 看起来是 id / 数字 / 纯 ASCII 短串（这些做匹配会误命中，且没有判别力）。
+func idLike(s string) bool {
+	digit, alpha := 0, 0
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9':
+			digit++
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r == '-', r == '_':
+			alpha++
+		}
+	}
+	total := utf8.RuneCountInString(s)
+	return alpha+digit == total && (digit > 0 || total <= 8)
+}
+
+func clipRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:n])
+}
+
+// adoptItems 解析 inject_log.items_json。新格式 {"sids":[…],"keys":[…]}，
+// 老格式是纯数组（只有 sids）—— 两种都要读得动（老行不能因为格式变了就统计不了）。
+func adoptItems(raw string) (sids, keys []string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(raw, "[") {
+		_ = json.Unmarshal([]byte(raw), &sids)
+		return sids, nil
+	}
+	var obj struct {
+		Sids []string `json:"sids"`
+		Keys []string `json:"keys"`
+	}
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return nil, nil
+	}
+	return obj.Sids, obj.Keys
+}
+
+// AdoptRow 一次注入的采纳判定。
+type AdoptRow struct {
+	TS          int64    `json:"ts"`
+	Session     string   `json:"session"`
+	Q           string   `json:"q"`
+	Sids        []string `json:"sids"`
+	Keys        []string `json:"keys"`
+	LaterEvents int      `json:"later_events"` // 注入后该会话新增的 assistant 事件数
+	MatchedKeys int      `json:"matched_keys"`
+	Adopted     bool     `json:"adopted"`
+}
+
+// AdoptStats 采纳率汇总。
+type AdoptStats struct {
+	Since       int64             `json:"since"`
+	Injects     int               `json:"injects"`      // 窗口内的注入次数
+	WithSession int               `json:"with_session"` // 其中带会话归属的（老记录没有）
+	WithKeys    int               `json:"with_keys"`    // 其中带判别片段的
+	NoLater     int               `json:"no_later"`     // 注入后该会话没有任何新 assistant 事件（结构上不可能被用）
+	Adopted     int               `json:"adopted"`
+	ByKind      map[string][2]int `json:"by_kind"` // 笔记/会话 → [采纳, 总数]
+	Rows        []AdoptRow        `json:"rows,omitempty"`
+}
+
+// AdoptStatsOf 统计窗口内的注入采纳率。minAgeMS 用来跳过太快的新注入
+// （同一轮的 assistant 回复要一会儿才落盘，刚注入的行判"没采纳"是噪声）。
+func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int) (AdoptStats, error) {
+	st := AdoptStats{Since: since, ByKind: map[string][2]int{}}
+	cut := NowMS() - minAgeMS
+	// q 在 query_log 里（inject_log 没有这一列）：同一次注入两表各一行、ts 相同，按 ts 关联。
+	// 关联不上也没关系（老行 / 手工插入），q 只用于明细展示。
+	rows, err := d.R().Query(`SELECT i.ts, COALESCE(i.session_id,''), COALESCE(q2.q,''), COALESCE(i.items_json,'')
+		FROM inject_log i LEFT JOIN query_log q2 ON q2.ts = i.ts AND q2.mode = 'inject'
+		WHERE i.ts >= ?1 AND i.ts <= ?2 ORDER BY i.ts DESC`, since, cut)
+	if err != nil {
+		return st, err
+	}
+	type rec struct {
+		ts      int64
+		session string
+		q       string
+		sids    []string
+		keys    []string
+	}
+	var recs []rec
+	for rows.Next() {
+		var r rec
+		var items string
+		if err := rows.Scan(&r.ts, &r.session, &r.q, &items); err != nil {
+			rows.Close()
+			return st, err
+		}
+		r.sids, r.keys = adoptItems(items)
+		recs = append(recs, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return st, err
+	}
+
+	for _, r := range recs {
+		st.Injects++
+		if r.session == "" {
+			continue // 老记录没有会话归属，无法判定
+		}
+		st.WithSession++
+		if len(r.keys) == 0 {
+			continue
+		}
+		st.WithKeys++
+		kind := "session"
+		for _, s := range r.sids {
+			if strings.HasPrefix(s, "note:") {
+				kind = "note"
+				break
+			}
+		}
+		// 注入后该会话的 assistant 事件（只读文本，不上模型）。
+		evs, err := d.R().Query(`SELECT text_norm FROM events
+			WHERE session_id=?1 AND ts > ?2 AND role='assistant' ORDER BY ts LIMIT 200`,
+			r.session, r.ts)
+		if err != nil {
+			return st, err
+		}
+		var later []string
+		for evs.Next() {
+			var t string
+			if err := evs.Scan(&t); err != nil {
+				evs.Close()
+				return st, err
+			}
+			later = append(later, t)
+		}
+		evs.Close()
+		if err := evs.Err(); err != nil {
+			return st, err
+		}
+		row := AdoptRow{TS: r.ts, Session: r.session, Q: r.q, Sids: r.sids, Keys: r.keys, LaterEvents: len(later)}
+		if len(later) == 0 {
+			st.NoLater++
+		} else {
+			blob := strings.Join(later, "\n")
+			for _, k := range r.keys {
+				if strings.Contains(blob, Normalize(k)) {
+					row.MatchedKeys++
+				}
+			}
+			row.Adopted = row.MatchedKeys > 0
+			if row.Adopted {
+				st.Adopted++
+			}
+			c := st.ByKind[kind]
+			if row.Adopted {
+				c[0]++
+			}
+			c[1]++
+			st.ByKind[kind] = c
+		}
+		if detail > 0 && len(st.Rows) < detail {
+			st.Rows = append(st.Rows, row)
+		}
+	}
+	return st, nil
+}

@@ -93,7 +93,7 @@ func feedbackCmd() *cobra.Command {
 	f.IntVar(&top, "top", 5, "每类列几条")
 	f.BoolVar(&asJSON, "json", false, "JSON 输出")
 	f.BoolVar(&drain, "drain", false, "先把 feedback.jsonl 落库再汇总")
-	c.AddCommand(feedbackPurgeEvalCmd(&dbPath))
+	c.AddCommand(feedbackPurgeEvalCmd(&dbPath), feedbackAdoptCmd(&dbPath))
 	return c
 }
 
@@ -194,4 +194,103 @@ func evalSetQueries(dir string) ([]string, error) {
 		fh.Close()
 	}
 	return out, nil
+}
+
+// feedbackAdoptCmd 注入采纳率：注入了的内容，后来在同一个会话里被用上了吗。
+//
+// 为什么这个数最值钱（2026-12-01，路线图 §7-D1）：注入是**唯一每轮都跑的路径**
+// （线上 637 次），但此前只有一个间接指标（"命中/空"）。没有这个数，
+// 预算 / 阈值 / 取段 / 条数的每一次调整都是盲调；它也是对外讲"记忆层有效"的唯一硬证据。
+//
+//	① inject --session <id> 记账时写入会话 id 与判别片段（Keys）
+//	② maintain 落库到 inject_log
+//	③ 本命令：在同一会话的**后续 assistant 事件**里找那些片段
+//
+// 口径提醒：同一会话继续讨论同一主题时措辞天然会重复 ⇒ 这个数是**偏高**的估计；
+// "注入后该会话没有任何新 assistant 事件"的行单独计数，它们结构上不可能被用到。
+func feedbackAdoptCmd(dbPath *string) *cobra.Command {
+	var days, detail int
+	var minAge time.Duration
+	var asJSON, drain bool
+	c := &cobra.Command{
+		Use:   "adopt",
+		Short: "注入采纳率：注入的内容后来在同一个会话里被复述了吗（零模型、可解释）",
+		Long: `统计"注入 → 后续 assistant 事件复述"的比例，按来源（笔记/会话）分层。
+
+  mnemo feedback adopt                # 近 14 天
+  mnemo feedback adopt --days 30 --detail 10   # 看具体哪几条被用了、哪几条没被用
+  mnemo feedback adopt --json         # 给脚本 / 面板用
+
+口径：抓注入文本里的**判别片段**（标题 + 摘要开头，≤6 段），在**同一会话、注入之后**的
+assistant 事件里做子串匹配。零模型、可解释、可复现；但同主题继续讨论会天然复述，
+所以它是偏高估计（下界偏高的上限），看趋势与分层差异比看绝对值更有意义。`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(*dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			out := cmd.OutOrStdout()
+			if drain || true { // 先把 jsonl 落库：不落库就永远看不到今天的注入
+				if n, err := db.DrainFeedback(store.FeedbackPath(*dbPath)); err == nil && n > 0 && !asJSON {
+					fmt.Fprintf(out, "已落库 %d 条反馈\n\n", n)
+				}
+			}
+			since := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+			st, err := db.AdoptStatsOf(since, minAge.Milliseconds(), detail)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(st)
+			}
+			if st.Injects == 0 {
+				fmt.Fprintf(out, "近 %d 天没有注入记录\n", days)
+				return nil
+			}
+			fmt.Fprintf(out, "近 %d 天注入 %d 次：带会话归属 %d 次（可判定）、其中带判别片段 %d 次\n",
+				days, st.Injects, st.WithSession, st.WithKeys)
+			if st.WithKeys == 0 {
+				fmt.Fprintln(out, "\n没有可判定的注入 —— 需要 harness 传 `mnemo inject --session <id>`（pi 扩展 v4 起会传）。")
+				return nil
+			}
+			judged := st.WithKeys - st.NoLater
+			if judged > 0 {
+				fmt.Fprintf(out, "可判定 %d 次（另 %d 次注入后该会话没有新的 assistant 事件）\n", judged, st.NoLater)
+				fmt.Fprintf(out, "**采纳 %d / %d = %.0f%%**\n", st.Adopted, judged, 100*float64(st.Adopted)/float64(judged))
+			} else {
+				fmt.Fprintf(out, "可判定 0 次（%d 次注入后该会话都没有新 assistant 事件）\n", st.NoLater)
+			}
+			if len(st.ByKind) > 0 {
+				fmt.Fprintln(out, "\n按来源（笔记 vs 会话）：")
+				for _, k := range []string{"note", "session"} {
+					if v, ok := st.ByKind[k]; ok && v[1] > 0 {
+						fmt.Fprintf(out, "  %-8s 采纳 %d / %d = %.0f%%\n", k, v[0], v[1], 100*float64(v[0])/float64(v[1]))
+					}
+				}
+			}
+			if len(st.Rows) > 0 {
+				fmt.Fprintln(out, "\n明细（最近几条）：")
+				for _, r := range st.Rows {
+					mark := "未采纳"
+					if r.Adopted {
+						mark = fmt.Sprintf("采纳(%d/%d 段命中)", r.MatchedKeys, len(r.Keys))
+					}
+					fmt.Fprintf(out, "  %s  %-22s 后续 %d 事件  %s  ← %s\n",
+						time.UnixMilli(r.TS).Format("01-02 15:04"), mark, r.LaterEvents,
+						oneLine(r.Q, 36), shortSession(r.Session))
+				}
+			}
+			return nil
+		},
+	}
+	f := c.Flags()
+	f.IntVar(&days, "days", 14, "看最近几天")
+	f.IntVar(&detail, "detail", 0, "列出最近几条明细（0 = 不列）")
+	f.DurationVar(&minAge, "min-age", 2*time.Minute, "跳过这么新的注入（同一轮的回复还没落盘）")
+	f.BoolVar(&asJSON, "json", false, "JSON 输出")
+	f.BoolVar(&drain, "drain", false, "落库反馈日志（默认也会落，留这个开关只为显式表达）")
+	return c
 }
