@@ -166,6 +166,18 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	norm := store.Normalize(query)
 	bigram := store.Bigrams(norm)
 
+	// 注入档的内部多取（`MNEMO_RERANK_INJECT_TOPN`，默认 0 = 关）：注入只展示 limit 条，
+	// 但"对的那条"常常在 4~6 名（§129.9）；多取几段交给重排挑，最后再截回 limit。
+	// 其它档位里 limitOut 与 opt.Limit 恒等，行为一位不变。
+	limitOut := opt.Limit
+	injectTopN := 0
+	if opt.Mode == string(ModeInject) {
+		if n := injectRerankTopN(); n > opt.Limit {
+			injectTopN = n
+			opt.Limit = n
+		}
+	}
+
 	// 向量路预取：embedding 25 ms（p95 35）与词法路 15~44 ms 没有数据依赖，
 	// 串行跑等于相加（实测 pro 主链路 p50 41 / p95 102 = base 15/44 + embedding 25/35）。
 	// 先发请求、再跑词法路，总时间改由较慢的那条决定。
@@ -624,16 +636,29 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	// **不扩候选**：只在已经返回的这些里重排。曾经试过"先把深度抬到 20 再重排"，
 	// 实测更差（en-holdout 37→26：把 9~20 名里"分高但不对"的会话顶上来），而且改动
 	// 候选集会破坏"通道只动名次"的纪律。
-	// inject 档不开重排：注入只展示 3 条、丢弃尾部，顺序几乎不影响命中（bench inject 开/关
+	// inject 档默认不开重排：注入只展示 3 条、丢弃尾部，顺序几乎不影响命中（bench inject 开/关
 	// 四组数逐项不变），而每轮注入的 p50 会从 59 → 124 ms（3 段重排 ≈ 65 ms/轮）。
-	if r.rerankOn() && opt.Mode != string(ModeInject) && rerankLangOK(query) && rerankWorthIt(hits) {
-		if reranked, ok := r.rerankHead(ctx, query, hits); ok {
+	// **但** `MNEMO_RERANK_INJECT_TOPN>0` 时放开（§129.9：注入的 13 条召回缺口里 5 条在 4~6 名，
+	// 只有"多取几段 + 重排挑"能吃到）。此时语言闸门也一并放开：注入查询多是英文长句，
+	// `rerankLangOK` 的"只对中文"默认值会直接把它挡掉。
+	injectRerank := opt.Mode == string(ModeInject) && injectTopN > 0
+	if r.rerankOn() && (opt.Mode != string(ModeInject) || injectRerank) &&
+		(injectRerank || rerankLangOK(query)) && rerankWorthIt(hits) {
+		topN := rerankTopN()
+		if injectRerank {
+			topN = injectTopN
+		}
+		if reranked, ok := r.rerankHeadN(ctx, query, hits, topN); ok {
 			hits = reranked
 			st.Cands["rerank"] = len(hits)
 		}
 		if len(hits) > opt.Limit {
 			hits = hits[:opt.Limit]
 		}
+	}
+	// 重排没跑（服务没起/闸门没过）也必须截回对外承诺的条数，否则注入块会多放条目。
+	if injectTopN > 0 && len(hits) > limitOut {
+		hits = hits[:limitOut]
 	}
 	// 外部文档命中挂尾（tail 模式）：**不占排名名额**。
 	//

@@ -42,6 +42,21 @@ func rerankURL() string { return strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL")
 // 而 hit@8 只看前 8 —— 前 20 名足够覆盖"池里有、名次不对"那一类。
 func rerankTopN() int { return envInt("MNEMO_RERANK_TOPN", 20) }
 
+// injectRerankTopN 注入路径的重排段数（默认 0 = 不开）。
+//
+// 为什么单独一个旋钮：注入只展示 limit 条（默认 3），而作价用的候选在 `bench inject` 里
+// 只有 0 条落前 3、**5 条落在 4~6 名**（bench-tuning §129.9）。想吃到那 5 条，
+// 必须先把候选多取几段、重排后再取前 limit 条 —— 这是注入侧**唯一**未试过的杠杆
+// （limit / min-score / 预算 / 取段四个旋钮实测全零）。
+//
+// 成本：每段 ~36 ms，5 段 ≈ 110~180 ms/轮，仍在注入的 300 ms 预算内。
+func injectRerankTopN() int {
+	if v := envInt("MNEMO_RERANK_INJECT_TOPN", 0); v > 0 {
+		return v
+	}
+	return 0
+}
+
 // rerankTimeout 单次重排的超时（默认 600 ms）。超时就放行原顺序 ——
 // 召回是每轮/每个工具调用都要跑的路径，宁可这次不重排，也不能把 p95 拖到秒级。
 func rerankTimeout() time.Duration {
@@ -133,7 +148,11 @@ func rerankHitText(h Hit) string {
 //
 // 返回 (重排后的 hits, 是否真的动过)。任何失败都返回原值 + false（调用方不需要分支）。
 func (r *Recaller) rerankHead(ctx context.Context, query string, hits []Hit) ([]Hit, bool) {
-	topN := rerankTopN()
+	return r.rerankHeadN(ctx, query, hits, rerankTopN())
+}
+
+// rerankHeadN 同 rerankHead，但显式给重排段数（注入路径要从 5 段里挑 3 段，见 injectRerankTopN）。
+func (r *Recaller) rerankHeadN(ctx context.Context, query string, hits []Hit, topN int) ([]Hit, bool) {
 	if len(hits) < 2 {
 		return hits, false
 	}

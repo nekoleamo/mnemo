@@ -106,6 +106,7 @@ var weights = []WeightSpec{
 	{"MNEMO_PAGE_EXPAND_MARGIN", "融合", "2", "页通道的边际闸：最佳页要比次佳页多命中这么多词才补（默认 2；平分=不知道该信哪个页，实测它把 en-80/en-holdout 的回归按住了）", "int"},
 	{"MNEMO_PAGE_EXPAND_MIN_TERMS", "融合", "2", "页通道的词数闸：查询至少有这么多词落在页的 question+keywords 里才补（默认 2；配合 MARGIN=2 零回归，R@8 0.83）", "int"},
 	{"MNEMO_RERANK_TOPN", "融合", "20", "重排只看头部多少名（20 段 p50 215 ms / p95 290 ms，M3）", "int"},
+	{"MNEMO_RERANK_INJECT_TOPN", "融合", "0", "注入路径的重排段数（0 = 关，实测就是负的：5 段挑 3 时事实命中 24→22、会话 45→42；英文问句 + 中文片段是 cross-encoder 最弱的用法。留着当实验起点，别默认开）", "int"},
 	{"MNEMO_RERANK_TIMEOUT_MS", "融合", "600", "单次重排超时；超时放行原顺序（召回是每轮都跑的路径）", "int"},
 	{"MNEMO_RERANK_DOC_BYTES", "融合", "240", "送去重排的每段字节上限（文本长度直接决定延迟：200 字/段 ≈45 ms、120 字/段 ≈28 ms）", "int"},
 	{"MNEMO_RERANK_GATE", "融合", "lex", "重排闸门：lex = 首名有任何词法路命中就不重排（默认，零回归）；trgm = 只有子串命中才跳过（paraphrase @1 +7，但 xling −1、p95 360ms）", "string"},
