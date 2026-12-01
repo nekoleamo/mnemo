@@ -330,7 +330,11 @@ func renderInject(hits []retrieve.Hit, prefix string, cards, facts map[string]st
 		b.WriteString("\n")
 		// 结论行（R1b）：只补"这条会话自己的"结论，不引入新会话。
 		// 预算不够就整行不写 —— 半句结论比没有更糟（模型会当成定论）。
-		if claim, ok := facts[h.SessionID]; ok && claim != "" {
+		//
+		// 与摘要重复就跳过（2026-12-01 实测：20 条结论行里 7 条的 10 字前缀已经出现在
+		// 该会话的卡摘要里 = 35% 白花字节）。卡摘要也是"结论骨架"，同一句话写两遍
+		// 只会挤掉真正的新信息。
+		if claim, ok := facts[h.SessionID]; ok && claim != "" && !alreadyInSnip(claim, snip) {
 			reserve := 0
 			for _, x := range heads[i+1:] {
 				if x != "" {
@@ -350,6 +354,18 @@ func renderInject(hits []retrieve.Hit, prefix string, cards, facts map[string]st
 		out = clipBytes(out, budget) // 笔记/冲突行没走上面的分配，总长还得兜一道
 	}
 	return out
+}
+
+// alreadyInSnip 结论句是否已经出现在这条会话的摘要里。
+//
+// 判据用**前 10 个字符**而不是整句：卡摘要会把结论拼成 " ; " 串联的长句、还会截断，
+// 整句比中永远不成立；而 10 字前缀在中文里已经足够区分"同一句话"与"另一句话"。
+func alreadyInSnip(claim, snip string) bool {
+	c := []rune(strings.TrimSpace(claim))
+	if len(c) < 10 || snip == "" {
+		return false
+	}
+	return strings.Contains(snip, string(c[:10]))
 }
 
 // sessionHead 会话条目那行的表头：`- 标题 · 项目 · 短 id`（不含摘要）。

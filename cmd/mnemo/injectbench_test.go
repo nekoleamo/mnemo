@@ -400,3 +400,20 @@ func TestInjectTrendDenominatorChange(t *testing.T) {
 		t.Fatalf("应明说分母变了：\n%s", buf.String())
 	}
 }
+
+// TestAlreadyInSnip 结论行与卡摘要重复时要跳过（35% 的结论行本来是白花字节）。
+//
+// 判据是**前 10 个字**而不是整句：卡摘要把结论拼成 " ; " 串联的长句、还会截断，
+// 整句比中永远不成立。
+func TestAlreadyInSnip(t *testing.T) {
+	claim := "workbuddy-manager 是账号池运维面板，并非免费模型源"
+	if !alreadyInSnip(claim, "已删：/tmp/wbm ; workbuddy-manager 是账号池运维面板，并非免费模型源 ; 好，不做了") {
+		t.Fatal("摘要里已经写着这句结论，应当跳过")
+	}
+	if alreadyInSnip(claim, "已删：/tmp/wbm 和几个临时文件，36MB") {
+		t.Fatal("摘要里没有这句结论，不该跳过")
+	}
+	if alreadyInSnip("太短了", "太短了") {
+		t.Fatal("不足 10 字不做判据（容易误判）")
+	}
+}
