@@ -499,9 +499,20 @@ func benchEvalCmd() *cobra.Command {
 						misses = append(misses, fmt.Sprintf("%-6s %-46s → %s", nd.Kind, truncRunes(nd.Q, 44), tag))
 					}
 					if diagnose {
-						nd.Expect = truths[0] // 归因一次只看一条（多证据集取第一条，与 hit@k 同一个口径）
-						cls, detail := diagnoseMiss(cmd.Context(), rc, nd, since, mode, excl)
-						diagNote(a, cls, fmt.Sprintf("%-34s %s", truncRunes(nd.Q, 32), detail))
+						// 归因**逐条真值**做：多证据集的漏召往往是"部分证据没进池"，
+						// 只看 truths[0] 会把 5 条里漏的 4 条全部算成 1 条（R@8 的缺口看不见）。
+						gotIDs := make(map[string]bool, len(hits))
+						for _, h := range hits {
+							gotIDs[h.SessionID] = true
+						}
+						for _, truth := range truths {
+							if gotIDs[truth] {
+								continue
+							}
+							nd.Expect = truth
+							cls, detail := diagnoseMiss(cmd.Context(), rc, nd, since, mode, excl)
+							diagNote(a, cls, fmt.Sprintf("%-34s %s %s", truncRunes(nd.Q, 32), truncRunes(truth, 8), detail))
+						}
 					}
 				}
 			}

@@ -19,6 +19,11 @@ type goldenQuery struct {
 	Q      string `json:"q"`
 	Kind   string `json:"kind"`
 	Expect string `json:"expect_session"`
+	// ExpectSessions 多证据集的真值（一个问题的答案散在多个会话里）。
+	// ⚠ 污染哨兵的真值保护必须也看这个字段 —— 只看 expect_session 会让"多证据集的真值"
+	// 被当成出题会话塞进排除表（2026-12-01 实测踩到：01a000b / 01a000c 既是某题的 expect_session，
+	// 又是另一题的 evidence，只按单真值判断就会误删）。
+	ExpectSessions []string `json:"expect_sessions,omitempty"`
 	// Verdict 人工判过的那次结论（命中/部分/未命中），只有早期基线行才有。
 	Verdict string `json:"verdict,omitempty"`
 	// LabelIssue 这条查询的真值本身有问题（实测：期望会话里根本没有查询词，

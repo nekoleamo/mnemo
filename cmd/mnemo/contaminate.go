@@ -153,6 +153,11 @@ func expectSessionPrefixes(dir string) map[string]bool {
 			if len(g.Expect) >= 8 {
 				out[g.Expect[:8]] = true
 			}
+			for _, e := range g.ExpectSessions {
+				if len(e) >= 8 {
+					out[e[:8]] = true
+				}
+			}
 		}
 	}
 	return out
