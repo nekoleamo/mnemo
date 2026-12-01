@@ -15,6 +15,7 @@ package reflect
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -83,7 +84,10 @@ func Build(ctx context.Context, db *store.DB, query string, opt Opt) (*Result, e
 	// 实测（2026-12-01）`为什么 legacyctx 退役`（5 汉字 + 1 英文词）被老闸判成"不像人话"，
 	// 一条笔记都进不来，只剩一条 fact；放宽后 note:12 / note:124 正常出现在证据里。
 	// 召回/注入的口径不动（那边开会让 multi-pages hit@1 掉 1）。
-	opts.RelaxedNoteGate = true
+	// 回滚旋钮：`MNEMO_REFLECT_RELAX=0` 退回"只认汉字/英文词计数"的老闸。
+	// 留着它有两个用处：① 判据的可证伪性 —— `bench reflect` 在关闭时应当明显变差
+	// （否则那个集只是在自证）；② 万一放宽后某类问句变坏，不用改代码就能退。
+	opts.RelaxedNoteGate = envInt("MNEMO_REFLECT_RELAX", 1) == 1
 	if opt.Project != "" {
 		opts.Project = opt.Project
 	}
@@ -508,4 +512,19 @@ func pickFacts(db *store.DB, project string, qTokens map[string]struct{}, max in
 		})
 	}
 	return out
+}
+
+// envInt 读一个整型环境变量（缺省/非法时用默认值）。
+//
+// 为什么不复用 retrieve 里那个：reflect 是 retrieve 的上层，反向依赖会成环。
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
 }
