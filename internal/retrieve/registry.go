@@ -98,7 +98,7 @@ var weights = []WeightSpec{
 	{"MNEMO_COV_RERANK_W", "融合", "1.0", "重排键 = 原分 ×(1-w+w·实词覆盖)；1 = 只看覆盖（会伤答案不复述问句的会话）", "float"},
 	{"MNEMO_COV_RERANK_TOP", "融合", "20", "名次重排只看头部多少名", "int"},
 	{"MNEMO_RERANK_URL", "融合", "", "本地 cross-encoder 重排端点（llama.cpp `--rerank`）；留空 = 通道关闭（完全回滚）。只动头部名次，失败一律放行原顺序", "string"},
-	{"MNEMO_PAGE_EXPAND", "融合", "1", "页通道：查询命中页时把该页成员会话补进头部。**默认开**（2026-12-01 拍板）：闸门 3 词下 multi-pages R@8 0.63→0.78，八套集+两套注入零回归", "int"},
+	{"MNEMO_PAGE_EXPAND", "融合", "1", "页通道：查询命中页时把该页成员会话补进头部。**默认开**（2026-12-01 拍板）：词数闸 2 + 边际闸 2 下 multi-pages R@8 0.63→**0.92**，八套集+两套注入零回归", "int"},
 	{"MNEMO_PAGE_EXPAND_KEEP", "融合", "2", "页通道插入点（保留前几名不动）", "int"},
 	{"MNEMO_PAGE_EXPAND_MARGIN", "融合", "2", "页通道的边际闸：最佳页要比次佳页多命中这么多词才补（默认 2；平分=不知道该信哪个页，实测它把 en-80/en-holdout 的回归按住了）", "int"},
 	{"MNEMO_PAGE_EXPAND_MIN_TERMS", "融合", "2", "页通道的词数闸：查询至少有这么多词落在页的 question+keywords 里才补（默认 2；配合 MARGIN=2 零回归，R@8 0.83）", "int"},
