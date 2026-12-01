@@ -67,3 +67,24 @@ func DecodeInt8Vec(b []byte) ([]int8, float32, error) {
 	}
 	return q, scale, nil
 }
+
+// QuantizeNormalized 先归一化再量化：余弦退化成整数点积，只有 scale 一个误差源。
+//
+// 从 internal/docs/vector.go 提上来（事实向量要用同一套口径）：两个地方各写一份，
+// 迟早有一处忘了归一化，余弦就会整体缩小一个量级 —— 2026-11-29 在 doc 段上实踩过一次
+// （全库分数都变成 0.001，跨语言一条都提不上来）。
+func QuantizeNormalized(v []float32) ([]int8, float32) {
+	norm := 0.0
+	for _, f := range v {
+		norm += float64(f) * float64(f)
+	}
+	if norm == 0 {
+		return make([]int8, len(v)), 0
+	}
+	norm = math.Sqrt(norm)
+	unit := make([]float32, len(v))
+	for i, f := range v {
+		unit[i] = float32(float64(f) / norm)
+	}
+	return QuantizeInt8(unit)
+}

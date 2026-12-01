@@ -76,7 +76,7 @@ func factCmd() *cobra.Command {
 		Use:   "fact",
 		Short: "事实层：项目现在是什么样（有出处、会被取代；只进 reflect，不参与召回排名）",
 	}
-	c.AddCommand(factBuildCmd(), factLsCmd(), factShowCmd(), factReindexCmd(), factRmCmd(), factStatsCmd())
+	c.AddCommand(factBuildCmd(), factLsCmd(), factShowCmd(), factReindexCmd(), factRmCmd(), factStatsCmd(), factIndexCmd())
 	return c
 }
 
