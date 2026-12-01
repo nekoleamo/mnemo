@@ -132,7 +132,14 @@ func configWeightsAllCmd() *cobra.Command {
 				} else if v, ok := installed[w.Key]; ok {
 					val, src = strconv.FormatFloat(v, 'g', -1, 64), "meta"
 				}
-				rows = append(rows, row{w.Key, w.Channel, w.Default, val, src, w.Doc})
+				doc := w.Doc
+				// 只有 calibRanges 里的键会被 `bench calibrate` 拟合；`MNEMO_RERANK_URL` 这类
+				// 端点/闸门只是**登记**在注册表里（为了过 TestRegistryCoversCode），
+				// 标出来免得下一个人以为它们也是"权重"、去 calibrate 里找。
+				if _, ok := retrieve.CalibRangeOf(w.Key); !ok {
+					doc += "（不参与 calibrate）"
+				}
+				rows = append(rows, row{w.Key, w.Channel, w.Default, val, src, doc})
 			}
 			out := cmd.OutOrStdout()
 			if asJSON {

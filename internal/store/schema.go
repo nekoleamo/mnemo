@@ -42,7 +42,10 @@ import (
 //
 // v16（2026-11-30）：bench_results 加 r8 —— 多证据覆盖率 R@8 落库。
 // 以前它只打印、不进趋势，而它正是“平均只读到 65% 证据”这个新盲区的唯一指标。
-const SchemaVersion = 16
+//
+// v17（2026-12-01）：bench_results 加 project —— 记下这次评测用的是哪个 project 口径
+// （线上 CLI/MCP/inject 用 cwd 的目录名，旧 bench 用空串；实测 notes-20 hit@1 差 2 条）。
+const SchemaVersion = 17
 
 // schemaSQL 建库脚本（唯一完整基线；空库直接应用它，存量库靠 ensureColumns 对齐）。
 //
@@ -233,6 +236,8 @@ func columnSteps() []columnStep {
 		{"note_links", "stale", `ALTER TABLE note_links ADD COLUMN stale INTEGER NOT NULL DEFAULT 0`},
 		// v16
 		{"bench_results", "r8", `ALTER TABLE bench_results ADD COLUMN r8 REAL`},
+		// v17
+		{"bench_results", "project", `ALTER TABLE bench_results ADD COLUMN project TEXT NOT NULL DEFAULT ''`},
 	}
 }
 

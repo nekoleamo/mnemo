@@ -13,24 +13,27 @@ import (
 // 为什么落库而不是只写文档：文档里的成绩会慢慢和机器现状脱钩 ——
 // 库重建过、通道删过、权重改过，而文档还留着旧数字。"体检时能对上"比"文档写得好"重要。
 type BenchResult struct {
-	Set        string  `json:"set"`
-	Kind       string  `json:"kind"` // 分类（needles/paraphrase/... 或 合计）
-	N          int     `json:"n"`
-	Hit1       int     `json:"hit1"`
-	Hit3       int     `json:"hit3"`
-	Hit8       int     `json:"hit8"`
-	MRR        float64 `json:"mrr"`
-	FP         int     `json:"fp"`
-	P50MS      int     `json:"p50_ms"`
-	P95MS      int     `json:"p95_ms"`
+	Set   string  `json:"set"`
+	Kind  string  `json:"kind"` // 分类（needles/paraphrase/... 或 合计）
+	N     int     `json:"n"`
+	Hit1  int     `json:"hit1"`
+	Hit3  int     `json:"hit3"`
+	Hit8  int     `json:"hit8"`
+	MRR   float64 `json:"mrr"`
+	FP    int     `json:"fp"`
+	P50MS int     `json:"p50_ms"`
+	P95MS int     `json:"p95_ms"`
 	// R8 多证据覆盖率（v16）；R8Set=false 表示这套集没有多真值条目 ——
 	// 落库写成 NULL，而不是 0（0.00 会被当成"一条证据也没读到"）。
-	R8         float64 `json:"r8"`
-	R8Set      bool    `json:"r8_set"`
-	Tier       string  `json:"tier"`
-	Mode       string  `json:"mode,omitempty"`
-	SessionsAt int     `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
-	CreatedAt  int64   `json:"created_at"`
+	R8    float64 `json:"r8"`
+	R8Set bool    `json:"r8_set"`
+	// Project 这次评测用的笔记偏置口径（v17）：线上是 cwd 的目录名，旧 bench 是空串。
+	// 空串与"老的、没记过的行"不可区分 —— 显示时只在非空时打出来。
+	Project    string `json:"project,omitempty"`
+	Tier       string `json:"tier"`
+	Mode       string `json:"mode,omitempty"`
+	SessionsAt int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
+	CreatedAt  int64  `json:"created_at"`
 }
 
 // SaveBenchResults 覆盖式写入"某套集 + 档位"的最新结果（同一 set 只留最近一次）。
@@ -76,9 +79,9 @@ func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessio
 			r8 = r.R8
 		}
 		if _, err := tx.Exec(`INSERT INTO bench_results
-			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at, r8)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, now, r8); err != nil {
+			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at, r8, project)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, now, r8, r.Project); err != nil {
 			return err
 		}
 	}
@@ -98,8 +101,9 @@ type BenchTrend struct {
 	Score    string  `json:"score"` // "hit1/hit3/hit8" 三元组
 	N        int     `json:"n"`
 	MRR      float64 `json:"mrr"`
-	R8       float64 `json:"r8,omitempty"`     // v16：多证据覆盖率（单真值集缺省）
-	R8Set    bool    `json:"r8_set,omitempty"` // 没有多真值条目时不写这个字段
+	R8       float64 `json:"r8,omitempty"`      // v16：多证据覆盖率（单真值集缺省）
+	R8Set    bool    `json:"r8_set,omitempty"`  // 没有多真值条目时不写这个字段
+	Project  string  `json:"project,omitempty"` // v17：这次跑的 project 口径
 	Sessions int     `json:"sessions"`
 }
 
@@ -128,7 +132,7 @@ func AppendBenchTrend(home string, t BenchTrend) error {
 // LatestBenchResults 每套集的最新一行（按 set 聚合，含"合计"行）。
 func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 	rows, err := d.r[0].Query(`SELECT set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms,
-		tier, COALESCE(mode,''), sessions_at, created_at, r8
+		tier, COALESCE(mode,''), sessions_at, created_at, r8, COALESCE(project,'')
 		FROM bench_results ORDER BY set_path, tier, kind`)
 	if err != nil {
 		return nil, err
@@ -139,7 +143,7 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		var r BenchResult
 		var r8 sql.NullFloat64
 		if err := rows.Scan(&r.Set, &r.Kind, &r.N, &r.Hit1, &r.Hit3, &r.Hit8, &r.MRR, &r.FP,
-			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt, &r8); err != nil {
+			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt, &r8, &r.Project); err != nil {
 			return nil, err
 		}
 		if r8.Valid {

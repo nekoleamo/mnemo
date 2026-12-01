@@ -71,6 +71,11 @@ func (b benchScore) Line() string {
 		s = fmt.Sprintf("%s %d/%d/%d R@8 %.2f（n=%d, %d/%d ms）", b.Name(),
 			b.Tot.Hit1, b.Tot.Hit3, b.Tot.Hit8, b.Tot.R8, b.Tot.N, b.Tot.P50MS, b.Tot.P95MS)
 	}
+	// project 口径：空串 = 旧 bench 口径（Project=""），非空 = 线上同源（cwd 的目录名）。
+	// 笔记类集在两个口径下差 2 条，所以成绩后面必须带上它，否则前后两次没法比。
+	if b.Tot.Project != "" {
+		s += " · project=" + b.Tot.Project
+	}
 	return s
 }
 

@@ -69,6 +69,7 @@ type trendLine struct {
 	MRR      float64 `json:"mrr"`
 	R8       float64 `json:"r8"`
 	R8Set    bool    `json:"r8_set"`
+	Project  string  `json:"project"`
 	Sessions int     `json:"sessions"`
 }
 
@@ -117,8 +118,9 @@ type uiTrendRow struct {
 	MRR        float64 `json:"mrr"`
 	P50MS      int     `json:"p50_ms"`
 	P95MS      int     `json:"p95_ms"`
-	R8         float64 `json:"r8"`      // 多证据覆盖率（v16）；HasR8=false 时模板不显示
+	R8         float64 `json:"r8"` // 多证据覆盖率（v16）；HasR8=false 时模板不显示
 	HasR8      bool    `json:"has_r8"`
+	Project    string  `json:"project"` // 评测口径（v17；空 = 旧 bench 口径）
 	SessionsAt int     `json:"sessions_at"`
 	When       string  `json:"when"`
 	Level      string  `json:"level"` // ok | gap | age
@@ -178,7 +180,7 @@ func (s *uiServer) trendVM() (uiTrend, error) {
 			Name: sc.Name(), Set: sc.Set, Tier: sc.Tier,
 			N: sc.Tot.N, Hit1: sc.Tot.Hit1, Hit3: sc.Tot.Hit3, Hit8: sc.Tot.Hit8,
 			MRR: sc.Tot.MRR, P50MS: sc.Tot.P50MS, P95MS: sc.Tot.P95MS,
-			R8: sc.Tot.R8, HasR8: sc.Tot.R8Set,
+			R8: sc.Tot.R8, HasR8: sc.Tot.R8Set, Project: sc.Tot.Project,
 			SessionsAt: sc.SessionsAt, When: agoText(sc.CreatedAt),
 			Level: level, Note: note,
 		})

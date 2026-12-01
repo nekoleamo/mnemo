@@ -363,6 +363,7 @@ func benchEvalCmd() *cobra.Command {
 		diagnose        bool
 		outPath         string
 		mode            string
+		project         string
 		save            bool
 	)
 	c := &cobra.Command{
@@ -435,8 +436,9 @@ func benchEvalCmd() *cobra.Command {
 				// NoLog：评测查询不是"用户真的在问" —— 写进 query_log 会污染
 				// `mnemo feedback` 的零命中分析，还会被 NoteHits/promoteNotesByFeedback
 				// 当成"笔记被真实命中过"（2026-11-27 实测：库里 93% 的 query_log 是评测题）。
-				hits, st, err := rc.Recall(cmd.Context(), nd.Q, retrieve.Options{
-					Limit: 8, Snippet: 480, ExcludeSince: since, Mode: mode, Exclude: excl, NoLog: true})
+							hits, st, err := rc.Recall(cmd.Context(), nd.Q, retrieve.Options{
+					Limit: 8, Snippet: 480, ExcludeSince: since, Mode: mode, Exclude: excl, NoLog: true,
+					Project: project})
 				if err != nil {
 					return err
 				}
@@ -605,7 +607,7 @@ func benchEvalCmd() *cobra.Command {
 					rowsToSave = append(rowsToSave, store.BenchResult{
 						Kind: k, N: a.n, Hit1: a.h1, Hit3: a.h3, Hit8: a.h8, MRR: mrr,
 						FP: a.fp, P50MS: pct50(a.lats), P95MS: pct95(a.lats),
-						R8: r8frac(a), R8Set: a.nR8 > 0,
+						R8: r8frac(a), R8Set: a.nR8 > 0, Project: project,
 					})
 				}
 				for _, k := range keys {
@@ -686,6 +688,7 @@ func benchEvalCmd() *cobra.Command {
 							MRR:      tot.rrSum / float64(tot.n),
 							R8:       r8frac(tot),
 							R8Set:    tot.nR8 > 0,
+							Project:  project,
 							Sessions: sessionsAt,
 						}
 						if err := store.AppendBenchTrend(dataRoot(), tr); err != nil {
@@ -715,6 +718,11 @@ func benchEvalCmd() *cobra.Command {
 	c.Flags().BoolVar(&diagnose, "diagnose", false, "对每条漏召归因：名次靠后 / 覆盖够却没进池 / 词面不匹配（多跑一次 limit=40）")
 	c.Flags().StringVar(&outPath, "out", "", "把结果表写到文件")
 	c.Flags().StringVar(&mode, "mode", "", "按哪个 mode 评测（fix/orient 才会带上 pro 档向量路）")
+	// 线上（CLI / MCP / inject）都用 currentProject(cwd)，而 bench 长期用 Project="" ——
+	// 实测差异是真的：notes-20 hit@1 中性 9、project=mnemo 时 **7**（笔记偏置把别的笔记顶上来）。
+	// 默认取线上同一口径；想复现旧口径传 `--project=""`。
+	c.Flags().StringVar(&project, "project", currentProject(""),
+		"笔记排序偏向的项目（默认与线上同源：cwd 的目录名；传空串 = 旧 bench 口径）")
 	c.Flags().BoolVar(&save, "save", false, "把结果落库（doctor 会拿它和库里现状对照，判断成绩是否过期）")
 	return c
 }
