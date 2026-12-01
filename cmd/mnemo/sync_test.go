@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -143,5 +144,211 @@ func TestSyncRejectsUnknownKind(t *testing.T) {
 	_, err := runCLI(t, "sync", "import", "--db", dbPath, "-i", bad)
 	if err == nil || !strings.Contains(err.Error(), "kind") {
 		t.Fatalf("未知 kind 应报错，得到：%v", err)
+	}
+}
+
+// syncLine 造一行 NDJSON（测试直接写文件，比导出更省事，也能造"对端状态更旧/更新"的边界）。
+func syncLine(t *testing.T, it store.SyncItem) string {
+	t.Helper()
+	b, err := json.Marshal(it)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b) + "\n"
+}
+
+// TestSyncFacts 事实层的三条硬规则（2026-12-01 补 facts 时定的）：
+//
+//  1. 来源会话不在本机 ⇒ **导入但 session_id 置空**（不是丢弃，也不许外键违约）；
+//  2. 重复导入幂等；
+//  3. **不复活**：本机已 superseded、对端还是 active ⇒ 保持 superseded 并记冲突；
+//     反过来（本机 active、对端已否定）⇒ 采纳否定方向。
+//
+// 为什么这条测试值得写：facts 是模型抽的、带时间轴的结论，同步错了会静默改变
+// "这个决定现在是什么"，而它正是注入结论行的来源。
+func TestSyncFacts(t *testing.T) {
+	dir := t.TempDir()
+	dstPath := filepath.Join(dir, "dst.db")
+	if out, err := runCLI(t, "init", "--db", dstPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	fresh := store.Fact{Project: "demo", Subject: "沙箱构建", SubjectRaw: "沙箱里怎么跑构建",
+		Claim: "构建一律走 local/sandbox-run.sh", State: "active", SessionID: "01mac-session-not-here",
+		BuiltAt: 1000, ValidAt: 1000}
+	// 本机已有一条被推翻的事实（验证"不复活"）
+	// 本机这条已经被新说法取代（走真实的 UpsertFacts 归并路径：旧的变 superseded）
+	if _, _, _, err := db.UpsertFacts([]store.Fact{{Project: "demo", Subject: "模型档位",
+		SubjectRaw: "模型档位", Claim: "主模型用 4B", BuiltAt: 500, ValidAt: 500}}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := db.FactByClaim("demo", "模型档位", "主模型用 4B")
+	if err != nil || old == nil {
+		t.Fatalf("本地事实没插进去：%v %v", old, err)
+	}
+	if _, _, _, err := db.UpsertFacts([]store.Fact{{Project: "demo", Subject: "模型档位",
+		SubjectRaw: "模型档位", Claim: "主模型改用 8B", BuiltAt: 900, ValidAt: 900}}); err != nil {
+		t.Fatal(err) // 新结论会把它 supersede
+	}
+	// 本机 active 的事实（验证"接受否定方向"）
+	if _, _, _, err := db.UpsertFacts([]store.Fact{{Project: "demo", Subject: "端口", SubjectRaw: "端口",
+		Claim: "重排服务在 18202", BuiltAt: 700, ValidAt: 700}}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	body := syncLine(t, store.SyncItem{Kind: "fact", Fact: &fresh, Origin: "mac", Version: 1})
+	supersededOld := store.Fact{Project: "demo", Subject: "模型档位", SubjectRaw: "模型档位",
+		Claim: "主模型用 4B", State: "active", BuiltAt: 500, ValidAt: 500} // 对端还当它有效
+	body += syncLine(t, store.SyncItem{Kind: "fact", Fact: &supersededOld, Origin: "mac", Version: 1})
+	neg := store.Fact{Project: "demo", Subject: "端口", SubjectRaw: "端口",
+		Claim: "重排服务在 18202", State: "superseded", InvalidAt: 1900, BuiltAt: 700, ValidAt: 700}
+	body += syncLine(t, store.SyncItem{Kind: "fact", Fact: &neg, Origin: "mac", Version: 1})
+	file := filepath.Join(dir, "facts.jsonl")
+	if err := os.WriteFile(file, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCLI(t, "sync", "import", "--db", dstPath, "-i", file)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	// 新事实：导进来了，但来源会话不在本机 ⇒ 计入 dangling
+	if !strings.Contains(out, "事实：新增 1（其中来源会话不在本机 1）") {
+		t.Fatalf("新事实/悬空会话计数不对：\n%s", out)
+	}
+	// 不复活
+	if !strings.Contains(out, "不复活 1") {
+		t.Fatalf("应当拒绝复活一条已被推翻的结论：\n%s", out)
+	}
+	// 否定方向被采纳
+	if !strings.Contains(out, "否定更新 1") {
+		t.Fatalf("应采纳对端的否定：\n%s", out)
+	}
+
+	db2, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	got, err := db2.FactByClaim("demo", "沙箱构建", "构建一律走 local/sandbox-run.sh")
+	if err != nil || got == nil {
+		t.Fatalf("事实没导进来：%v %v", got, err)
+	}
+	if got.SessionID != "" {
+		t.Fatalf("来源会话不在本机时必须置空，实际 %q", got.SessionID)
+	}
+	keep, _ := db2.FactByClaim("demo", "模型档位", "主模型用 4B")
+	if keep == nil || keep.State == "active" {
+		t.Fatalf("被推翻的结论不该被复活：%+v", keep)
+	}
+	port, _ := db2.FactByClaim("demo", "端口", "重排服务在 18202")
+	if port == nil || port.State != "superseded" || port.InvalidAt != 1900 {
+		t.Fatalf("对端的否定没采纳：%+v", port)
+	}
+
+	// 幂等：再导一次什么都不该动
+	out, err = runCLI(t, "sync", "import", "--db", dstPath, "-i", file)
+	if err != nil {
+		t.Fatalf("二次 import: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "事实：新增 0") || !strings.Contains(out, "否定更新 0") {
+		t.Fatalf("重复导入必须幂等：\n%s", out)
+	}
+}
+
+// TestSyncNoteMerge 笔记合并：正文相同则按 updated_at 取新，本机 pinned 的拒改。
+func TestSyncNoteMerge(t *testing.T) {
+	dir := t.TempDir()
+	dstPath := filepath.Join(dir, "dst.db")
+	if out, err := runCLI(t, "init", "--db", dstPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", State: "pending",
+		Text: "构建必须走 sandbox.sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedID, err := db.AddNote(store.Note{Project: "demo", Kind: "convention", State: "pending",
+		Text: "提交前先跑 gofmt", Pinned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	// 对端说这两条都 accepted，且更新时间更晚
+	n1 := store.Note{Project: "demo", Kind: "decision", State: "accepted", Text: "构建必须走 sandbox.sh",
+		UpdatedAt: store.NowMS() + 60_000}
+	n2 := store.Note{Project: "demo", Kind: "convention", State: "accepted", Text: "提交前先跑 gofmt",
+		UpdatedAt: store.NowMS() + 60_000}
+	file := filepath.Join(dir, "notes.jsonl")
+	body := syncLine(t, store.SyncItem{Kind: "note", Note: &n1, Origin: "mac", Version: 1}) +
+		syncLine(t, store.SyncItem{Kind: "note", Note: &n2, Origin: "mac", Version: 1})
+	if err := os.WriteFile(file, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "sync", "import", "--db", dstPath, "-i", file)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "更新 1") || !strings.Contains(out, "pinned 拒改 1") {
+		t.Fatalf("合并计数不对：\n%s", out)
+	}
+
+	db2, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	notes, err := db2.ListNotes("demo", "", "", 10)
+	if err != nil || len(notes) != 2 {
+		t.Fatalf("笔记数不该变（不能多出一条）：%d %v", len(notes), err)
+	}
+	for _, n := range notes {
+		switch n.ID {
+		case id:
+			if n.State != "accepted" {
+				t.Fatalf("非 pinned 笔记应采纳对端状态，实际 %s", n.State)
+			}
+		case pinnedID:
+			if n.State != "pending" {
+				t.Fatalf("pinned 笔记不该被对端改状态，实际 %s", n.State)
+			}
+		}
+	}
+}
+
+// TestSyncPositionalPath 位置参数要当文件名用（`docs/教程.md` 一直这么写，而命令以前只认 -o，
+// 位置参数被静默忽略 ⇒ 用户以为落盘了、其实写进了 stdout）。
+func TestSyncPositionalPath(t *testing.T) {
+	srcPath, _ := fixtureDB(t)
+	src, err := store.Open(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.AddNote(store.Note{Project: "demo", Kind: "fact", Text: "位置参数要能落盘"}); err != nil {
+		t.Fatal(err)
+	}
+	src.Close()
+	out := filepath.Join(t.TempDir(), "sync-pos.jsonl")
+	if o, err := runCLI(t, "sync", "export", "--db", srcPath, out); err != nil {
+		t.Fatalf("sync export <path>: %v\n%s", err, o)
+	}
+	st, err := os.Stat(out)
+	if err != nil || st.Size() == 0 {
+		t.Fatalf("位置参数应落盘：%v", err)
+	}
+	// 同时给位置参数和 --out 要报错，不能悄悄选一个
+	if _, err := runCLI(t, "sync", "export", "--db", srcPath, out, "-o", "/tmp/别的.jsonl"); err == nil {
+		t.Fatal("位置参数与 --out 冲突时应报错")
 	}
 }

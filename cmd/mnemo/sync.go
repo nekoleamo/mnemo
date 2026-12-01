@@ -17,22 +17,31 @@ import (
 // syncCmd 跨机器同步：**只搬"记忆的结论层"，不搬原始语料**。
 //
 // 这条边界是产品决定（见 internal/store/sync.go 的注释）：
-//   - notes / pages / session_queries 重造代价最高（结论要人重新想、合成问要重新花模型钱）
+//   - notes / facts / pages / session_queries 重造代价最高（结论要人重新想、事实要重新花模型钱、
+//     合成问要重新生成）
 //   - events/sessions 原始 transcript 几百 MB，而且它本来就在自己那台机器上
+//   - cards 搬不了：`cards.session_id` 外键指向本机 sessions，跨机的会话 id 不会重合
 //
 // 所以两条硬约束必须让用户看见：
 //  1. 导入后**召回不会全**（那台机器的会话事件不在这儿）—— 命令输出里明说；
-//  2. 导入是**只增不删**（同步不该成为远程删除的工具）。
+//  2. 导入是**只增不删**，且 **"复活"一律不接**（同步不该成为远程删除/远程翻案的渠道）。
 func syncCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "sync",
-		Short: "跨机器同步：搬笔记/页/合成问（不搬原始 transcript）",
+		Short: "跨机器同步：搬笔记/事实/页/合成问（不搬原始 transcript）",
 		Long: `跨机器同步记忆的"结论层"。
 
-同步什么：笔记、页（含成员会话 id）、合成问。
-不同步什么：会话与事件（原始 transcript 几百 MB，且它本来就在自己那台机器上）。
+同步什么：笔记（notes）、事实（facts）、页（含成员会话 id）、合成问（session_queries）。
+不同步什么：会话与事件（原始 transcript 几百 MB，且它本来就在自己那台机器上）；
+会话卡（cards）也搬不了 —— 它的 session_id 是外键指向本机会话。
 
-因此导入之后，**页/笔记能命中，但那台机器的会话事件不在本地** —— 需要原始上下文时，
+合并口径（**不静默覆盖**）：
+  · 笔记：按 (project, kind, 正文) 认领；对端 updated_at 更新则改状态/标签，
+    但本机 pinned（人编辑过）的不接受；pinned 只增不减。
+  · 事实：按 (project, subject, claim) 认领；只接受"否定"方向（active → superseded/invalid），
+    反向"复活"不接（记一条冲突，等人裁决）。来源会话不在本机的，session_id 置空而不是丢弃。
+
+因此导入之后，**页/笔记/事实能命中，但那台机器的会话事件不在本地** —— 需要原始上下文时，
 要么在那台机器上查，要么用 ingest 把会话灌进来。`,
 	}
 	c.AddCommand(syncExportCmd(), syncImportCmd(), syncStatusCmd())
@@ -43,9 +52,18 @@ func syncExportCmd() *cobra.Command {
 	var dbPath, outPath, since string
 	var kinds string
 	c := &cobra.Command{
-		Use:   "export",
-		Short: "导出可同步的记录（NDJSON）",
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use:   "export [文件]",
+		Short: "导出可同步的记录（NDJSON；默认 stdout）",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// 位置参数当输出路径：`docs/教程.md` 里一直写的是 `mnemo sync export /tmp/x.json`，
+			// 而它以前只认 `-o`、位置参数被**静默忽略**（于是写进 stdout，用户以为落盘了）。
+			if len(args) == 1 {
+				if outPath != "-" && outPath != args[0] {
+					return fmt.Errorf("给了位置参数 %q 又给了 --out %q，只留一个", args[0], outPath)
+				}
+				outPath = args[0]
+			}
 			db, err := store.Open(dbPath)
 			if err != nil {
 				return err
@@ -55,7 +73,7 @@ func syncExportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			want := map[string]bool{"note": true, "page": true, "query": true}
+			want := map[string]bool{"note": true, "fact": true, "page": true, "query": true}
 			if k := strings.TrimSpace(kinds); k != "" {
 				want = map[string]bool{}
 				for _, part := range strings.Split(k, ",") {
@@ -80,7 +98,7 @@ func syncExportCmd() *cobra.Command {
 			defer bw.Flush()
 			enc := json.NewEncoder(bw)
 			origin := db.SyncOrigin()
-			var nNote, nPage, nQuery int
+			var nNote, nFact, nPage, nQuery int
 			emit := func(it store.SyncItem) error {
 				it.Origin, it.Version = origin, 1
 				return enc.Encode(it)
@@ -91,10 +109,28 @@ func syncExportCmd() *cobra.Command {
 					return err
 				}
 				for i := range notes {
-					if err := emit(store.SyncItem{Kind: "note", Note: &notes[i]}); err != nil {
+					// 本机自增 id / superseded_by 一律不导出：它们在对端指向**另一条**记录，
+					// 带出去只会让人以为"这条笔记在对面被 #37 取代了"。状态已经由 state 表达。
+					n := notes[i]
+					n.ID, n.SupersededBy = 0, 0
+					if err := emit(store.SyncItem{Kind: "note", Note: &n}); err != nil {
 						return err
 					}
 					nNote++
+				}
+			}
+			if want["fact"] {
+				facts, err := db.FactsForSync(cut)
+				if err != nil {
+					return err
+				}
+				for i := range facts {
+					f := facts[i]
+					f.ID, f.SupersededBy = 0, 0 // 同上：本机自增编号没有跨机含义
+					if err := emit(store.SyncItem{Kind: "fact", Fact: &f}); err != nil {
+						return err
+					}
+					nFact++
 				}
 			}
 			if want["page"] {
@@ -121,7 +157,7 @@ func syncExportCmd() *cobra.Command {
 					nQuery++
 				}
 			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "导出：笔记 %d、页 %d、合成问 %d（origin=%s）\n", nNote, nPage, nQuery, origin)
+			fmt.Fprintf(cmd.ErrOrStderr(), "导出：笔记 %d、事实 %d、页 %d、合成问 %d（origin=%s）\n", nNote, nFact, nPage, nQuery, origin)
 			if outPath != "" && outPath != "-" {
 				if st, err := os.Stat(outPath); err == nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "→ %s（%.1f KB）\n", outPath, float64(st.Size())/1024)
@@ -132,9 +168,9 @@ func syncExportCmd() *cobra.Command {
 	}
 	f := c.Flags()
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
-	f.StringVarP(&outPath, "out", "o", "-", "输出文件（默认 stdout）")
+	f.StringVarP(&outPath, "out", "o", "-", "输出文件（默认 stdout；也可以当位置参数给）")
 	f.StringVar(&since, "since", "", "只导更新时间晚于该时刻（2006-01-02 或 RFC3339）")
-	f.StringVar(&kinds, "kinds", "", "只导这几类（note,page,query 逗号分隔；默认全导）")
+	f.StringVar(&kinds, "kinds", "", "只导这几类（note,fact,page,query 逗号分隔；默认全导）")
 	return c
 }
 
@@ -142,9 +178,17 @@ func syncImportCmd() *cobra.Command {
 	var dbPath, inPath string
 	var dry bool
 	c := &cobra.Command{
-		Use:   "import",
-		Short: "导入同步记录（只增不删；按内容去重）",
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use:   "import [文件]",
+		Short: "导入同步记录（只增不删；按内容认领；不复活被推翻的结论）",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// 位置参数同上：文档里就是 `mnemo sync import /tmp/x.json` 这么写的。
+			if len(args) == 1 {
+				if inPath != "-" && inPath != args[0] {
+					return fmt.Errorf("给了位置参数 %q 又给了 --in %q，只留一个", args[0], inPath)
+				}
+				inPath = args[0]
+			}
 			db, err := store.Open(dbPath)
 			if err != nil {
 				return err
@@ -159,7 +203,9 @@ func syncImportCmd() *cobra.Command {
 				defer f.Close()
 				in = f
 			}
-			var nNoteNew, nNoteDup, nPageNew, nPageUpd, nPageSame int
+			var nNoteNew, nNoteDup, nNoteUpd, nNotePinnedSkip int
+			var nFactNew, nFactDup, nFactUpd, nFactConflict, nFactDangling int
+			var nPageNew, nPageUpd, nPageSame int
 			var nQueryNew, nQueryDup, nQueryNoSession int
 			origins := map[string]int{}
 			sc := bufio.NewScanner(in)
@@ -183,25 +229,93 @@ func syncImportCmd() *cobra.Command {
 					if it.Note == nil {
 						continue
 					}
-					exists, err := db.NoteExistsByText(it.Note.Project, it.Note.Text)
+					n := *it.Note
+					kind := n.Kind
+					if kind == "" {
+						kind = "fact"
+					}
+					// 认领键 = (project, kind, 正文)；带上 kind 是因为同一句话在两个项目里
+					// 可能被归成不同 kind，只按正文认领会让两端互盖 kind。
+					cur, err := db.NoteByTextKind(n.Project, kind, n.Text)
 					if err != nil {
 						return err
 					}
-					if exists {
-						nNoteDup++
+					if cur != nil {
+						switch {
+						case n.UpdatedAt <= cur.UpdatedAt:
+							nNoteDup++
+						case cur.Pinned:
+							// 人编辑过的条目不被对端改：这正是 pinned 的语义。
+							nNotePinnedSkip++
+						case n.State != "" && n.State != cur.State:
+							// 状态变了：采纳（同步该干的事），但留一行报告，别静默。
+							if !dry {
+								if err := db.UpdateNoteFromSync(cur.ID, n.State, n.Tags, n.UpdatedAt); err != nil {
+									return err
+								}
+							}
+							nNoteUpd++
+						default:
+							nNoteDup++
+						}
 						continue
 					}
 					if dry {
 						nNoteNew++
 						continue
 					}
-					n := *it.Note
 					n.ID = 0
 					n.Pinned = false // 别人的"钉住"不该钉住我的库
+					n.Kind = kind
 					if _, err := db.AddNote(n); err != nil {
 						return fmt.Errorf("第 %d 行导入笔记失败：%w", line, err)
 					}
 					nNoteNew++
+				case "fact":
+					if it.Fact == nil {
+						continue
+					}
+					if dry {
+						// dry 只数"会动到的条数"：认领不到算新增，其余按状态差计。
+						// 也要把"来源会话不在本机"算出来 —— 否则预演看着全进得去，真跑却置空/跳过。
+						cur, err := db.FactByClaim(it.Fact.Project, it.Fact.Subject, it.Fact.Claim)
+						if err != nil {
+							return err
+						}
+						switch {
+						case cur == nil:
+							nFactNew++
+							if it.Fact.SessionID != "" {
+								if ok, err := db.SessionExists(it.Fact.SessionID); err == nil && !ok {
+									nFactDangling++
+								}
+							}
+						case cur.State == it.Fact.State:
+							nFactDup++
+						case cur.State != "active" && it.Fact.State == "active":
+							nFactConflict++
+						default:
+							nFactUpd++
+						}
+						continue
+					}
+					res, err := db.ImportFact(*it.Fact)
+					if err != nil {
+						return fmt.Errorf("第 %d 行导入事实失败：%w", line, err)
+					}
+					switch res {
+					case store.ImportNew:
+						nFactNew++
+					case store.ImportFactDangling:
+						nFactNew++
+						nFactDangling++
+					case store.ImportUpdated:
+						nFactUpd++
+					case store.ImportConflict:
+						nFactConflict++
+					case store.ImportDup:
+						nFactDup++
+					}
 				case "page":
 					if it.Page == nil {
 						continue
@@ -224,7 +338,11 @@ func syncImportCmd() *cobra.Command {
 						nPageNew++
 						continue
 					}
-					if p.Revision <= cur.Revision {
+					// 比较 **updated_at 而不是 revision**：revision 是本机自增的版本号
+					// （AddPage 恒从 1 起、UpdatePage +1），跨机比它永远对不上 —— 实测
+					// 用 revision 判会让每一轮同步都把 20 页"更新"一次（非幂等，还会往
+					// page_revisions 里灌一堆 sync: 版本）。
+					if p.UpdatedAt <= cur.UpdatedAt {
 						nPageSame++
 						continue
 					}
@@ -257,6 +375,12 @@ func syncImportCmd() *cobra.Command {
 						q.CreatedAt = time.Now().UnixMilli()
 					}
 					if dry {
+						if q.SessionID != "" {
+							if ok, err := db.SessionExists(q.SessionID); err == nil && !ok {
+								nQueryNoSession++
+								continue
+							}
+						}
 						nQueryNew++
 						continue
 					}
@@ -273,7 +397,7 @@ func syncImportCmd() *cobra.Command {
 						nQueryNoSession++
 					}
 				default:
-					return fmt.Errorf("第 %d 行的 kind=%q 不认识（只支持 note/page/query）", line, it.Kind)
+					return fmt.Errorf("第 %d 行的 kind=%q 不认识（只支持 note/fact/page/query）", line, it.Kind)
 				}
 			}
 			if err := sc.Err(); err != nil {
@@ -285,7 +409,10 @@ func syncImportCmd() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "%s导入完成：\n", prefix)
-			fmt.Fprintf(w, "  笔记：新增 %d、已存在跳过 %d\n", nNoteNew, nNoteDup)
+			fmt.Fprintf(w, "  笔记：新增 %d、更新 %d、已存在 %d、pinned 拒改 %d\n",
+				nNoteNew, nNoteUpd, nNoteDup, nNotePinnedSkip)
+			fmt.Fprintf(w, "  事实：新增 %d（其中来源会话不在本机 %d）、否定更新 %d、已存在 %d、不复活 %d\n",
+				nFactNew, nFactDangling, nFactUpd, nFactDup, nFactConflict)
 			fmt.Fprintf(w, "  页：新增 %d、更新 %d、无需更新 %d\n", nPageNew, nPageUpd, nPageSame)
 			fmt.Fprintf(w, "  合成问：新增 %d、已存在 %d、会话不在本地 %d\n", nQueryNew, nQueryDup, nQueryNoSession)
 			if len(origins) > 0 {
@@ -298,6 +425,10 @@ func syncImportCmd() *cobra.Command {
 			if !dry {
 				_ = db.MarkSynced(time.Now().UnixMilli())
 			}
+			if nFactConflict > 0 {
+				fmt.Fprintln(w, "提示：有事实两侧状态相反（本机已否定、对端还是 active）—— 没复活，需要人裁决：")
+				fmt.Fprintln(w, "      `mnemo fact ls --all` 看时间线，或在对端重跑一次抽取。")
+			}
 			if nQueryNoSession > 0 {
 				fmt.Fprintln(w, "提示：合成问依附于会话，本机没有那个会话时会被跳过 ——")
 				fmt.Fprintln(w, "      同步不含原始 transcript，需要那台机器的会话请用 `mnemo ingest` 灌进来。")
@@ -307,7 +438,7 @@ func syncImportCmd() *cobra.Command {
 	}
 	f := c.Flags()
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
-	f.StringVarP(&inPath, "in", "i", "-", "输入文件（默认 stdin）")
+	f.StringVarP(&inPath, "in", "i", "-", "输入文件（默认 stdin；也可以当位置参数给）")
 	f.BoolVar(&dry, "dry", false, "只统计，不写入")
 	return c
 }
@@ -329,7 +460,7 @@ func syncStatusCmd() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "本机：%s\n", db.SyncOrigin())
-			fmt.Fprintf(w, "可同步：笔记 %d、页 %d、合成问 %d\n", s.Notes, s.Pages, s.Queries)
+			fmt.Fprintf(w, "可同步：笔记 %d、事实 %d、页 %d、合成问 %d\n", s.Notes, s.Facts, s.Pages, s.Queries)
 			fmt.Fprintf(w, "不同步：会话 %d、事件 %d（原始语料留在本机）\n", s.Sessions, s.Events)
 			if s.LastSync > 0 {
 				fmt.Fprintf(w, "最近一次导入：%s\n", time.UnixMilli(s.LastSync).Format("2006-01-02 15:04"))

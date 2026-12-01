@@ -11,17 +11,22 @@ import (
 // 同步什么、不同步什么是**产品决定**，不是偷懒：
 //
 //	✅ notes        结论、约定、坑 —— 重造代价最高（要人重新想一遍）
-//	✅ pages        页 + 成员会话 id —— 同理，而且成员 id 在两边都指向"同一段历史"
+//	✅ facts        结论的另一半：笔记是人写的，facts 是抽取的；且它带双时间轴，
+//	               对端拿到的“已被推翻”也可以当墓碑用（见 ImportFact）
+//	✅ pages        页 + 成员会话 id —— 同理，而且成员 id 在两边都指向“同一段历史”
 //	✅ session_queries  合成问 —— 离线生成过一次就够了，另一台机器不该再花一次模型钱
 //	❌ events/sessions 原始 transcript —— 几十万条、几百 MB，而它本来就在自己那台机器上
+//	❌ cards        会话卡：`cards.session_id` 是外键指向本机 sessions，搬过去直接违约；
+//	               卡正文离开它那个会话也没有意义（注入只给“已命中的会话”补卡摘要）
 //
 // 所以同步的定位是"**记忆的结论层可以搬，原始语料不搬**"。
 // 这一点必须写进命令帮助里：用户以为"同步了整个库"却发现召回不全，是最糟的体验。
 
 // SyncItem 一条待同步的记录（NDJSON 一行）。
 type SyncItem struct {
-	Kind    string     `json:"kind"` // note | page | query
+	Kind    string     `json:"kind"` // note | fact | page | query
 	Note    *Note      `json:"note,omitempty"`
+	Fact    *Fact      `json:"fact,omitempty"`
 	Page    *Page      `json:"page,omitempty"`
 	Query   *SyncQuery `json:"query,omitempty"`
 	Origin  string     `json:"origin,omitempty"` // 导出方机器名
@@ -135,6 +140,7 @@ func (d *DB) QueriesForSync(since int64) ([]SyncQuery, error) {
 // SyncStats 同步现状（`mnemo sync status` 用）。
 type SyncStats struct {
 	Notes    int
+	Facts    int
 	Pages    int
 	Queries  int
 	Sessions int
@@ -150,6 +156,7 @@ func (d *DB) SyncStats() (SyncStats, error) {
 		dst *int
 	}{
 		{`SELECT count(*) FROM notes`, &s.Notes},
+		{`SELECT count(*) FROM facts`, &s.Facts},
 		{`SELECT count(*) FROM pages`, &s.Pages},
 		{`SELECT count(*) FROM session_queries`, &s.Queries},
 		{`SELECT count(*) FROM sessions WHERE deleted_at IS NULL`, &s.Sessions},
@@ -183,6 +190,41 @@ func (d *DB) NoteExistsByText(project, text string) (bool, error) {
 		return false, nil
 	}
 	return err == nil && one == 1, err
+}
+
+// NoteByTextKind 按 (project, kind, text) 取一条笔记 —— 导入时的认领键。
+//
+// 为什么把 kind 也带上：同一句话在别的项目里可能被归成 gotcha，而在本项目是 decision；
+// 只按正文认领会让两端互相覆盖 kind（kind 决定 importance 与注入排序里的同分次序）。
+func (d *DB) NoteByTextKind(project, kind, text string) (*Note, error) {
+	row := d.r[0].QueryRow(`SELECT id, project, COALESCE(scope,''), COALESCE(kind,''), COALESCE(state,''), text,
+		COALESCE(tags_json,''), COALESCE(pinned,0), COALESCE(source_session,''), COALESCE(created_at,0),
+		COALESCE(updated_at,0), COALESCE(superseded_by,0)
+		FROM notes WHERE project = ?1 AND kind = ?2 AND text = ?3 ORDER BY id LIMIT 1`,
+		project, kind, strings.TrimSpace(text))
+	var n Note
+	var pinned int
+	err := row.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
+		&n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	n.Pinned = pinned == 1
+	return &n, nil
+}
+
+// UpdateNoteFromSync 用对端的更新覆盖本机同名笔记的**状态/标签**（正文不动：正文变了就是另一条）。
+//
+// 两条铁规：
+//   - 本机 `pinned`（人编辑过）的笔记不接受对端更新 —— pinned 的意思就是"人定过，别再改"；
+//   - `pinned` 只增不减：对端钉住的，导进来不钉；对端没钉的，也不能把本机钉住的解钉。
+func (d *DB) UpdateNoteFromSync(id int64, state, tags string, updatedAt int64) error {
+	_, err := d.w.Exec(`UPDATE notes SET state = ?2, tags_json = NULLIF(?3,''), updated_at = ?4 WHERE id = ?1`,
+		id, state, tags, updatedAt)
+	return err
 }
 
 // PageBySlug 按 (project, folder, slug) 取页 —— 跨机器导入时的认领键。
@@ -233,9 +275,12 @@ func (d *DB) ImportQuery(s SyncQuery) (ImportResult, error) {
 type ImportResult int
 
 const (
-	ImportNew       ImportResult = iota // 新导入
-	ImportDup                           // 已存在（幂等命中）
-	ImportNoSession                     // 会话不在本机（同步不含原始语料）
+	ImportNew          ImportResult = iota // 新导入
+	ImportDup                              // 已存在（幂等命中）
+	ImportUpdated                          // 已存在且本次更新了状态（笔记 tags/state、事实否定方向）
+	ImportConflict                         // 两侧状态相反，不静默覆盖（留给人裁决）
+	ImportNoSession                        // 会话不在本机（同步不含原始语料）
+	ImportFactDangling                     // 事实已导入，但来源会话不在本机 ⇒ session_id 已置空
 	ImportFailed
 )
 
@@ -259,4 +304,148 @@ func (d *DB) SetSyncOrigin(name string) error {
 	_, err := d.w.Exec(`INSERT INTO meta(key, value) VALUES('machine', ?1)
 		ON CONFLICT(key) DO NOTHING`, name)
 	return err
+}
+
+// ---- facts：结论层的另一半（2026-12-01 补） ----
+//
+// 为什么要搬 facts 而不只搬 notes：notes 是**人写的**（215 条 / 604 会话），facts 是**模型
+// 抽的**（991 条，覆盖 417 个会话）。换一台机器干活时，"这个决定后来被什么推翻了" 这类
+// 信息只在 facts 里 —— 而它恰好是最不该重新抽一遍的东西（要重新花模型钱，还不一定抽得一样）。
+//
+// 三条硬规则（都是为了"不静默覆盖"）：
+//  1. **来源会话不在本机 ⇒ session_id 置空**（不是丢弃）：会话 id 是各机自己的 pi uuid，
+//     跨机不可能重合，硬写只会让外键违约。置空后它仍能 `mnemo fact ls` 看到、能被后续事实
+//     supersede，只是不参与注入（注入只给"已命中的会话"补结论）。
+//  2. **认领键 = (project, FactKey(subject), claim)**：与 UpsertFacts 的归并口径一致。
+//  3. **只接受"否定"方向**：本机 active、对端 superseded/invalid ⇒ 采纳（这才是同步该干的事）；
+//     反向"复活"一律不接（见 ImportFact 的 ImportConflict）—— 复活一条被推翻的结论是最贵的
+//     那类错误，而它往往是"对端库旧"造成的。
+
+// FactsForSync 导出事实（含 superseded / invalid）。
+//
+// 为什么要把"不成立"的也导：它们是**墓碑**。只导 active 的话，对端那条还活着的旧结论
+// 会在下一次同步里被当成新事实导入回来 —— 这正是"复活"发生的路径。
+func (d *DB) FactsForSync(since int64) ([]Fact, error) {
+	q := `SELECT id, project, subject, COALESCE(subject_raw,''), claim, state, COALESCE(session_id,''),
+		COALESCE(event_ids,''), COALESCE(superseded_by,0), COALESCE(built_at,0), COALESCE(model,''),
+		COALESCE(valid_at,0), COALESCE(invalid_at,0) FROM facts WHERE 1=1`
+	var args []any
+	if since > 0 {
+		q += ` AND built_at > ?`
+		args = append(args, since)
+	}
+	q += ` ORDER BY id`
+	rows, err := d.r[0].Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Fact
+	for rows.Next() {
+		var f Fact
+		if err := rows.Scan(&f.ID, &f.Project, &f.Subject, &f.SubjectRaw, &f.Claim, &f.State, &f.SessionID,
+			&f.EventIDs, &f.SupersededBy, &f.BuiltAt, &f.Model, &f.ValidAt, &f.InvalidAt); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// FactByClaim 按 (project, FactKey(subject), claim) 找一条事实（导出时那三种状态都会带回来）。
+func (d *DB) FactByClaim(project, subject, claim string) (*Fact, error) {
+	row := d.r[0].QueryRow(`SELECT id, project, subject, COALESCE(subject_raw,''), claim, state,
+		COALESCE(session_id,''), COALESCE(event_ids,''), COALESCE(superseded_by,0), COALESCE(built_at,0),
+		COALESCE(model,''), COALESCE(valid_at,0), COALESCE(invalid_at,0)
+		FROM facts WHERE project = ?1 AND subject = ?2 AND claim = ?3 ORDER BY id LIMIT 1`,
+		project, FactKey(subject), strings.TrimSpace(claim))
+	var f Fact
+	err := row.Scan(&f.ID, &f.Project, &f.Subject, &f.SubjectRaw, &f.Claim, &f.State, &f.SessionID,
+		&f.EventIDs, &f.SupersededBy, &f.BuiltAt, &f.Model, &f.ValidAt, &f.InvalidAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// SessionExists 本机有没有这个会话（事实的来源会话要按它决定写不写）。
+func (d *DB) SessionExists(id string) (bool, error) {
+	var one int
+	err := d.r[0].QueryRow(`SELECT 1 FROM sessions WHERE id = ?1`, id).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// ImportFact 导入一条事实（按上面的三条规则）。返回 ImportFactDangling 表示
+// "导进来了，但来源会话不在本机、session_id 已置空"。
+func (d *DB) ImportFact(f Fact) (ImportResult, error) {
+	claim := strings.TrimSpace(f.Claim)
+	subject := strings.TrimSpace(f.Subject)
+	if claim == "" || subject == "" {
+		return ImportFailed, fmt.Errorf("事实缺 claim 或 subject")
+	}
+	if f.Project == "" {
+		f.Project = "*"
+	}
+	state := f.State
+	if state == "" {
+		state = "active"
+	}
+	cur, err := d.FactByClaim(f.Project, subject, claim)
+	if err != nil {
+		return ImportFailed, err
+	}
+	if cur != nil {
+		switch {
+		case cur.State == state:
+			return ImportDup, nil
+		case state == "active":
+			// 本机已否定，对端还是 active：**不复活**，交给人裁决。
+			return ImportConflict, nil
+		default:
+			// 对端已否定：采纳否定方向（把失效时间也带过来，"那时是什么状态"才查得出）。
+			if _, err := d.w.Exec(`UPDATE facts SET state = ?2, invalid_at = ?3 WHERE id = ?1`,
+				cur.ID, state, f.InvalidAt); err != nil {
+				return ImportFailed, err
+			}
+			return ImportUpdated, nil
+		}
+	}
+	dangling := false
+	if f.SessionID != "" {
+		ok, err := d.SessionExists(f.SessionID)
+		if err != nil {
+			return ImportFailed, err
+		}
+		if !ok {
+			// 置空而不是保留：跨机的会话 id 不可能重合，留着只会让人以为
+			// "这条结论在本地有出处"（而且 facts.session_id 是带级联的外键）。
+			dangling = true
+			f.SessionID = ""
+		}
+	}
+	built := f.BuiltAt
+	if built == 0 {
+		built = NowMS()
+	}
+	raw := strings.TrimSpace(f.SubjectRaw)
+	if raw == "" {
+		raw = subject
+	}
+	if _, err := d.w.Exec(`INSERT INTO facts(project, subject, subject_raw, claim, state, session_id, event_ids,
+		built_at, model, valid_at, invalid_at)
+		VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)`,
+		f.Project, FactKey(subject), raw, claim, state, f.SessionID, f.EventIDs, built, f.Model,
+		f.ValidAt, f.InvalidAt); err != nil {
+		return ImportFailed, err
+	}
+	if dangling {
+		return ImportFactDangling, nil
+	}
+	return ImportNew, nil
 }
