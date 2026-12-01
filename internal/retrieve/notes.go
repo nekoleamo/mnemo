@@ -101,7 +101,7 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 	// 项目偏向：同项目（或全局 '*'）的笔记保持原分，其它项目的**降权不隐藏**。
 	// 为什么不硬过滤：项目名是手填的，写错一个字母就会把对的笔记静默藏掉；
 	// 而笔记总共才几十上百条，降权已经足够让"这个项目的结论"排在前面。
-	off := envFloat("MNEMO_NOTE_OFFPROJECT", 0.5)
+	off := envFloat("MNEMO_NOTE_OFFPROJECT", 0.75)
 	if project != "" && !r.hasNoteProject(ctx, project) {
 		// 猜错的项目名（比如 MCP 进程的 cwd 不在任何项目里）不做降权：
 		// 拿一个库里不存在的项目名去压低所有笔记，等于随机藏东西。
@@ -127,6 +127,12 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 		}
 		if project != "" && !proj.Same(n.Project, project) && n.Project != "*" && off != 1 {
 			score *= off
+		}
+		// 加法偏向（`MNEMO_NOTE_PROJ_BONUS`，默认 0 = 关）：同项目笔记**加分**而不是把别的项目**减分**。
+		// 为什么两种都留：乘法降权会让"明显更对的跨项目笔记"也输给"刚好同项目的平庸笔记"；
+		// 加法则只在两者分数接近时改变名次。判据见 bench-tuning §124（notes-crossproj 集）。
+		if b := envFloat("MNEMO_NOTE_PROJ_BONUS", 0); b > 0 && project != "" && proj.Same(n.Project, project) {
+			score += b
 		}
 		// importance 进排序（默认 0 = 只做同分 tie-break，现状不变）。
 		//

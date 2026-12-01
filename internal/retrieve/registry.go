@@ -127,7 +127,8 @@ var weights = []WeightSpec{
 	// ---- 笔记层 ----
 	{"MNEMO_PRIOR_NOTE", "笔记", "0.4", "笔记通道权重（0 = 关）", "float"},
 	{"MNEMO_NOTE_IDENT", "笔记", "0.35", "查询含路径/标识符时笔记整体降权", "float"},
-	{"MNEMO_NOTE_OFFPROJECT", "笔记", "0.5", "其它项目笔记的降权", "float"},
+	{"MNEMO_NOTE_PROJ_BONUS", "笔记", "0", "同项目笔记的**加法**偏向。**实测负结果，别开**：+0.02 就让 needles 630→619、paraphrase 23→15（笔记被抬到精确答案前面）", "float"},
+	{"MNEMO_NOTE_OFFPROJECT", "笔记", "0.75", "其它项目笔记的降权（0.75 = 2026-12-01 定档：notes-20 10/10/10、跨项目易混集保留大部分收益；1.0 = 不降权会丢跨项目名次）", "float"},
 	{"MNEMO_NOTE_MIN", "笔记", "0.06", "笔记进结果的最小余弦", "float"},
 	{"MNEMO_NOTE_GATE", "笔记", "1", "随机串门（1 = 不像人话就不查笔记层）", "int"},
 	{"MNEMO_PRIOR_IMPORTANCE", "笔记", "0", "importance 进排序的强度（0 = 只做同分 tie-break；w 时笔记分乘 (1-w)+w·importance；**故意不进校准表**：没量出收益前不让校准器自己开它）", "float"},

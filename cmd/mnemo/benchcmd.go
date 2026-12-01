@@ -36,6 +36,9 @@ type needle struct {
 	Note          string   `json:"note,omitempty"`
 	// LabelIssue 真值本身有问题（期望会话里没有查询词）→ 不进 hit@k 分母。
 	LabelIssue bool `json:"label_issue,omitempty"`
+	// Project 这条查询的笔记偏置口径（默认取 --project；单条覆盖用）。
+	// 用来衡量"同一句话在两个项目都有笔记时，排序该信谁"（notes-crossproj 集）。
+	Project string `json:"project,omitempty"`
 	// Facts 注入评测用：这段记忆里"必须能被说出来"的关键事实（零模型子串判）。
 	// 只测会话命中率的话，"把整段摘要塞进 800 B"也能满分 —— 那不是我们要的注入。
 	Facts []string `json:"expect_facts,omitempty"`
@@ -436,9 +439,15 @@ func benchEvalCmd() *cobra.Command {
 				// NoLog：评测查询不是"用户真的在问" —— 写进 query_log 会污染
 				// `mnemo feedback` 的零命中分析，还会被 NoteHits/promoteNotesByFeedback
 				// 当成"笔记被真实命中过"（2026-11-27 实测：库里 93% 的 query_log 是评测题）。
-							hits, st, err := rc.Recall(cmd.Context(), nd.Q, retrieve.Options{
+				// 单条的 project 覆盖全局 --project：跨项目易混集每题挂在自己的项目上，
+				// 否则一次只能测一个项目。
+				pj := project
+				if nd.Project != "" {
+					pj = nd.Project
+				}
+				hits, st, err := rc.Recall(cmd.Context(), nd.Q, retrieve.Options{
 					Limit: 8, Snippet: 480, ExcludeSince: since, Mode: mode, Exclude: excl, NoLog: true,
-					Project: project})
+					Project: pj})
 				if err != nil {
 					return err
 				}
