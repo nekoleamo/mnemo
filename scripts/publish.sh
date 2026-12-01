@@ -72,14 +72,25 @@ run git push -u origin main
 run git push origin "${tag}"
 
 echo "步骤 3/3 建 release 并上传产物"
+# 发布说明：默认用同目录的 dist/<tag>/RELEASE-NOTES.md（由维护者先写好），没有就退回一句占位。
+# 产物要**全传**：tar.gz + Windows zip + 两个安装脚本 + 校验和 —— 少传 zip 会让 Windows 用户
+# 只能自己解 tar.gz（实测踩过）。
+assets=()
+for f in "${dist}"/*.tar.gz "${dist}"/*.zip "${dist}/SHA256SUMS" "${dist}/install.sh" "${dist}/install.ps1"; do
+  [ -e "$f" ] && assets+=("$f")
+done
+notes="${RELEASE_NOTES:-${dist}/RELEASE-NOTES.md}"
 if command -v gh >/dev/null 2>&1; then
   if [ "$yes" = 1 ]; then
-    gh release create "${tag}" "${dist}"/*.tar.gz "${dist}/SHA256SUMS" \
-      --title "mnemo ${tag}" --notes-file /dev/stdin <<'NOTE'
+    if [ -f "$notes" ]; then
+      gh release create "${tag}" "${assets[@]}" --title "mnemo ${tag}" --notes-file "$notes"
+    else
+      gh release create "${tag}" "${assets[@]}" --title "mnemo ${tag}" --notes-file /dev/stdin <<'NOTE'
 详见 docs/ 与 README。产物为纯静态二进制，解包后 `./mnemo init && ./mnemo index` 即可。
 NOTE
+    fi
   else
-    echo "  gh release create ${tag} ${dist}/*.tar.gz ${dist}/SHA256SUMS --title \"mnemo ${tag}\" --notes-file <...>"
+    echo "  gh release create ${tag} ${assets[*]} --title \"mnemo ${tag}\" --notes-file ${notes}"
   fi
 else
   echo "  没有 gh：到托管平台手动建 release ${tag}，上传 ${dist}/*.tar.gz 与 SHA256SUMS"
