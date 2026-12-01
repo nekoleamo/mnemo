@@ -243,12 +243,13 @@ func TestDoctorReportsNotes(t *testing.T) {
 	}
 }
 
-// TestNoteProposeTiers 零模型提炼的三档落库：高分直接 accepted、中分 provisional、低分 pending。
+// TestNoteProposeTiers 零模型提炼的落库档位：**机器抽的一律 provisional，人 accept 才 accepted**。
 //
 // 这条守的是"零介入但不污染召回"：
-//   - 高置信度（标记词强 + 含具体对象）直接进召回，否则没人会每天去 accept；
-//   - provisional 权重减半参与召回（machine 的结论只算半个证据）；
-//   - pending 不进召回，等人确认。
+//   - 自动抽取**不直接 accepted**（2026-12-01 实测：38~138 条 auto-accepted 候选让 notes-20
+//     hit@1 从 10 掉到 9 —— 一条与真值同义的机器笔记把真值挤到第 2；改半权重后回到 10/10）；
+//   - provisional 权重减半参与召回（机器的结论只算半个证据），召回里能命中；
+//   - pending 不进召回，等人确认；`--accept` 是批量转正的快捷方式。
 func TestNoteProposeTiers(t *testing.T) {
 	dbPath, _ := fixtureDB(t)
 	db, err := store.Open(dbPath)
@@ -284,14 +285,28 @@ func TestNoteProposeTiers(t *testing.T) {
 		t.Fatalf("propose 应报三档计数：\n%s", out)
 	}
 	acc, _ := runCLI(t, "note", "ls", "--db", dbPath, "--state", "accepted")
-	if !strings.Contains(acc, "根因") {
-		t.Fatalf("高分候选应直接 accepted：\n%s", acc)
+	if strings.Contains(acc, "根因") {
+		t.Fatalf("机器抽的候选不该自动 accepted（要人 accept）：\n%s", acc)
 	}
-	// accepted 立即参与召回（不需要人工 accept）
+	// 高分候选必须是 provisional，且**半权重也能被召回**
+	if prov, _ := runCLI(t, "note", "ls", "--db", dbPath, "--state", "provisional"); !strings.Contains(prov, "根因") {
+		t.Fatalf("高分候选应进 provisional：\n%s", prov)
+	}
 	if recOut, err := runCLI(t, "recall", "--db", dbPath, "沙箱里没有 HOME 导致找不到缓存"); err != nil {
 		t.Fatalf("recall: %v\n%s", err, recOut)
 	} else if !strings.Contains(recOut, "note:") {
-		t.Fatalf("accepted 笔记应能被召回：\n%s", recOut)
+		t.Fatalf("provisional 笔记应能被召回（半权重）：\n%s", recOut)
+	}
+	// 人 accept 才转正（机器只给半票）
+	ids := noteIDsByText(t, dbPath, "provisional", "根因")
+	if len(ids) == 0 {
+		t.Fatalf("provisional 里没找到那条高分的")
+	}
+	if out, err := runCLI(t, append([]string{"note", "accept", "--db", dbPath}, ids...)...); err != nil {
+		t.Fatalf("note accept: %v\n%s", err, out)
+	}
+	if acc, _ := runCLI(t, "note", "ls", "--db", dbPath, "--state", "accepted"); !strings.Contains(acc, "根因") {
+		t.Fatalf("人 accept 后应转正：\n%s", acc)
 	}
 
 	// provisional 也进召回（权重减半），但 pending 不进
@@ -443,8 +458,8 @@ func TestMaintainPromotesNotes(t *testing.T) {
 
 // TestMaintainAutoProposeNotes 维护顺手抽笔记候选：零介入下笔记不能再靠人手 promote。
 //
-// 守两点：① 维护里这一步真的跑（不跑就等于没接线）；② 它尊重三档 ——
-// 高分直接进召回、低分留 pending 等人。
+// 守两点：① 维护里这一步真的跑（不跑就等于没接线）；② 它尊重档位 ——
+// 机器抽的进 provisional（半权重进召回）、低分留 pending 等人 accept。
 func TestMaintainAutoProposeNotes(t *testing.T) {
 	dbPath, _ := fixtureDB(t)
 	db, err := store.Open(dbPath)
@@ -465,9 +480,13 @@ func TestMaintainAutoProposeNotes(t *testing.T) {
 	if !strings.Contains(out, "笔记候选 +") {
 		t.Fatalf("维护应顺手抽笔记候选：\n%s", out)
 	}
-	acc, _ := runCLI(t, "note", "ls", "--db", dbPath, "--state", "accepted")
-	if !strings.Contains(acc, "根因") {
-		t.Fatalf("高分候选应直接 accepted：\n%s", acc)
+	// 2026-12-01 起：自动抽的候选一律 provisional（半权重），不自动 accepted
+	prov, _ := runCLI(t, "note", "ls", "--db", dbPath, "--state", "provisional")
+	if !strings.Contains(prov, "根因") {
+		t.Fatalf("维护抽的候选应进 provisional：\n%s", prov)
+	}
+	if acc, _ := runCLI(t, "note", "ls", "--db", dbPath, "--state", "accepted"); strings.Contains(acc, "根因") {
+		t.Fatalf("机器抽的不该自动 accepted：\n%s", acc)
 	}
 	// base 档绝不因为维护而调 embedding（增量向量那步必须空转）
 	if strings.Contains(out, "向量 +") {
@@ -556,4 +575,24 @@ func TestNoteLsJSON(t *testing.T) {
 	if lines != len(raw) {
 		t.Fatalf("文本 %d 行 ≠ JSON %d 条:\n%s", lines, len(raw), txt)
 	}
+}
+
+// noteIDsByText 从 `note ls --state X` 的输出里挑出正文含 needle 的笔记 id（测试用）。
+func noteIDsByText(t *testing.T, dbPath, state, needle string) []string {
+	t.Helper()
+	out, err := runCLI(t, "note", "ls", "--db", dbPath, "--state", state)
+	if err != nil {
+		t.Fatalf("note ls: %v\n%s", err, out)
+	}
+	var ids []string
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, needle) || !strings.HasPrefix(line, "#") {
+			continue
+		}
+		id := strings.TrimPrefix(strings.Fields(line)[0], "#")
+		if id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }

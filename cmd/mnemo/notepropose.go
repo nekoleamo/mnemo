@@ -20,7 +20,8 @@ import (
 // 人一条条 `mnemo note accept <id>`。`--accept` 是给"我信这批"的场景留的快捷方式。
 func noteProposeCmd() *cobra.Command {
 	var dbPath, since, kinds, profile string
-	var limit, maxPerSession int
+	var limit, maxPerSession, sessions, eventsPerSession int
+	var minScore float64
 	var dry, accept bool
 	var format string
 	c := &cobra.Command{
@@ -29,13 +30,15 @@ func noteProposeCmd() *cobra.Command {
 		Long: `从最近的会话事件里按"结论标记 + 结构信号"抽候选，不调用任何模型。
 
 产出的笔记是 state=pending（不参与召回），需要人工确认：
-  mnemo note propose                 # 看候选并写入 pending
+  mnemo note propose                 # 看候选并写入（默认 provisional，半权重）
   mnemo note propose --dry           # 只看不写
   mnemo note ls --state pending      # 攒着的一批
   mnemo note accept 12 13 14         # 接受（→ accepted，立即参与召回）
   mnemo note rm 12                   # 不要就删
 
-判据（实测见 docs/bench-tuning.md §36）：命中率靠"人 accept 的比例"，不靠机器自评。`,
+判据（实测见 docs/bench-tuning.md §36 / §144）：命中率靠"人 accept 的比例"，不靠机器自评。
+分数只决定 provisional/pending 两档：**机器抽的一律半权重**（实测自动 accepted 会把真值挤出第 1），
+"--accept" 才是"我信这批、全转正"。`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			db, err := store.Open(dbPath)
 			if err != nil {
@@ -52,9 +55,21 @@ func noteProposeCmd() *cobra.Command {
 			}
 			cands, err := extract.Scan(db, extract.Opt{
 				Since: cut, Limit: limit, MaxPerSession: maxPerSession, Profile: profile,
+				Sessions: sessions, EventsPerSession: eventsPerSession,
 			})
 			if err != nil {
 				return err
+			}
+			// 分数下限：分档口径（accepted/provisional/pending）是"写进库之后按分数定档"，
+			// 而 --min-score 是"压根不写低分候选" —— 量 A/B 时用它切成不同精度档。
+			if minScore > 0 {
+				var kept []extract.Candidate
+				for _, c := range cands {
+					if c.Score >= minScore {
+						kept = append(kept, c)
+					}
+				}
+				cands = kept
 			}
 			if kinds != "" {
 				want := map[string]bool{}
@@ -130,6 +145,11 @@ func noteProposeCmd() *cobra.Command {
 	f.StringVar(&since, "since", "", "只看这之后的会话（2006-01-02 或 7d/24h 形式的时间点）；默认全库")
 	f.IntVar(&limit, "limit", 20, "最多几条候选")
 	f.IntVar(&maxPerSession, "max-per-session", 2, "单个会话最多贡献几条")
+	// 2026-12-01：扫描改成按会话分片后，这两个旋钮决定"覆盖多少会话"。
+	// 默认 120 会话 × 每会话 80 条事件；要铺满全库把 --sessions 拉到库里的会话数（604）。
+	f.Float64Var(&minScore, "min-score", 0, "只写这个分数以上的候选（0 = 不筛；用它可以按精度档量 A/B）")
+	f.IntVar(&sessions, "sessions", 0, "最多扫多少个会话（0 = 全库，默认；优先扫还没有 accepted 笔记的会话）")
+	f.IntVar(&eventsPerSession, "events-per-session", 0, "每个会话最多看几条事件（0 = 默认 80，取最后 N 条）")
 	f.StringVar(&kinds, "kinds", "", "只保留这些类型（decision,gotcha,convention,fact,todo 逗号分隔）")
 	f.StringVar(&profile, "profile", "", "语言包/域包（默认 zh-coding；换语言用 en-coding，mnemo note propose --help 看全部）")
 	f.BoolVar(&dry, "dry", false, "只看不写")
@@ -144,8 +164,13 @@ func noteProposeCmd() *cobra.Command {
 // 跟人确认过的结论同权重（笔记权重 0.4，比事件高），后者让零介入变成零收益——
 // 没人会每天去 `note accept` 十几条。三档把置信度变成了权重。
 const (
-	noteAutoAcceptScore = 0.9 // ≥ 这分直接 accepted（带 auto 标记，便于事后抽查）
-	noteProvisionalMin  = 0.7 // ≥ 这分进 provisional（权重减半参与召回）
+	// 2026-12-01 实测改了默认档位：**分数再高也不自动 accepted**。
+	// 依据（同一冻结快照 A/B）：把 38~138 条 auto-accepted 候选写进去，notes-20 hit@1
+	// **10 → 9**（一条与真值几乎同义的自动笔记把真值挤到第 2）；改成 provisional（半权重）
+	// 后 hit@1 回到 10/10。机器抽的句子**永远半票**，人 `note accept` 才是满票 ——
+	// 这才是"笔记 = 人确认过的结论"该有的形状。--accept 保留给"我信这批"的批量放行。
+	noteAutoAcceptScore = 2.0 // 阈值抬到不可能（分数满分 ≈1.2）；保留常量给未来"确有把握"的场景
+	noteProvisionalMin  = 0.7 // ≥ 这分进 provisional（半权重参与召回）
 )
 
 // noteTier 抽取分 → 笔记状态。
