@@ -28,16 +28,21 @@ func pageExpandOn() bool {
 // 位置：hits 已定型（含重排）、文档尾还没挂的时候。插入点由 `MNEMO_PAGE_EXPAND_KEEP` 决定
 // （默认保留前 2 名不动）：头部名次是"这条会话本身真的回答了什么"的证据，比页的聚合更可靠。
 //
-// 闸门 `MNEMO_PAGE_EXPAND_MIN_TERMS=3` 是量出来的，不是拍的：
-//   2 → R@8 0.85，但 en-80 hit@8 54→50、en-holdout 50→45、needles 642→640（抢了真答案的名额）；
-//   3 → R@8 **0.78**，八套召回集与两套注入**一位不动**；
-//   4 → R@8 0.70（闸门太严，多证据题问不到页）。
-// 三个词才落页的闸门把"泛词查询（en-80/en-holdout 那种）"挡在外面 —— 那批题丢分正是从这儿来的。
+// 两道闸都是量出来的，不是拍的（2026-12-01 第二次调，`bench eval` 同一冻结快照）：
+//
+//	只有词数闸：2 → R@8 0.85，**但** en-80 hit@8 54→50、en-holdout 50→45（泛词查询抢名额）
+//	只有词数闸：3 → R@8 0.78，八套召回集一位不动
+//	**词数 2 + 边际 2 → R@8 0.83，八套仍一位不动**（现在的默认值）
+//	词数 3 + 边际 1 → R@8 0.76（边际闸没带来收益，只有词数 2 时它才救场）
+//
+// 边际闸（`MNEMO_PAGE_EXPAND_MARGIN`）是这次的关键：短查询放开词数闸之后，泛词会把好几个页
+// 打成平分（"settings" 能同时落进三张页），平分 = 不知道该信哪个页 ⇒ 不插。
+// 它把 en-80/en-holdout 的回归按住了，同时让"只有一个页明显匹配"的多证据题照旧受益。
 func (r *Recaller) pageExpand(ctx context.Context, query string, hits []Hit, opt Options, st *Stats) []Hit {
 	if !pageExpandOn() || len(hits) == 0 || opt.Mode == string(ModeInject) {
 		return hits
 	}
-	minTerms := envInt("MNEMO_PAGE_EXPAND_MIN_TERMS", 3)
+	minTerms := envInt("MNEMO_PAGE_EXPAND_MIN_TERMS", 2)
 	keep := envInt("MNEMO_PAGE_EXPAND_KEEP", 2)
 	if keep > len(hits) {
 		keep = len(hits)
@@ -50,7 +55,7 @@ func (r *Recaller) pageExpand(ctx context.Context, query string, hits []Hit, opt
 	if err != nil || len(pages) == 0 {
 		return hits
 	}
-	bestID, bestScore := int64(0), 0
+	bestID, bestScore, second := int64(0), 0, 0
 	for _, p := range pages {
 		hay := strings.ToLower(p.Question + " " + p.Keywords)
 		sc := 0
@@ -60,10 +65,19 @@ func (r *Recaller) pageExpand(ctx context.Context, query string, hits []Hit, opt
 			}
 		}
 		if sc > bestScore {
+			second = bestScore
 			bestID, bestScore = p.ID, sc
+		} else if sc > second {
+			second = sc
 		}
 	}
 	if bestScore < minTerms {
+		return hits
+	}
+	// 边际闸（`MNEMO_PAGE_EXPAND_MARGIN`，默认 0 = 关）：只有"最佳页明显领先"时才补。
+	// 动机：短查询（2 个词）放开闸门后，泛词把多个页打成平分 —— 实测那种平分会把
+	// en-80 / en-holdout 的真答案挤出前 8（§118.4）。平分 = 不知道该信哪个页，就别插。
+	if margin := envInt("MNEMO_PAGE_EXPAND_MARGIN", 2); margin > 0 && bestScore-second < margin {
 		return hits
 	}
 	var want []string

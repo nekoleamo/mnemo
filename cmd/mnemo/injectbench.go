@@ -33,6 +33,7 @@ func benchInjectCmd() *cobra.Command {
 		minScore                 float64
 		asJSON, save             bool
 		showFail, repeat         int
+		exclFile                 string
 	)
 	c := &cobra.Command{
 		Use:   "inject",
@@ -91,7 +92,7 @@ func benchInjectCmd() *cobra.Command {
 					if nd.LabelIssue {
 						continue
 					}
-					got, err := injectText(cmd.Context(), dbPath, nd.Q, budget, limit, minScore)
+					got, err := injectText(cmd.Context(), dbPath, nd.Q, budget, limit, minScore, exclFile)
 					if err != nil {
 						return st, err
 					}
@@ -246,6 +247,8 @@ func benchInjectCmd() *cobra.Command {
 	f.BoolVar(&save, "save", false, "把四个数落库（meta.inject_baseline，doctor 会报趋势）")
 	f.IntVar(&repeat, "repeat", 1, "重复跑几次取中位（建议 3：pro 档向量超时会让单次快照抖 ±2）")
 	f.IntVar(&showFail, "show-fail", 8, "打印几条漏命中样例")
+	f.StringVar(&exclFile, "exclude-sessions", "bench/golden/exclude-sessions.txt",
+		"要排除的出题会话（一行一个 id；与 bench eval 同一份。空串 = 不排除）")
 	f.StringVar(&outPath, "out", "", "把逐条结果写成 JSON")
 	f.BoolVar(&asJSON, "json", false, "JSON 输出")
 	return c
@@ -255,13 +258,17 @@ func benchInjectCmd() *cobra.Command {
 // 为什么走子进程而不是内部调函数：`inject` 的渲染、卡摘要、笔记优先、字节裁剪
 // 全在命令层，内部调函数就等于测一个"看起来一样"的复制品。子进程只有一个代价
 // （每题 ~50 ms 冷启动），换来"测的就是线上的那条路"。
-func injectText(ctx context.Context, dbPath, q string, budget, limit int, minScore float64) (string, error) {
+func injectText(ctx context.Context, dbPath, q string, budget, limit int, minScore float64, exclFile string) (string, error) {
 	cmd := rootCmd()
 	var buf strings.Builder
 	cmd.SetOut(&buf)
 	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{"inject", "--db", dbPath, "--budget", fmt.Sprint(budget),
-		"--limit", fmt.Sprint(limit), "--min-score", fmt.Sprint(minScore), "--", q})
+	args := []string{"inject", "--db", dbPath, "--budget", fmt.Sprint(budget),
+		"--limit", fmt.Sprint(limit), "--min-score", fmt.Sprint(minScore)}
+	if exclFile != "" {
+		args = append(args, "--exclude-sessions", exclFile)
+	}
+	cmd.SetArgs(append(args, "--", q))
 	// 反馈记账在这里没有意义（评测不是"用户真的在问"），关掉免得污染 feedback.jsonl
 	os.Setenv("MNEMO_FEEDBACK", "0")
 	defer os.Unsetenv("MNEMO_FEEDBACK")

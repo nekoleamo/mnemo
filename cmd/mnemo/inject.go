@@ -32,6 +32,7 @@ func injectCmd() *cobra.Command {
 		lexicalOnly bool
 		project     string
 		stdinJSON   string
+		exclFile    string
 	)
 	c := &cobra.Command{
 		Use:   "inject [query]",
@@ -81,8 +82,15 @@ func injectCmd() *cobra.Command {
 			// 注入用 inject 档：渲染与 context 一样（标题 + 一行摘要），
 			// 但 query_log 里记成 mode='inject' —— 以后才能回答"注入过什么、有没有被用"。
 			// （只读打开下记账是空操作：这一轮不该为一行审计数据去抢写锁。）
+			// --exclude-sessions：评测专用（注入不该被"出题会话自己"命中 ——
+			// 出题会话里原样写着评测问题，它的正文就是最强的词法命中）。
+			// 线上不传 = 不排除任何会话。
+			var excl []string
+			if exclFile != "" {
+				excl = evalExcludes(exclFile)
+			}
 			opt := retrieve.Options{Limit: limit, Mode: string(retrieve.ModeInject),
-				Project: currentProject(project)}
+				Project: currentProject(project), Exclude: excl}
 			res, err := retrieve.New(db).SearchWith(cmd.Context(), q, retrieve.ModeInject, opt)
 			if err != nil {
 				return err
@@ -144,6 +152,8 @@ func injectCmd() *cobra.Command {
 	c.Flags().Float64Var(&minScore, "min-score", 0.02, "低于这个分数的命中不注入（随机串实测 0.013~0.016，真命中 0.05+）")
 	c.Flags().BoolVar(&lexicalOnly, "lexical-only", true, "只注入词法路（cjk/fts/trgm）命中的会话，纯语义近似不注入")
 	c.Flags().StringVar(&project, "project", "", "笔记排序偏向的项目（默认取当前目录名）")
+	c.Flags().StringVar(&exclFile, "exclude-sessions", "",
+		"评测用：排除这些会话（一行一个 id；空 = 不排除。出题会话里原样写着评测问题，不排掉会顶掉真值）")
 	c.Flags().StringVar(&stdinJSON, "stdin-json", "",
 		"stdin 是 JSON 时从这个字段取查询（harness 钩子事件；如 Claude Code 的 prompt）")
 	return c
