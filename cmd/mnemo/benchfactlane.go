@@ -52,7 +52,7 @@ func benchFactlaneCmd() *cobra.Command {
 				ctx = context.Background()
 			}
 			excl := evalExcludes(excludeFile)
-			var n, hitSess, factTruth, factText, factAny int
+			var n, hitSess, factTruth, factText, factAny, factSessions int
 			var misses []string
 			for _, nd := range cases {
 				if nd.LabelIssue {
@@ -74,15 +74,7 @@ func benchFactlaneCmd() *cobra.Command {
 				}
 				n++
 				sessHit := false
-				var factIDs []int64
 				for _, h := range hits {
-					if strings.HasPrefix(h.SessionID, "fact:") {
-						var id int64
-						if _, err := fmt.Sscanf(strings.TrimPrefix(h.SessionID, "fact:"), "%d", &id); err == nil && id > 0 {
-							factIDs = append(factIDs, id)
-						}
-						continue
-					}
 					if truth[h.SessionID] {
 						sessHit = true
 					}
@@ -90,36 +82,37 @@ func benchFactlaneCmd() *cobra.Command {
 				if sessHit {
 					hitSess++
 				}
-				fromTruth := false
-				if len(factIDs) > 0 {
+				// R1b：结论行只补"已命中会话"，所以判据就是"补上结论的会话在不在真值里"。
+				lines := rc.FactLines(ctx, nd.Q, hits)
+				if len(lines) > 0 {
 					factAny++
-					facts, err := db.FactsByIDs(factIDs)
-					if err != nil {
-						return err
-					}
-					for _, f := range facts {
-						if truth[f.SessionID] {
+					factSessions += len(lines)
+					fromTruth := false
+					for sid, claim := range lines {
+						if truth[sid] {
 							fromTruth = true
-						}
-						for _, want := range nd.Facts {
-							if want != "" && strings.Contains(f.Claim, want) {
-								factText++
-								break
+							for _, want := range nd.Facts {
+								if want != "" && strings.Contains(claim, want) {
+									factText++
+									break
+								}
 							}
 						}
 					}
+					if fromTruth {
+						factTruth++
+					}
 				}
-				if fromTruth {
-					factTruth++
-				} else if len(misses) < 6 {
+				if len(lines) == 0 && len(misses) < 6 {
 					misses = append(misses, fmt.Sprintf("%-46s 真值 %s", truncRunes(nd.Q, 44), shortID(truths[0])))
 				}
 			}
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "%s：%d 条（mode=%s, limit=%d）\n", setPath, n, mode, limit)
 			fmt.Fprintf(out, "  会话命中        %d/%d\n", hitSess, n)
-			fmt.Fprintf(out, "  结论命中（出现）%d/%d\n", factAny, n)
-			fmt.Fprintf(out, "  结论来自真值会话 %d/%d   ← 这条是 R1 的判据\n", factTruth, n)
+			fmt.Fprintf(out, "  补了结论的查询     %d/%d（共补 %d 条会话）\n", factAny, n, factSessions)
+			fmt.Fprintf(out, "  结论来自真值会话   %d/%d   ← 这条是判据（精度：%d/%d）\n",
+				factTruth, n, factTruth, factSessions)
 			fmt.Fprintf(out, "  结论字面含 expect_facts %d（对照：改写句，正常为 0）\n", factText)
 			if len(misses) > 0 {
 				fmt.Fprintln(out, "  结论没落在真值上的样例：")

@@ -625,3 +625,36 @@ func (d *DB) SessionStartedAt(sid string) (int64, error) {
 	err := d.R().QueryRow(`SELECT COALESCE(started_at,0) FROM sessions WHERE id = ?1`, sid).Scan(&ts)
 	return ts, err
 }
+
+// ActiveFactsOfSessions 这些会话各自产出的 active 事实（R1b：只给"已命中会话"补结论行）。
+//
+// 按会话取而不是按相似度取，是有意的：R1 的教训是"用语义把别处的结论捞进来"会带进错会话的
+// 错结论（12/58 真值 vs 39/58 错会话）。限定在**已经被召回命中的会话**里，错误面就缩小到
+// "这条会话自己的结论说错了" —— 那是事实抽取质量问题，不是召回问题。
+func (d *DB) ActiveFactsOfSessions(sids []string) (map[string][]Fact, error) {
+	out := make(map[string][]Fact, len(sids))
+	if len(sids) == 0 {
+		return out, nil
+	}
+	q := `SELECT id, COALESCE(project,''), COALESCE(subject,''), COALESCE(subject_raw,''), claim,
+		COALESCE(state,''), session_id, COALESCE(built_at,0)
+		FROM facts WHERE state = 'active' AND session_id IN (` + placeholdersN(len(sids)) + `)
+		ORDER BY id`
+	args := make([]any, len(sids))
+	for i, s := range sids {
+		args[i] = s
+	}
+	rows, err := d.R().Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var f Fact
+		if err := rows.Scan(&f.ID, &f.Project, &f.Subject, &f.SubjectRaw, &f.Claim, &f.State, &f.SessionID, &f.BuiltAt); err != nil {
+			return nil, err
+		}
+		out[f.SessionID] = append(out[f.SessionID], f)
+	}
+	return out, rows.Err()
+}

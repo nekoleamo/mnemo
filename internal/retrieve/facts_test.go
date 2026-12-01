@@ -7,39 +7,40 @@ import (
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
-// TestFactLaneOffByDefault 事实路默认必须完全关闭（`MNEMO_PRIOR_FACT=0`）。
+// TestFactLinesOffByKnob 结论行必须能被一条环境变量彻底关掉（`MNEMO_PRIOR_FACT=0`）。
 //
-// 为什么这条要守：注入里出现"未复核的结论"是产品形态变化，而实测（§139）它
-// **净负**（会话命中 45/58 → 43/58、字节 1079 → 868，且召回的结论只有 ~24% 来自真值会话）。
-// 默认值一旦漂了就等于悄悄改了注入内容。
-func TestFactLaneOffByDefault(t *testing.T) {
+// R1b 默认是**开**（§140 过门后定档），所以"回滚路径"本身就是契约：
+// 注入内容一变，必须先能一键回到历史行为（连 embedding 都不发）。
+func TestFactLinesOffByKnob(t *testing.T) {
 	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
 	r := New(db)
-	t.Setenv("MNEMO_PRIOR_FACT", "")
-	if got := r.factHits(t.Context(), "覆盖率打分默认多少", ""); len(got) != 0 {
-		t.Fatalf("默认必须关闭，得到 %v", got)
+	hits := []Hit{{SessionID: "01aaa"}, {SessionID: "01bbb"}}
+	t.Setenv("MNEMO_PRIOR_FACT", "0")
+	if got := r.FactLines(t.Context(), "覆盖率打分默认多少", hits); len(got) != 0 {
+		t.Fatalf("关掉时必须返回空，得到 %v", got)
 	}
-	// 权重 >0 但库内没建事实向量：静默返回空（增强通道失败不能拖垮召回）
+	// 开着但库里没有事实/向量：静默为空（增强通道失败不能拖垮注入）
 	t.Setenv("MNEMO_PRIOR_FACT", "0.3")
-	if got := r.factHits(t.Context(), "覆盖率打分默认多少", ""); len(got) != 0 {
-		t.Fatalf("没有向量时应静默为空，得到 %v", got)
+	if got := r.FactLines(t.Context(), "覆盖率打分默认多少", hits); len(got) != 0 {
+		t.Fatalf("没有事实时应静默为空，得到 %v", got)
 	}
 }
 
-// TestFactSessionIDPrefix 事实伪会话 id 必须能被识别/还原（hydrate 与 isPseudoID 依赖它）。
-func TestFactSessionIDPrefix(t *testing.T) {
-	sid := FactSessionID(42)
-	if sid != "fact:42" || factID(sid) != 42 {
-		t.Fatalf("id 编解码不一致：%q → %d", sid, factID(sid))
+// TestFactLinesSkipsPseudo 伪会话（笔记/页/文档）不参与：结论行只给真实会话补。
+func TestFactLinesSkipsPseudo(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !isPseudoID(sid) {
-		t.Fatal("fact: 应被认成伪会话（否则 hydrate 会把它当真实会话去查 events）")
-	}
-	if factID("note:42") != 0 {
-		t.Fatal("别的前缀不该被当事实")
+	t.Cleanup(func() { db.Close() })
+	r := New(db)
+	t.Setenv("MNEMO_PRIOR_FACT", "0.3")
+	hits := []Hit{{SessionID: "note:12"}, {SessionID: "page:3"}, {SessionID: "fact:9"}}
+	if got := r.FactLines(t.Context(), "任何问题", hits); len(got) != 0 {
+		t.Fatalf("全是伪会话时不该去查事实，得到 %v", got)
 	}
 }

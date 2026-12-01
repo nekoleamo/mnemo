@@ -115,7 +115,7 @@ func factIndexCmd() *cobra.Command {
 				}
 			}
 			fmt.Fprintf(out, "已编码 %d 条事实（模型 %s，%d 维，%.1f s）\n", done, cfg.Model, dim, time.Since(start).Seconds())
-			fmt.Fprintln(out, "下一步：MNEMO_PRIOR_FACT=0.25 试一次（默认 0 = 关），用 `mnemo bench inject` 看注入变化")
+			fmt.Fprintln(out, "结论行已可用（MNEMO_PRIOR_FACT 默认 0.3）：`mnemo bench factlane` 看命中，`MNEMO_PRIOR_FACT=0` 回滚")
 			return nil
 		},
 	}

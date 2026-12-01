@@ -125,7 +125,7 @@ type Recaller struct {
 	titleOnce sync.Once
 	titleHas  bool
 
-	// 事实向量（R1）：与会话向量同一条懒加载策略，换模型/重建后重启生效
+	// 事实向量（R1b 结论行）：与会话向量同一条懒加载策略，换模型/重建后重启生效
 	factVecOnce sync.Once
 	factVec     *store.FactVectorSet
 	factVecErr  error
@@ -338,10 +338,6 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	// 卡路：会话级摘要（title + 结论 + 文件 + 命令）。它加的是**真实会话**的分，
 	// 专治"整段话没有词面重叠、但摘要里说清楚了"的复述查询。
 	cardBonus := r.cardHits(ctx, norm, opt.Project, len(ids))
-	// 事实路（R1，`MNEMO_PRIOR_FACT`，默认 0 = 关）：结论层进召回的唯一通道。
-	// 它与向量路共用一次 query embedding（都是同一句话、同一个模型），所以开着也只是多一次
-	// 几百条的点积 —— 真正的成本是"结论行会挤掉片段"，那由权重与预算决定。
-	factBonus := r.factHits(ctx, norm, opt.Project)
 	// 外部文档路：**只在 mix 模式下**才进主排名（tail 模式在结果裁剪后单独挂尾部）。
 	// 以前这里无条件算 docHits —— tail 模式下白查 2×200 条候选、取 400 段，
 	// 实测把自然语言查询的 p50 从 10 拉到 17 ms，而结果直接被丢弃。
@@ -363,7 +359,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	}
 	if len(ids) == 0 && len(synth) == 0 &&
 		len(vecBonus) == 0 && len(noteBonus) == 0 && len(pageBonus) == 0 &&
-		len(cardBonus) == 0 && len(docBonus) == 0 && len(factBonus) == 0 {
+		len(cardBonus) == 0 && len(docBonus) == 0 {
 		st.LatencyMS = int(time.Since(start).Milliseconds())
 		return nil, st, nil
 	}
@@ -449,7 +445,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		name string
 		set  map[string]float64
 	}{{"doc", docBonus}, {"synth", synth}, {"vector", vecBonus}, {"note", noteBonus},
-		{"page", pageBonus}, {"card", cardBonus}, {"fact", factBonus}} {
+		{"page", pageBonus}, {"card", cardBonus}} {
 		if len(ch.set) == 0 {
 			continue
 		}
@@ -1301,7 +1297,6 @@ func (r *Recaller) hydrate(ctx context.Context, sids []string, best map[string]i
 	// 笔记是伪会话（note:<id>，没有 sessions/events 行）：先单独补，剩下的才走事件那一套。
 	var evSids []string
 	var noteIDs []int64
-	var factIDs []int64
 	var pageIDs []int64
 	var docIDs []int64
 	for _, sid := range sids {
@@ -1317,10 +1312,6 @@ func (r *Recaller) hydrate(ctx context.Context, sids []string, best map[string]i
 			noteIDs = append(noteIDs, id)
 			continue
 		}
-		if id := factID(sid); id != 0 {
-			factIDs = append(factIDs, id)
-			continue
-		}
 		evSids = append(evSids, sid)
 	}
 	noteRows, err := r.hydrateNotes(ctx, noteIDs, snippet)
@@ -1333,13 +1324,6 @@ func (r *Recaller) hydrate(ctx context.Context, sids []string, best map[string]i
 	}
 	for k, v := range pageRows {
 		noteRows[k] = v // 两种伪会话共用一张"非事件"表，最后按 all 的次序输出
-	}
-	factRows, err := r.hydrateFacts(ctx, factIDs, snippet)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range factRows {
-		noteRows[k] = v
 	}
 	docRows, err := r.hydrateDocs(ctx, docIDs, snippet)
 	if err != nil {
@@ -1924,8 +1908,7 @@ func rerankByTitleLane(sids []string, lane map[string]int, topK int, alpha float
 
 // isPseudoID 召回结果里的非会话 id（笔记/页/文档）。
 func isPseudoID(sid string) bool {
-	return strings.HasPrefix(sid, "note:") || strings.HasPrefix(sid, "page:") ||
-		strings.HasPrefix(sid, "doc:") || strings.HasPrefix(sid, "fact:")
+	return strings.HasPrefix(sid, "note:") || strings.HasPrefix(sid, "page:") || strings.HasPrefix(sid, "doc:")
 }
 
 // partialTermSubsets "缺一个词"的子集（部分证据准入用）。
