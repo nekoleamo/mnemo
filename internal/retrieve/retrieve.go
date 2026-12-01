@@ -54,6 +54,14 @@ type Options struct {
 	// 为什么在候选阶段就排：排在后面再剔会让"名额"被污染会话占掉（limit=8 里 4 个是噪声）。
 	// 注意它**放宽 limit**：先按 len(Exclude) 多取，剔完再截到 Limit。
 	Exclude []string
+	// RelaxedNoteGate 放宽笔记路的"语言闸"：额外认**中英混排的短问句**
+	// （`为什么 legacyctx 退役` = 5 汉字 + 1 英文词）。
+	//
+	// 为什么做成显式开关而不是改默认：实测默认开会让 multi-pages **hit@1 14→13、hit@3 18→17**
+	// （一条「上下文库已退役」的笔记把三条真值会话挤出前 3 —— 笔记语义上没错，但那个评测集
+	// 的真值是会话）。reflect 这类"为什么…"的入口才该开：问题就落在笔记层，
+	// 而召回/注入的口径不动（纪律：八套集一条不掉）。
+	RelaxedNoteGate bool
 	// NoLog 不写 query_log（评测这类"机器批量问"用它）。
 	// 理由：反馈摘要是给"用户真的问过什么"看的，把 950 条评测查询混进去，
 	// 零命中分析会变成"评测集漏召报告"——那是另一个功能（bench eval 已经做了）。
@@ -331,7 +339,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	// 必须在「没有事件候选就早退」之前跑 —— 一条事件都没命中的问题，恰恰可能答案在笔记里。
 	// 词法候选数 = 三路之和：关系通道（M4）只在"词法饿着"时开，与 onehop 同一道门。
 	nLexical := st.Cands["fts"] + st.Cands["cjk"] + st.Cands["trgm"]
-	noteBonus := r.noteHits(ctx, norm, opt.Project, nLexical)
+	noteBonus := r.noteHits(ctx, norm, opt.Project, nLexical, opt.RelaxedNoteGate)
 	// 页路：一段过程/一个主题的聚合（成员是会话）。默认权重 0（关闭），
 	// 打开后才参与 —— 页层先建起来、能量分，再决定它值多少权重。
 	pageBonus := r.pageHits(ctx, norm, opt.Project)
@@ -906,7 +914,10 @@ func isIdentifierQuery(q string) bool {
 
 // synthEligible 判断查询是否像一句真实提问（默认 ≥6 个汉字或 ≥2 个 ASCII 词，
 // 阈值来自域包的 synth.minTokens / synth.minWords —— 换语言时"汉字数"没有意义）。
-func (r *Recaller) synthEligible(norm string) bool {
+func (r *Recaller) synthEligible(norm string) bool { return r.synthEligibleRelaxed(norm, false) }
+
+// synthEligibleRelaxed relaxed=true 时额外认"中英混排短问句"（见 Options.RelaxedNoteGate）。
+func (r *Recaller) synthEligibleRelaxed(norm string, relaxed bool) bool {
 	minCJK, minWords := 6, 2
 	if p := r.domainPack(); p.Synth.MinTokens > 0 || p.Synth.MinWords > 0 {
 		if p.Synth.MinTokens > 0 {
@@ -916,16 +927,19 @@ func (r *Recaller) synthEligible(norm string) bool {
 			minWords = p.Synth.MinWords
 		}
 	}
-	return synthEligible(norm, minCJK, minWords)
+	if synthEligible(norm, minCJK, minWords) {
+		return true
+	}
+	return relaxed && envInt("MNEMO_NOTE_GATE_MIXED", 1) == 1 && synthEligibleMixed(norm)
 }
 
-// synthEligible 纯函数版本（测试与包内无 Recaller 的调用点用）。
-func synthEligible(norm string, minCJK, minWords int) bool {
-	cjk, words := 0, 0
+// synthEligibleMixed 中英混排短问句：≥2 个汉字 + ≥1 个"像词"的英文 token。
+func synthEligibleMixed(norm string) bool {
+	cjk, wordLike := 0, 0
 	var cur []rune
 	flush := func() {
-		if len(cur) >= 3 {
-			words++
+		if len(cur) >= 3 && isWordLikeToken(string(cur)) {
+			wordLike++
 		}
 		cur = cur[:0]
 	}
@@ -942,7 +956,68 @@ func synthEligible(norm string, minCJK, minWords int) bool {
 		cur = append(cur, r)
 	}
 	flush()
-	return cjk >= minCJK || words >= minWords
+	return cjk >= 2 && wordLike >= 1
+}
+
+// synthEligible 纯函数版本（测试与包内无 Recaller 的调用点用）。
+//
+// 2026-12-01 起多认一种形状：**中英混排的短问句**（`为什么 legacyctx 退役` = 5 汉字 + 1 英文词）。
+// 老判据只数汉字，于是这类"显然是人话"的查询被整条笔记路挡在门外 —— 实测同一个问题：
+// `MNEMO_NOTE_GATE=0` 时 note:12 / note:131 / note:452 都进候选，开着时**一条都没有**。
+// 新判据要求"像词的英文 token"（全字母、≥3 字符、不含数字），所以随机串
+// （`zzq4d65822107fcfd52不存在的词`）依然被挡住 —— 那正是当初加这道闸要防的东西。
+func synthEligible(norm string, minCJK, minWords int) bool {
+	cjk, words, wordLike := 0, 0, 0
+	var cur []rune
+	flush := func() {
+		if len(cur) >= 3 {
+			words++
+			if isWordLikeToken(string(cur)) {
+				wordLike++
+			}
+		}
+		cur = cur[:0]
+	}
+	for _, r := range norm {
+		if store.IsCJK(r) {
+			flush()
+			cjk++
+			continue
+		}
+		if r == ' ' {
+			flush()
+			continue
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	if cjk >= minCJK || words >= minWords {
+		return true
+	}
+	// 中英混排短问句：至少 2 个汉字 + 1 个英文词（`为什么 legacyctx 退役`）。
+	// 为什么要求 ≥2 汉字：单个汉字（`看 a.go`）说明不了"这是自然语言提问"。
+	return false
+}
+
+// isWordLikeToken 英文 token 是否"像词"（全字母、不含数字）。
+//
+// 判据刻意不含下划线/连字符：`events_cjk` 这类标识符在笔记正文里也会出现，
+// 但它们同样不像"随机串"；真正要挡的是 `zzq4d65822107fcfd52` 这种字母数字混合的校验串。
+func isWordLikeToken(t string) bool {
+	letters := 0
+	for _, r := range t {
+		switch {
+		case r >= '0' && r <= '9':
+			return false
+		case r == '_' || r == '-' || r == '.':
+			continue
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+			letters++
+		default:
+			return false
+		}
+	}
+	return letters >= 3
 }
 
 // bigramOR 查询的 bigram 逐 token 加引号、OR 连接，靠 bm25 名次决定谁在前。

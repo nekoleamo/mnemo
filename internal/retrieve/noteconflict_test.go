@@ -239,13 +239,13 @@ func TestNoteRelChannel(t *testing.T) {
 
 	// 关着：只有源（词法命中）。默认已改成 0.9，所以这里要显式设 0。
 	t.Setenv("MNEMO_NOTE_REL_W", "0")
-	off := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0)
+	off := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0, false)
 	if _, ok := off[NoteSessionID(dst)]; ok {
 		t.Fatalf("关着时不该带进对端：%+v", off)
 	}
 	// 开着：对端被带进来，且分数低于源（跟在后面而不是抢第一）
 	t.Setenv("MNEMO_NOTE_REL_W", "0.3")
-	on := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0)
+	on := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0, false)
 	got, ok := on[NoteSessionID(dst)]
 	if !ok {
 		t.Fatalf("开着时该把声明对端带进来：%+v", on)
@@ -256,7 +256,7 @@ func TestNoteRelChannel(t *testing.T) {
 	// 词法没饿着（候选 ≥ 5）+ 显式开了旧门：不许开发现通道。
 	// 默认不 gate（判据坏的，见 notes.go 与 registry 的注释），所以这里要显式设 GATE=1。
 	t.Setenv("MNEMO_NOTE_REL_GATE", "1")
-	dense := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 5)
+	dense := r.noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 5, false)
 	if _, ok := dense[NoteSessionID(dst)]; ok {
 		t.Fatalf("词法充足时不该带进对端：%+v", dense)
 	}
@@ -282,7 +282,7 @@ func TestNoteRelChannelKindFilter(t *testing.T) {
 	if _, err := db.DeclareNoteRel(store.NoteRel{Src: src, Dst: peer, Kind: "contradicts", Evidence: "两条对着干"}); err != nil {
 		t.Fatal(err)
 	}
-	got := (&Recaller{db: db}).noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0)
+	got := (&Recaller{db: db}).noteHits(context.TODO(), store.NoteBigram("备份中心第二轮瘦身"), "p", 0, false)
 	if _, ok := got[NoteSessionID(peer)]; ok {
 		t.Fatalf("contradicts 不该进排名（它有专门的提示通道）：%+v", got)
 	}

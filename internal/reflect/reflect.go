@@ -79,6 +79,11 @@ func Build(ctx context.Context, db *store.DB, query string, opt Opt) (*Result, e
 	opts := retrieve.DefaultOptions()
 	opts.Mode = "orient" // orient 就是"翻故纸堆"，候选比 recall 多一些
 	opts.Limit = opt.K * 3
+	// 放宽笔记路的语言闸：reflect 问的是"当初为什么这么定"，答案天然落在**笔记**上。
+	// 实测（2026-12-01）`为什么 legacyctx 退役`（5 汉字 + 1 英文词）被老闸判成"不像人话"，
+	// 一条笔记都进不来，只剩一条 fact；放宽后 note:12 / note:124 正常出现在证据里。
+	// 召回/注入的口径不动（那边开会让 multi-pages hit@1 掉 1）。
+	opts.RelaxedNoteGate = true
 	if opt.Project != "" {
 		opts.Project = opt.Project
 	}
@@ -205,15 +210,44 @@ func Build(ctx context.Context, db *store.DB, query string, opt Opt) (*Result, e
 		filled++
 	}
 
-	// 分三档摆：结论（笔记/页）在前，过程（会话提纲）在后。
-	// 理由：问"为什么这么定"时，人先要的是结论，再看它是在哪次对话里形成的。
-	// 结论按时间正序（"当初"先发生）；过程按相关度（越相关越值得看）。
-	// 谁最该进摘要另算（summarize 按与查询的重合度挑），不动这里的顺序。
+	// 结论层去噪 + 重排（2026-12-02）。
+	//
+	// 起因：`reflect "为什么 legacyctx 退役"` 原本 1 条证据（只有一条 fact），
+	// 放宽语言闸后变成 6 条，但混进了两条**与问题毫无共同词**的笔记（note:14/16，
+	// 讲的是文档章节删除）—— 它们是笔记路 FTS 的弱命中，靠"备份/需要"这类泛词上来的。
+	// 排在正确的结论旁边，人读起来就是"系统在瞎猜"。
+	//
+	// 两条处理都是本函数内的（不动召回/注入的口径）：
+	//  1. **零覆盖的结论直接丢**：与查询没有任何 bigram 交集 ⇒ 它跟这个问题没关系；
+	//  2. 其余按覆盖率**重排**（同分保持原来的时间正序），让"最贴题的结论"排在最前。
+	//     以前按时间正序，问"为什么这么定"时最贴题的那条经常排在第三四位。
+	// 去噪 + 重排（2026-12-02）：
+	//   1. **与问题零共同 bigram 的结论直接丢** —— 它跟这个问题没有关系（实测放宽语言闸后
+	//      混进来的 note:14「IM 章节删除」就是这种：靠"需要/备份"这类泛词过的笔记路闸）；
+	//   2. 其余按**覆盖率**重排（同分保持时间正序）。以前是纯时间正序，问"为什么这么定"
+	//      时最贴题的那条常排在第三四位。
+	// 这两步都在本函数内，不动召回/注入的口径（那边开混合闸会让 multi-pages hit@1 掉 1）。
+	cov := func(it Item) int {
+		return overlapCount(tokenSet(store.Bigrams(store.Normalize(it.Title+" "+it.Text))), qTokens)
+	}
+	var keptConc []Item
+	for _, it := range conclusions {
+		c := cov(it)
+		if c == 0 {
+			continue
+		}
+		it.Score = float64(c) // 复用 Score 承载"与问题的重合度"，仅在本函数内使用
+		keptConc = append(keptConc, it)
+	}
+	conclusions = keptConc
 	sort.SliceStable(conclusions, func(a, b int) bool {
+		if conclusions[a].Score != conclusions[b].Score {
+			return conclusions[a].Score > conclusions[b].Score
+		}
 		if conclusions[a].TS != conclusions[b].TS {
 			return conclusions[a].TS < conclusions[b].TS
 		}
-		return conclusions[a].Score > conclusions[b].Score
+		return false
 	})
 	items := append(conclusions, processes...)
 	if len(items) > opt.K {
@@ -278,9 +312,24 @@ func Render(res *Result) string {
 		b.WriteString("\n## 摘要（抽取式：下面证据里的原句拼接，没有生成）\n")
 		b.WriteString(res.Summary)
 	}
+	// 按**档位分组**渲染（2026-12-02）：结论层现在按"与问题的重合度"重排，
+	// 所以 note/fact/page 会交替出现 —— 逐条看 kind 变化会产生一堆重复的
+	// 「## 结论」小标题（实测同一段里出现两次）。这里改成先按固定档位顺序分组，
+	// 组内保留 items 的原有次序（即重合度/时间序），标题自然只出现一次。
+	order := []string{"note", "fact", "page", "session"}
+	rank := func(k string) int {
+		for i, o := range order {
+			if o == k {
+				return i
+			}
+		}
+		return len(order)
+	}
+	items := append([]Item(nil), res.Items...)
+	sort.SliceStable(items, func(a, b int) bool { return rank(items[a].Kind) < rank(items[b].Kind) })
 	var cur string
 	n := 0
-	for _, it := range res.Items {
+	for _, it := range items {
 		head := it.Kind
 		if head != cur {
 			cur = head

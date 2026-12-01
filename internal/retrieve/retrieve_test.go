@@ -1023,3 +1023,31 @@ func TestCoverageRerank(t *testing.T) {
 		t.Fatalf("关键词串不该重排: %+v", out)
 	}
 }
+
+// TestSynthEligibleMixed 语言闸认"中英混排短问句"，但不认随机串（2026-12-01）。
+//
+// 老判据只数汉字：`为什么 legacyctx 退役`（5 汉字 + 1 英文词）被判定"不像人话"，
+// 整条笔记路被挡在门外 —— 实测同一个问题 `MNEMO_NOTE_GATE=0` 时 note:12/131/452 都进候选，
+// 开着时一条都没有。而随机串（`zzq4d65822107fcfd52不存在的词`）必须继续被挡住：
+// 那是当初加这道闸的原因（曾把 950 集的假阳性从 0 顶到 50）。
+func TestSynthEligibleMixed(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"为什么 legacyctx 退役", true},
+		{"为什么最后定成 go 单二进制", true},
+		{"zzq4d65822107fcfd52不存在的词", false},
+		{"zzq123不存在的词", false},
+		{"ok", false},
+		{"看 a.go", false}, // 只有 1 个汉字：说明不了这是自然语言提问
+	}
+	for _, c := range cases {
+		norm := store.Normalize(c.in)
+		// 与 synthEligibleRelaxed 同一口径：常规判据 或 混排判据
+		got := synthEligible(norm, 6, 2) || synthEligibleMixed(norm)
+		if got != c.want {
+			t.Fatalf("%q：期望 %v 得到 %v", c.in, c.want, got)
+		}
+	}
+}

@@ -75,7 +75,7 @@ const noteProvisionalW = 0.5
 //
 // 只召回 state='accepted' 且未被取代的笔记：superseded 的是"这条结论已经过期"，
 // 把它塞回上下文比不召回更糟。
-func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCands int) map[string]float64 {
+func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCands int, relaxed bool) map[string]float64 {
 	out := map[string]float64{}
 	w := envFloat("MNEMO_PRIOR_NOTE", noteDefaultW)
 	if w == 0 || norm == "" {
@@ -83,7 +83,7 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 	}
 	// 随机串（`zzq4d65822107fcfd52不存在的词`）切出来的高频 2 字块会撞上任何短笔记，
 	// 实测把 950 集的假阳性从 0 顶到 50。合成问 / LSA / 向量三条路用的是同一道门。
-	if envInt("MNEMO_NOTE_GATE", 1) == 1 && !r.synthEligible(norm) {
+	if envInt("MNEMO_NOTE_GATE", 1) == 1 && !r.synthEligibleRelaxed(norm, relaxed) {
 		return out
 	}
 	qtokens := queryTokens(norm)

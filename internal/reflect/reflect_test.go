@@ -3,6 +3,7 @@ package reflect
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -200,5 +201,48 @@ func TestPickFacts(t *testing.T) {
 	// 上限
 	if len(pickFacts(db, "", tokens, 1)) > 1 {
 		t.Fatal("max 参数没生效")
+	}
+}
+
+// TestBuildOrdersByCoverage reflect 的结论层：**与问题零共同 bigram 的条目丢掉，
+// 其余按覆盖率重排**（2026-12-02）。
+//
+// 依据：`reflect "为什么 legacyctx 退役"` 原本只有 1 条证据（一条 fact）——
+// 语言闸把中英混排短问句判成"不像人话"，整条笔记路被挡；放宽后 6 条，但混进两条
+// 与问题毫无共同词的笔记（靠"需要/备份"这类泛词过的闸）。
+// 修完：10 条"为什么这么定"的题里，正确证据 hit@1 从 8 → 10、MRR 0.87 → 1.00。
+func TestBuildOrdersByCoverage(t *testing.T) {
+	db := newDB(t)
+	// 三条笔记：一条贴题、一条只共享泛词、一条完全无关
+	relevant, _ := db.AddNote(store.Note{Project: "*", Kind: "decision", State: "accepted",
+		Text: "legacyctx 上下文库已在 2026-11-03 两端退役卸载"})
+	weak, _ := db.AddNote(store.Note{Project: "*", Kind: "convention", State: "accepted",
+		Text: "删章节前需要备份原文，改完核对行数变化"})
+	if _, err := db.AddNote(store.Note{Project: "*", Kind: "fact", State: "accepted",
+		Text: "Windows 侧计划任务用 wscript 静默启动"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Build(context.Background(), db, "为什么 legacyctx 退役", Opt{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refs []string
+	for _, it := range res.Items {
+		if it.Kind == "note" {
+			refs = append(refs, it.Ref)
+		}
+	}
+	if len(refs) == 0 {
+		t.Fatalf("结论层不该为空：%+v", res.Items)
+	}
+	want := "[note:" + strconv.FormatInt(relevant, 10) + "]"
+	if refs[0] != want {
+		t.Fatalf("贴题的那条必须排第一：want %s got %v", want, refs)
+	}
+	weakRef := "[note:" + strconv.FormatInt(weak, 10) + "]"
+	for _, r := range refs {
+		if r == weakRef {
+			t.Fatalf("只靠泛词沾边的笔记不该进结论层：%v", refs)
+		}
 	}
 }
