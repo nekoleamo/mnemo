@@ -83,6 +83,8 @@ var weights = []WeightSpec{
 	{"MNEMO_LANE_TRGM", "融合", "1", "子串路开关（0 = 只做消融用；删掉它会掉 23 条 needles @1，见 bench-tuning §46）", "int"},
 	{"MNEMO_PER_SESSION_TOP", "融合", "1", "每个会话贡献几条分数（1 = 只算最高那条）", "int"},
 	{"MNEMO_TIE_RECENCY", "融合", "0", "同分时按时间倒序（实测有害，默认关）", "int"},
+	{"MNEMO_PARTIAL_TERMS", "融合", "0", "部分证据准入：3~4 词查询再跑'缺一个词'的子集 AND，命中带折扣权重进池（默认关；多证据题的真值常只含部分词）", "int"},
+	{"MNEMO_PARTIAL_W", "融合", "0.25", "部分证据准入的折价权重（相对正路）", "float"},
 	{"MNEMO_OR_FALLBACK_EN", "融合", "1", "英文长问的 OR 兜底（召回层：LongMemEval-S hit@1 0→21/60；兜底命中标 weak，自动注入类 mode 默认跳过，注入口径与关掉时一致）", "int"},
 	{"MNEMO_OR_MIN_WORDS", "融合", "4", "兜底要求的最少词数（低于它按精确查询处理，避免 error code 这类两词查询兜底）", "int"},
 	{"MNEMO_OR_CNT", "融合", "0", "OR 兜底轮的两条会话聚合路：多 2 条 hit@1，但真库 s50 要 +365ms（GROUP BY 全命中集）→ 默认关", "int"},

@@ -221,6 +221,43 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	orStart := len(results) // 兜底轮在 results 里的起始下标（标记 weak 用）
 	lanes = append(lanes, orLanes...)
 	results = append(results, orResults...)
+	// 部分证据准入（`MNEMO_PARTIAL_TERMS=1`，默认关）：多词查询再跑"缺一个词"的子集 AND，
+	// 命中的会话带折扣权重进候选池。
+	//
+	// 为什么需要（2026-12-01 实测，bench-tuning §126.3）：词法路是**全部词 AND**，
+	// 而多证据题的真值常常只含查询里的一部分词（`conflicts · skills · collision` 的真值有
+	// conflicts/skills 却没有 collision）→ 它一条都进不了池；OR 兜底只在"AND 全空"时触发，
+	// 这里 AND 有一堆命中，所以永远轮不到它。实测把 `MNEMO_OR_MIN_WORDS` 从 4 降到 3 **零变化**。
+	//
+	// 为什么默认关：这是**新增候选**，会稀释精确集的头部（精确查询要的是"全词命中"）。
+	// 判据看 bench：multi-pages R@8 涨 且 needles 假阳性 0 / hit@1 不掉。
+	if envInt("MNEMO_PARTIAL_TERMS", 0) == 1 && lexicalRows(results) > 0 {
+		if subs := partialTermSubsets(norm); len(subs) > 0 {
+			var subResults [][]int64
+			var subLanes []lane
+			for _, sub := range subs {
+				ls := buildLanes(sub, store.Bigrams(sub), false, opt.ExcludeSince)
+				if len(ls) == 0 {
+					continue
+				}
+				rs, rerrs := r.runLanes(ctx, ls, opt.ExcludeSince)
+				subLanes = append(subLanes, ls...)
+				subResults = append(subResults, rs...)
+				// errs / results / lanes 三者长度必须一致（后面按下标取），runLanes 保证一路一个。
+				errs = append(errs, rerrs...)
+			}
+			if len(subResults) > 0 {
+				// 折价并入：子集命中的证据强度低于"全词命中"，给正路的 1/4。
+				pw := envFloat("MNEMO_PARTIAL_W", 0.25) / float64(len(subs)+1)
+				for range subResults {
+					weights = append(weights, pw)
+				}
+				results = append(results, subResults...)
+				lanes = append(lanes, subLanes...)
+			}
+		}
+	}
+
 	// 三路全错才算失败；单路错降级继续（doctor 通过 query_log 观察）
 	alive := 0
 	var firstErr error
@@ -1785,4 +1822,29 @@ func rerankByTitleLane(sids []string, lane map[string]int, topK int, alpha float
 // isPseudoID 召回结果里的非会话 id（笔记/页/文档）。
 func isPseudoID(sid string) bool {
 	return strings.HasPrefix(sid, "note:") || strings.HasPrefix(sid, "page:") || strings.HasPrefix(sid, "doc:")
+}
+
+// partialTermSubsets "缺一个词"的子集（部分证据准入用）。
+//
+// 只对 3~4 个词的查询生成（2 词时"缺一个"= 单词查询，噪声太大；5 词以上子集太多、延迟翻倍）。
+// 带路径/标识符形状字符的查询直接跳过：那类查询要的是**逐字命中**，放宽项只会灌噪声（§82 的老结论）。
+func partialTermSubsets(norm string) []string {
+	if strings.ContainsAny(norm, "/\\_=()$[]{}<>|;") {
+		return nil
+	}
+	words := strings.Fields(norm)
+	if len(words) < 3 || len(words) > 4 {
+		return nil
+	}
+	out := make([]string, 0, len(words))
+	for i := range words {
+		sub := make([]string, 0, len(words)-1)
+		for j, w := range words {
+			if j != i {
+				sub = append(sub, w)
+			}
+		}
+		out = append(out, strings.Join(sub, " "))
+	}
+	return out
 }
