@@ -2,6 +2,8 @@ package retrieve
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
@@ -86,7 +88,127 @@ func (r *Recaller) FactLines(ctx context.Context, query string, hits []Hit) map[
 			continue
 		}
 		bestCos[f.SessionID] = sc.Score
-		out[f.SessionID] = claim
+		out[f.SessionID] = r.factQuote(f, claim)
+	}
+	return out
+}
+
+// factQuote 结论行的正文：**优先用出处事件的原文句子**，拿不到再退回模型改写句。
+//
+// 为什么这么改（bench-tuning §142）：期望事实在真值会话的事件里 57/58 都能逐字找到，
+// 但注入里只出现 1/58 —— 因为 fact.claim 是模型改写的，与原文不重合，模型看到的永远是
+// 一份"二手结论"。而 fact 本来记着 `event_ids`（出处）：实测 30/58 的出处事件正文里
+// 就逐字写着那句期望事实。所以结论行改成"引用原文里最贴 claim 的那一句"，既保真又可核对。
+//
+// 挑句用 bigram 重合（与召回侧同一套归一化），阈值 0.35：低了会挑到无关句，
+// 高了会在 claim 被改写太多时白退。挑不到就退回 claim —— 宁可给二手结论，也别给错句。
+func (r *Recaller) factQuote(f store.Fact, claim string) string {
+	ids := parseIDList(f.EventIDs)
+	if len(ids) == 0 {
+		return claim
+	}
+	claimBig := store.Bigrams(store.Normalize(claim))
+	if claimBig == "" {
+		return claim
+	}
+	claimSet := map[string]bool{}
+	for _, b := range strings.Fields(claimBig) {
+		claimSet[b] = true
+	}
+	// 扫描**全部出处事件**（facts.event_ids 最多取 3 条）：一条事实常常从多条事件归纳而来，
+	// 而"逐字写着这句结论"的那条不一定是第一条（实测只看 ids[0] 时 30/58 里只捞到一部分）。
+	best, bestScore := "", 0.0
+	for _, id := range ids {
+		text, err := r.db.EventText(id)
+		if err != nil || strings.TrimSpace(text) == "" {
+			continue
+		}
+		for _, sent := range splitSentencesForQuote(text) {
+			bigs := strings.Fields(store.Bigrams(store.Normalize(sent)))
+			if len(bigs) == 0 {
+				continue
+			}
+			// 方向很重要：要的是"**这一句**的内容有多少被 claim 覆盖"（句子 ⊆ claim），
+			// 而不是"claim 有多少被句子覆盖" —— 后者对长 claim + 短原句永远算不过阈值
+			// （实踩：`workbuddy-manager 是账号池运维面板…` 对原句 `这是个「账号池运维面板」…`
+			// 只有 0.24，于是永远退回二手改写句）。
+			hit := 0
+			for _, b := range bigs {
+				if claimSet[b] {
+					hit++
+				}
+			}
+			if s := float64(hit) / float64(len(bigs)); s > bestScore {
+				best, bestScore = sent, s
+			}
+		}
+	}
+	if envInt("MNEMO_FACT_DEBUG", 0) == 1 {
+		fmt.Fprintln(os.Stderr, "factquote: bestScore=", bestScore)
+	}
+	if bestScore < 0.6 || best == "" {
+		return claim
+	}
+	return best
+}
+
+// splitSentencesForQuote 按句末标点切句，**保留句末标点**并去掉 Markdown 装饰。
+//
+// 保留标点不是洁癖：注入里的结论行要能跟原文/评测集逐字对上（期望事实本身就带"。"），
+// 切句时丢掉分隔符，`这是…源。` 就变成 `这是…源`，子串匹配立刻失败（实踩）。
+func splitSentencesForQuote(text string) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func(term string) {
+		s := cleanQuoteLine(cur.String())
+		cur.Reset()
+		if s != "" {
+			out = append(out, s+term)
+		}
+	}
+	for _, r := range text {
+		switch r {
+		case '\n':
+			flush("")
+		case '。', '！', '？', '；', '!', '?', ';':
+			flush(string(r))
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush("")
+	return out
+}
+
+// cleanQuoteLine 去掉 Markdown 装饰与行首的标题/列表符号。
+//
+// 出处事件常常是这种形状：`## 一句话  **这是个「账号池运维面板」，并非免费模型源。**`
+// —— 不清理的话，注入里就会出现 `结论：**这是个…`（模型看到的是排版，不是结论）。
+func cleanQuoteLine(s string) string {
+	s = strings.TrimSpace(s)
+	for _, m := range []string{"**", "__", "~~", "`", "*"} {
+		s = strings.ReplaceAll(s, m, "")
+	}
+	s = strings.TrimLeft(s, "#>-·• 　")
+	return strings.TrimSpace(s)
+}
+
+// parseIDList 解析 "12,34,56" 这种出处 id 列表。
+func parseIDList(s string) []int64 {
+	var out []int64
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		out = append(out, id)
+		if len(out) >= 3 {
+			break // 只用前三条出处：再多也只是同一条结论的不同落点
+		}
 	}
 	return out
 }

@@ -269,9 +269,25 @@ func injectText(ctx context.Context, dbPath, q string, budget, limit int, minSco
 		args = append(args, "--exclude-sessions", exclFile)
 	}
 	cmd.SetArgs(append(args, "--", q))
-	// 反馈记账在这里没有意义（评测不是"用户真的在问"），关掉免得污染 feedback.jsonl
-	os.Setenv("MNEMO_FEEDBACK", "0")
-	defer os.Unsetenv("MNEMO_FEEDBACK")
+	// 反馈记账在这里没有意义（评测不是"用户真的在问"），关掉免得污染 feedback.jsonl。
+	//
+	// 维护**也必须**关掉（2026-12-01 真踩过）：inject 会 opportunistic spawn `maintain --force`，
+	// 而 `--force` 绕过 Due() ⇒ 每条查询都拉一个维护子进程，几十个并发把 embedding 服务打满，
+	// 于是向量路整批超时（召回静默降级成"只有词法"的数），连"会话命中 45/58"都会掉到 1/58，
+	// 看起来像代码回归。评测期间绝不允许后台维护。
+	//
+	// 用"保存-恢复"而不是 `defer os.Unsetenv`：测试的 TestMain 会把这两个变量钉成 0，
+	// 直接 Unset 会把别人的设置抹掉（TestTestMainDisablesMaintain 就是这么红起来的）。
+	for k, v := range map[string]string{"MNEMO_FEEDBACK": "0", "MNEMO_MAINT": "0"} {
+		prev, had := os.LookupEnv(k)
+		os.Setenv(k, v)
+		key := k
+		if had {
+			defer os.Setenv(key, prev)
+		} else {
+			defer os.Unsetenv(key)
+		}
+	}
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		return "", err
 	}

@@ -210,7 +210,7 @@ func (d *DB) FactsByIDs(ids []int64) (map[int64]Fact, error) {
 		return out, nil
 	}
 	q := `SELECT id, COALESCE(project,''), COALESCE(subject,''), COALESCE(subject_raw,''), claim,
-		COALESCE(state,''), COALESCE(session_id,''), COALESCE(built_at,0)
+		COALESCE(state,''), COALESCE(session_id,''), COALESCE(built_at,0), COALESCE(event_ids,'')
 		FROM facts WHERE id IN (` + placeholdersN(len(ids)) + `)`
 	args := make([]any, len(ids))
 	for i, id := range ids {
@@ -223,7 +223,7 @@ func (d *DB) FactsByIDs(ids []int64) (map[int64]Fact, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var f Fact
-		if err := rows.Scan(&f.ID, &f.Project, &f.Subject, &f.SubjectRaw, &f.Claim, &f.State, &f.SessionID, &f.BuiltAt); err != nil {
+		if err := rows.Scan(&f.ID, &f.Project, &f.Subject, &f.SubjectRaw, &f.Claim, &f.State, &f.SessionID, &f.BuiltAt, &f.EventIDs); err != nil {
 			return nil, err
 		}
 		out[f.ID] = f

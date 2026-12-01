@@ -637,7 +637,7 @@ func (d *DB) ActiveFactsOfSessions(sids []string) (map[string][]Fact, error) {
 		return out, nil
 	}
 	q := `SELECT id, COALESCE(project,''), COALESCE(subject,''), COALESCE(subject_raw,''), claim,
-		COALESCE(state,''), session_id, COALESCE(built_at,0)
+		COALESCE(state,''), session_id, COALESCE(built_at,0), COALESCE(event_ids,'')
 		FROM facts WHERE state = 'active' AND session_id IN (` + placeholdersN(len(sids)) + `)
 		ORDER BY id`
 	args := make([]any, len(sids))
@@ -651,7 +651,7 @@ func (d *DB) ActiveFactsOfSessions(sids []string) (map[string][]Fact, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var f Fact
-		if err := rows.Scan(&f.ID, &f.Project, &f.Subject, &f.SubjectRaw, &f.Claim, &f.State, &f.SessionID, &f.BuiltAt); err != nil {
+		if err := rows.Scan(&f.ID, &f.Project, &f.Subject, &f.SubjectRaw, &f.Claim, &f.State, &f.SessionID, &f.BuiltAt, &f.EventIDs); err != nil {
 			return nil, err
 		}
 		out[f.SessionID] = append(out[f.SessionID], f)
