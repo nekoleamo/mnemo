@@ -68,9 +68,11 @@ func (r *Recaller) sessionCoverage(ctx context.Context, terms []string, sids []s
 			set = map[string]bool{}
 			seen[sid] = set
 		}
-		low := strings.ToLower(text)
+		// text_norm 已经是 store.Normalize（unicode 小写）的产物，再 ToLower 一次纯是浪费：
+		// 实测头部 40 条时这一行占整个覆盖查询 11 ms 里的 9 ms（2.7 MB 文本各复制一份）。
+		// 匹配行为一位不变：contentTerms 也把词转小写，两边同一套口径。
 		for _, t := range terms {
-			if !set[t] && strings.Contains(low, t) {
+			if !set[t] && strings.Contains(text, t) {
 				set[t] = true
 			}
 		}

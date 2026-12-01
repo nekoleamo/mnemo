@@ -467,15 +467,51 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		g := groups[sid]
 		rows = append(rows, rankRow{sid, g.sum(prs, topN), g.bestTS})
 	}
-	sort.Slice(rows, func(a, b int) bool {
-		if rows[a].score != rows[b].score {
-			return rows[a].score > rows[b].score
+	sortRows := func() {
+		sort.Slice(rows, func(a, b int) bool {
+			if rows[a].score != rows[b].score {
+				return rows[a].score > rows[b].score
+			}
+			if tieRecency && rows[a].bestTS != rows[b].bestTS {
+				return rows[a].bestTS > rows[b].bestTS
+			}
+			return rows[a].sid < rows[b].sid
+		})
+	}
+	sortRows()
+	// 覆盖率**打分**（T1，`MNEMO_COV_SCORE_W`，默认 0.5；设 0 = 完全回滚）：头部 N 条按「查询实词覆盖」打折。
+	//
+	// 动机：`multi-pages` 剩下的漏召是「只含查询里部分词」的会话 —— 把它们塞进池子
+	// （`MNEMO_PARTIAL_TERMS=1`）只涨 0.01，因为排序不认「覆盖 2/3 词」；覆盖率重排也没用，
+	// 那批会话根本不在头部（实测 rank 15/20）。所以要动的是分数，且要覆盖到头部 40 条。
+	// 因子只落在这个排序用的分数上；尾部不在头部 N 条里 → 一票不动。
+	var covFactors map[string]float64
+	if opt.Mode != string(ModeInject) {
+		headN := envInt("MNEMO_COV_SCORE_TOP", 40)
+		if headN > len(rows) {
+			headN = len(rows)
 		}
-		if tieRecency && rows[a].bestTS != rows[b].bestTS {
-			return rows[a].bestTS > rows[b].bestTS
+		headSids := make([]string, 0, headN)
+		for _, row := range rows[:headN] {
+			if isPseudoID(row.sid) {
+				continue // 笔记/页/文档没有 events 文本，算不出覆盖
+			}
+			headSids = append(headSids, row.sid)
 		}
-		return rows[a].sid < rows[b].sid
-	})
+		fs, cerr := r.covScoreFactors(ctx, query, norm, headSids)
+		if cerr != nil {
+			return nil, st, cerr
+		}
+		if len(fs) > 0 {
+			for i := range rows {
+				if f, ok := fs[rows[i].sid]; ok {
+					rows[i].score *= f
+				}
+			}
+			sortRows()
+			covFactors = fs
+		}
+	}
 	sids = sids[:0]
 	for _, r := range rows {
 		sids = append(sids, r.sid)
@@ -562,7 +598,11 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	}
 	for i := range hits {
 		g := groups[hits[i].SessionID]
-		hits[i].Score = g.sum(prs, topN) + oneHopAdd[hits[i].SessionID]
+		sc := g.sum(prs, topN) + oneHopAdd[hits[i].SessionID]
+		if f, ok := covFactors[hits[i].SessionID]; ok {
+			sc *= f // 名次与分数必须同源，否则 Hit.Score 与名次自相矛盾
+		}
+		hits[i].Score = sc
 		hits[i].Matches = g.n
 		hits[i].Weak = g.weak()
 		for l := range g.lanes {
