@@ -370,3 +370,48 @@ func TestCallDeepReranks(t *testing.T) {
 		t.Fatalf("重排后不能丢结果: %s", text)
 	}
 }
+
+// TestCallLogsActiveQuery MCP 的召回必须落 feedback.jsonl（2026-12-01）。
+//
+// 根因：MCP 服务默认**只读**打开库，而 `store.LogQuery` 在只读连接上是空操作 ——
+// 于是"agent 主动问了几次"在过去永远是 0，被误读成"没人用"（见 bench-tuning §133）。
+func TestCallLogsActiveQuery(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mnemo.db")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','/tmp')`); err != nil {
+		t.Fatal(err)
+	}
+	sid := "01aaaabbbb-cccc-dddd-eeee-ffff00001111"
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title)
+		VALUES (?1,'pi','pi','/tmp/p',1700000000000,'沙箱排查')`, sid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: sid, TurnIdx: 1, TS: 1700000000000, Role: "assistant", Kind: "turn", Text: "沙箱执行一律走 tools/sandbox.sh，别直跑宿主。"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewWithPath(db, path)
+	if _, err := srv.Call(context.Background(), "recall", "沙箱", false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(store.FeedbackPath(path))
+	if err != nil {
+		t.Fatalf("没有落反馈日志: %v", err)
+	}
+	var row store.FeedbackRow
+	if err := json.Unmarshal(bytes.TrimSpace(b), &row); err != nil {
+		t.Fatalf("反馈行不是 JSON: %v\n%s", err, b)
+	}
+	if row.Kind != "recall" || row.Mode != "recall" || row.Q != "沙箱" || row.ResultN == 0 {
+		t.Fatalf("MCP 记账内容不对: %+v", row)
+	}
+	if len(row.Sids) == 0 || row.Sids[0] != sid {
+		t.Fatalf("MCP 记账应带命中会话: %+v", row.Sids)
+	}
+}

@@ -166,13 +166,10 @@ func injectCmd() *cobra.Command {
 }
 
 // feedbackOff 是否关掉反馈记账（`MNEMO_FEEDBACK=0`）。
-func feedbackOff() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("MNEMO_FEEDBACK"))) {
-	case "0", "off", "false":
-		return true
-	}
-	return false
-}
+//
+// 判定放在 store.FeedbackEnabled：主动查询（CLI recall / MCP）用的是同一个开关，
+// 两份实现迟早分叉（一边关一边没关，评测就只关掉一半的记账）。
+func feedbackOff() bool { return !store.FeedbackEnabled() }
 
 // openRecallDB 召回入口的库打开方式：**只读**。
 //

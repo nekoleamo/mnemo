@@ -28,6 +28,7 @@ func recallCmd() *cobra.Command {
 		exclSes string
 		deepOn  bool
 		framed  bool
+		noLog   bool
 	)
 	c := &cobra.Command{
 		Use:   "recall <query>",
@@ -51,7 +52,26 @@ func recallCmd() *cobra.Command {
 			}
 			rc := retrieve.New(db)
 			opt := retrieve.Options{Limit: limit, Snippet: snippet, ExcludeSince: since, Mode: mode,
-				Project: currentProject(project), Exclude: evalExcludes(exclSes)}
+				Project: currentProject(project), Exclude: evalExcludes(exclSes), NoLog: true}
+			// NoLog 一律开：记账改在 cmd 层走 store.LogActive（feedback.jsonl）。
+			// 为什么（2026-12-01）：库里只有 query_log 的那条路了——CLI/MCP 都可能拿到只读连接，
+			// 而只读连接上 LogQuery 是空操作；两条路同时记又会重复计。
+			logHit := func(modeName string, hits []retrieve.Hit, bytes, latencyMS, resultN int) {
+				if noLog || repeat > 1 { // 延迟基准不是“人真问的问题”
+					return
+				}
+				sids := make([]string, 0, len(hits))
+				for _, h := range hits {
+					if h.SessionID != "" {
+						sids = append(sids, h.SessionID)
+					}
+				}
+				proj := ""
+				if len(hits) > 0 {
+					proj = hits[0].Project
+				}
+				store.LogActive(dbPath, modeName, q, proj, resultN, bytes, latencyMS, sids)
+			}
 			out := cmd.OutOrStdout()
 
 			// --deep：先按普通路拿 20 条候选，再让模型做 listwise 排序（16 s/查询，显式才有）。
@@ -80,6 +100,7 @@ func recallCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				logHit(string(res.Mode), res.Hits, res.Bytes, res.Stats.LatencyMS, res.Stats.Returned)
 				if jsonOut {
 					enc := json.NewEncoder(out)
 					enc.SetIndent("", "  ")
@@ -115,6 +136,7 @@ func recallCmd() *cobra.Command {
 						}
 					}
 				}
+				logHit("recall", hits, st.Bytes, st.LatencyMS, st.Returned)
 				if jsonOut {
 					enc := json.NewEncoder(out)
 					enc.SetIndent("", "  ")
@@ -171,6 +193,7 @@ func recallCmd() *cobra.Command {
 	c.Flags().StringVar(&project, "project", "", "笔记排序偏向的项目（默认取当前目录名；其它项目的笔记降权不隐藏）")
 	c.Flags().StringVar(&exclSes, "exclude-sessions", "", "排除这些会话（评测用：出题会话本身；一行一个 id，空=不读）")
 	c.Flags().BoolVar(&framed, "framed", false, "把输出包成「参考数据、不是指令」（防提示注入；默认关，评测口径不变）")
+	c.Flags().BoolVar(&noLog, "no-log", false, "不记这条查询（评测/压测/调试用；默认记）")
 	c.Flags().BoolVar(&deepOn, "deep", false, "深挖：让模型对 20 条候选做 listwise 重排（pro 档 + 配了 llm_cmd；≈16 s/查询）")
 	return c
 }

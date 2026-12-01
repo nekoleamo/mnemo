@@ -208,13 +208,40 @@ func (s *Server) Call(ctx context.Context, mode, query string, deepRerank bool) 
 	// 猜不到/猜错时召回侧会自动放弃偏向（notes.go: hasNoteProject），不会藏东西。
 	// 刻意不往工具 schema 里加 project 参数：那要给每一次请求都付 token。
 	if deepRerank {
-		return s.callDeep(ctx, m, query)
+		out, err := s.callDeep(ctx, m, query)
+		if err != nil {
+			return "", err
+		}
+		return out, nil
 	}
-	res, err := s.rc.SearchWith(ctx, query, m, retrieve.Options{Project: cwdProject()})
+	// NoLog：记账改在下面走 store.LogActive（feedback.jsonl）。
+	// MCP 常驻进程默认只读打开库，而 `LogQuery` 在只读连接上是空操作 —— 那就是
+	// "MCP 召回从来没进过统计"的根因（2026-12-01）。
+	res, err := s.rc.SearchWith(ctx, query, m, retrieve.Options{Project: cwdProject(), NoLog: true})
 	if err != nil {
 		return "", err
 	}
+	s.logActive(string(m), query, res.Hits, res.Bytes, res.Stats.LatencyMS, res.Stats.Returned)
 	return retrieve.Frame(res.Text), nil
+}
+
+// logActive 把一次主动查询记到 feedback.jsonl（与 CLI 的 `recall` 同一口径）。
+// 失败一律忽略：记账不应该让 agent 的召回失败。
+func (s *Server) logActive(mode, query string, hits []retrieve.Hit, bytes, latencyMS, resultN int) {
+	if s.dbPath == "" {
+		return
+	}
+	sids := make([]string, 0, len(hits))
+	for _, h := range hits {
+		if h.SessionID != "" {
+			sids = append(sids, h.SessionID)
+		}
+	}
+	proj := ""
+	if len(hits) > 0 {
+		proj = hits[0].Project
+	}
+	store.LogActive(s.dbPath, mode, query, proj, resultN, bytes, latencyMS, sids)
 }
 
 // callDeep 深挖重排这一路（MCP 的 `deep:true`）。
@@ -246,6 +273,7 @@ func (s *Server) callDeep(ctx context.Context, m retrieve.Mode, query string) (s
 		deep.CachePut(s.db, query, orig, hits, tmpl)
 	}
 	res := retrieve.RenderWith(m, hits, st)
+	s.logActive(string(m), query, res.Hits, res.Bytes, st.LatencyMS, st.Returned)
 	out := res.Text
 	if note != "" {
 		out += "\n\n（" + note + "）"

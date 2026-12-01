@@ -7,6 +7,14 @@
 
 ### 用户看得见的变化
 
+- **主动查询终于能被统计了**：CLI `recall`（含 `--json`、`--mode`、零命中）与 MCP 的
+  `recall/context/orient/deep` 都把查询记进 `feedback.jsonl`（再由 `maintain` /
+  `feedback --drain` 落到 `query_log`，`mode=recall`）；新增 `recall --no-log` 给压测/调试。
+  以前这条路一次都不记（只读连接上 `LogQuery` 是空操作、CLI 不带 `--mode` 不进记账分支），
+  于是"主动查询≈没发生"其实是测量缺口 —— 实测真实调用是 **42 次 / 31 个会话**。
+- **`mnemo feedback` 的两个分母修对**：零命中只数主动查询侧（不再把 639 次注入里的 84 次空注入
+  算成"召回零命中 100%"），空注入率单独报；`doc`/`ent` 与 `digest` 口径一致不计入召回。
+
 - **注入采纳率（`mnemo feedback adopt`）**：回答"注入的东西后来到底有没有被用上"。
   注入时多记两样东西（当前会话 id + 注入文本的判别片段，`inject --session <id>`），
   统计时在同一会话**注入之后**的 assistant 事件里找那些片段。零模型、可解释、按笔记/会话分层。

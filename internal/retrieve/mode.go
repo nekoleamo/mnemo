@@ -98,6 +98,11 @@ func (r *Recaller) SearchWith(ctx context.Context, query string, mode Mode, opt 
 		res.Text = NoHitText
 		res.Bytes = len(res.Text)
 		res.EstTokens = estTokens(res.Bytes)
+		// 零命中也要记账（以前这里直接 return，于是 `mnemo feedback` 的「零命中名单」
+		// 只看得到注入侧 —— 而“问了但库里没有”恰恰是最该看的信号）。
+		if !opt.NoLog {
+			r.logQuery(query, mode, res)
+		}
 		return res, nil
 	}
 	// 与 RenderWith 同一道 weak 闸门（两处渲染口径必须一致，否则 MCP/CLI 与深挖重排会给出不同结论）。

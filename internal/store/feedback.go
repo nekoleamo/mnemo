@@ -22,6 +22,42 @@ import (
 // 语义：query_log 记"召回要了什么、给了什么"，inject_log 记"真的注入给模型了什么"。
 // 两者是后续权重微调 / 零命中分析 / 每周回放的原料。
 
+// FeedbackEnabled 反馈记账是否开启（`MNEMO_FEEDBACK=0` 关，默认开）。
+//
+// 放在 store 而不是 cmd：主动查询的账有两个入口（CLI recall / MCP），不属于同一个包，
+// 而判定必须一致 —— 否则评测脚本只关掉一半的记账。
+func FeedbackEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MNEMO_FEEDBACK"))) {
+	case "0", "off", "false":
+		return false
+	}
+	return true
+}
+
+// LogActive 主动查询的记账：**追加 feedback.jsonl**，不写库。
+//
+// 为什么不直接写 query_log（2026-12-01 查出来的两个洞）：
+//  1. inject 与 MCP 服务都用**只读连接**（`LogQuery` 在只读上退化为空操作），
+//     所以 MCP 的召回从来没进过任何统计；
+//  2. CLI `recall` 不带 `--mode` 时走 `Recall`，不经过带记账的 `SearchWith` ——
+//     而它正是 `memory_search` 工具（本机 84 次真实调用）走的那条路。
+//
+// 后果是"主动查询≈0 次"这个结论其实是**测量缺口**，不是使用缺口（见
+// `mnemo-实测记录/bench-tuning.md` §133）。JSONL 无锁、只读库也能写，再由
+// maintain / `feedback --drain` 批量落 query_log（mode=recall）。
+func LogActive(dbPath, mode, q, project string, resultN, bytes, latencyMS int, sids []string) {
+	if dbPath == "" || !FeedbackEnabled() {
+		return
+	}
+	if len(sids) > 5 {
+		sids = sids[:5]
+	}
+	_ = AppendFeedback(FeedbackPath(dbPath), FeedbackRow{
+		Kind: "recall", Mode: mode, Q: q, Project: project,
+		ResultN: resultN, Bytes: bytes, LatencyMS: latencyMS, Sids: sids,
+	})
+}
+
 // FeedbackRow 一条反馈记录（JSONL 一行）。
 type FeedbackRow struct {
 	TS        int64    `json:"ts"`
@@ -160,7 +196,8 @@ type FeedbackSummary struct {
 	SinceMS     int64          `json:"since_ms"`
 	Recalls     int            `json:"recalls"`
 	Injects     int            `json:"injects"`
-	ZeroHit     int            `json:"zero_hit"`
+	ZeroHit     int            `json:"zero_hit"`    // 主动查询侧（分母 = Recalls）
+	InjectZero  int            `json:"inject_zero"` // 注入侧空注入（分母 = Injects），见下
 	InjectedB   int64          `json:"injected_bytes"`
 	ZeroQueries []FeedbackStat `json:"zero_queries,omitempty"`
 	Repeated    []FeedbackStat `json:"repeated,omitempty"`
@@ -172,10 +209,16 @@ func (d *DB) FeedbackSummaryOf(sinceMS int64, top int) (FeedbackSummary, error) 
 	if top <= 0 {
 		top = 5
 	}
+	// 零命中要按入口分开数（2026-12-01）：以前是一个 SUM(result_n=0) 跨所有 mode，
+	// 而 Recalls 的分母又把 inject 排除在外 —— 于是 639 次注入里的 84 次空注入被算到了
+	// “主动查询零命中率”头上（本机实测：召回 84 次 / 零命中 84 次，看上去像全军覆没）。
+	//
+	// 召回口径与 digest 一致：`doc`/`ent` 是**另一层检索**（外部文档/实体），不算“召回”。
 	if err := d.r[0].QueryRow(`SELECT
-		COALESCE(SUM(mode <> 'inject'),0), COALESCE(SUM(mode = 'inject'),0),
-		COALESCE(SUM(result_n = 0),0) FROM query_log WHERE ts >= ?1`, sinceMS).
-		Scan(&sum.Recalls, &sum.Injects, &sum.ZeroHit); err != nil {
+		COALESCE(SUM(mode NOT IN ('inject','doc','ent')),0), COALESCE(SUM(mode = 'inject'),0),
+		COALESCE(SUM(mode NOT IN ('inject','doc','ent') AND result_n = 0),0),
+		COALESCE(SUM(mode = 'inject' AND result_n = 0),0) FROM query_log WHERE ts >= ?1`, sinceMS).
+		Scan(&sum.Recalls, &sum.Injects, &sum.ZeroHit, &sum.InjectZero); err != nil {
 		return sum, err
 	}
 	_ = d.r[0].QueryRow(`SELECT COALESCE(SUM(bytes),0) FROM inject_log WHERE ts >= ?1`, sinceMS).Scan(&sum.InjectedB)
@@ -218,8 +261,12 @@ func (s FeedbackSummary) OneLine() string {
 	if s.Recalls > 0 {
 		zero = float64(s.ZeroHit) / float64(s.Recalls) * 100
 	}
-	return fmt.Sprintf("反馈：召回 %d 次（零命中 %.0f%%）· 注入 %d 次 / %d KB",
-		s.Recalls, zero, s.Injects, s.InjectedB/1024)
+	injectEmpty := 0.0
+	if s.Injects > 0 {
+		injectEmpty = float64(s.InjectZero) / float64(s.Injects) * 100
+	}
+	return fmt.Sprintf("反馈：召回 %d 次（零命中 %.0f%%）· 注入 %d 次（空 %.0f%%）/ %d KB",
+		s.Recalls, zero, s.Injects, injectEmpty, s.InjectedB/1024)
 }
 
 // NoteHits 统计反馈日志里"笔记被召回"的次数：note id → 命中次数。

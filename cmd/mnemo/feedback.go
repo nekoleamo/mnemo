@@ -69,8 +69,8 @@ func feedbackCmd() *cobra.Command {
 				fmt.Fprintln(out, "（提示：inject/recall 会追加 feedback.jsonl；mnemo maintain 或 feedback --drain 落库）")
 				return nil
 			}
-			fmt.Fprintf(out, "近 %d 天：召回 %d 次 · 注入 %d 次（%d KB）· 零命中 %d 次\n",
-				days, sum.Recalls, sum.Injects, sum.InjectedB/1024, sum.ZeroHit)
+			fmt.Fprintf(out, "近 %d 天：召回 %d 次（零命中 %d）· 注入 %d 次 · %d KB\n",
+				days, sum.Recalls, sum.ZeroHit, sum.Injects, sum.InjectedB/1024)
 			if len(sum.ZeroQueries) > 0 {
 				fmt.Fprintln(out, "\n零命中最多（库里确实没有 / 说法差太远）：")
 				for _, s := range sum.ZeroQueries {
