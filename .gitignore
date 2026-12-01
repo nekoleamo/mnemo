@@ -32,3 +32,6 @@ __pycache__/
 
 # pi 工作流扩展的项目级覆盖文件（wf-sync 生成，含本机 gate 配置）
 /.pi/
+
+# wf 工作流产物（报告不进库）
+.pi/wf/out/
