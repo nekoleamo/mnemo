@@ -458,11 +458,28 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		}
 	}
 
+	// 会话级覆盖 lane（T6，`MNEMO_COV_LANE_W`，默认 0 = 关）：按「会话里出现过几个实词」
+	// 直接建候选，专治"词散在不同事件、事件级 AND 招不回来"的那类真值（bench-tuning §129.5 的 A 类）。
+	// 放在增强通道之后：它只加候选与折价分，不改名次；词太泛（集合 > MNEMO_COV_LANE_MAX）时自己退。
+	if opt.Mode != string(ModeInject) {
+		if laneHits := r.covLane(ctx, query, norm); len(laneHits) > 0 {
+			for sid, bonus := range laneHits {
+				g := groups[sid]
+				if g == nil {
+					g = &sessionAgg{lanes: map[string]struct{}{}}
+					groups[sid] = g
+				}
+				g.lanes["covlane"] = struct{}{}
+				g.top = append(g.top, bonus)
+			}
+			st.Cands["covlane"] = len(laneHits)
+		}
+	}
+
 	sids := make([]string, 0, len(groups))
 	for sid := range groups {
 		sids = append(sids, sid)
-	}
-	// 同分时的次序：默认按 id（确定性、可复现）；
+	} // 同分时的次序：默认按 id（确定性、可复现）；
 	// MNEMO_TIE_RECENCY=1 时按代表事件时间倒序（改动极小：只影响精确同分的会话，
 	// 加性"近因先验"实测是有害的，见 docs/bench-tuning.md——它会整体偏向今天的开发会话）。
 	tieRecency := envInt("MNEMO_TIE_RECENCY", 0) == 1
