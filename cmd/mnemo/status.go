@@ -372,7 +372,7 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 		if n, err := db.TruncatedEvents(0); err == nil && n > 0 {
 			ratio := float64(n) / float64(counts.Events)
 			if ratio >= 0.005 {
-				warn("%d 条事件正文卡在 2048 字符（%.1f%%）：尾部没进 FTS。长轮次语料可 `mnemo index --inline-max 4096` 后重索引（实测 +2 hit@3、库 +0.2%%）", n, ratio*100)
+				warn("%d 条事件正文卡在 2048 字节（%.1f%%）：尾部没进 FTS。**别急着重索引** —— `mnemo db refill-inline` 实测是负的（needles hit@1 −3、multi-pages R@8 −0.02、库 +21%%），参见 bench-tuning §131", n, ratio*100)
 			} else {
 				ok("长事件截断 %d 条（%.2f%%）", n, ratio*100)
 			}

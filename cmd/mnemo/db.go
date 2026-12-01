@@ -42,7 +42,7 @@ func dbCmd() *cobra.Command {
 		Use:   "db",
 		Short: "库维护：备份 / 补缺对象 / 清死表 / 压缩 / 回填 project",
 	}
-	c.AddCommand(dbBackupCmd(), dbRepairCmd(), dbPruneCmd(), dbCompactCmd(), dbNormalizeProjectsCmd())
+	c.AddCommand(dbBackupCmd(), dbRepairCmd(), dbPruneCmd(), dbCompactCmd(), dbNormalizeProjectsCmd(), dbRefillCmd())
 	return c
 }
 
@@ -458,5 +458,63 @@ sqlite3 往里写过东西，那它就不是"死表"了 —— 所以先 --dry �
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	f.BoolVar(&vacuum, "vacuum", false, "删完顺手 VACUUM（回收磁盘）")
 	f.BoolVar(&dry, "dry", false, "只看有哪些死表、各多少行")
+	return c
+}
+
+// dbRefillCmd 把被 inline 上限截断的长事件尾巴回填进 FTS（T2）。
+//
+// 为什么需要它（2026-12-01）：`doctor` 一直报"2100 条事件正文卡在 2048 字符：尾部没进 FTS"。
+// 长轮次的答案常落在尾巴上，词法路因此永远看不见它；LongMemEval-S 实测 4096 就能把收益吃满
+// （hit@3 +2、库 +0.2%），8192 以上无额外收益。
+//
+// 为什么不做成"改默认值 + 重建库"：改 InlineMax 只影响新入库的事件（hash 去重会跳过老事件），
+// 重建整库要重读全部 transcript。这条命令只改事件正文与两张索引（fts/trgm 走触发器、cjk 手写），
+// 不动 hash / 会话 / 笔记 / 页，幂等可重跑。
+func dbRefillCmd() *cobra.Command {
+	var dbPath string
+	var max int
+	var dry, yes bool
+	c := &cobra.Command{
+		Use:   "refill-inline",
+		Short: "把被 inline 上限截断的长事件尾巴回填进 FTS（只加长，不删任何数据）",
+		Long: `外置正文（event_blobs）里的完整原文重新截到 --max 字节后写回 events.text，
+触发器和手动重写会同步 events_fts / events_trgm / events_cjk —— 于是尾巴上的词也进了词法路。
+
+**只加长、不删数据**，可重复跑（已经够长的行会被跳过）；代价是库变大（实测 +0.2%）。
+hash 基于旧 InlineMax 计算、这里不动它，所以老事件重读仍会被去重。
+
+  mnemo db refill-inline --dry                 # 先看有多少条能加长、加多少字节
+  mnemo db refill-inline --max 4096 --yes      # 真写（4096 已实测吃满收益）`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if !dry && !yes {
+				return fmt.Errorf("这会重写事件正文与三张 FTS 索引（无损但库会变大）：先 --dry 看量、再 --yes 确认")
+			}
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			out := cmd.OutOrStdout()
+			rep, err := db.RefillInline(max, !dry)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "卡在旧上限的事件 %d 条，其中有外置正文 %d 条\n", rep.Truncated, rep.WithBlob)
+			fmt.Fprintf(out, "可加长 %d 条（跳过 %d 条：blob 已裁掉或本来就完整），正文净增 %.1f KB\n",
+				rep.Candidates, rep.Skipped, float64(rep.AddedBytes)/1024)
+			if dry {
+				fmt.Fprintln(out, "（--dry：没有写库）")
+				return nil
+			}
+			fmt.Fprintf(out, "已写回 %d 条（events.text / events_fts / events_trgm / events_cjk 已同步）\n", rep.Refilled)
+			fmt.Fprintln(out, "建议接着跑：mnemo bench sweep --dir bench/golden --save && mnemo doctor")
+			return nil
+		},
+	}
+	f := c.Flags()
+	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	f.IntVar(&max, "max", 4096, "内联上限（字节）；4096 已实测吃满收益，8 KB 以上无额外收益")
+	f.BoolVar(&dry, "dry", false, "只统计，不写库")
+	f.BoolVar(&yes, "yes", false, "确认写库（不加 --dry 时必须显式确认）")
 	return c
 }

@@ -153,17 +153,26 @@ func (d *DB) SetSourceEnabled(id string, on bool) (bool, error) {
 
 // TruncatedEvents 统计「正文卡在 inline 上限」的事件数（=长事件的尾巴没进 FTS）。
 //
-// 为什么值得单独看：`mnemo index --inline-max`（默认 2048 字符）把超长事件的尾巴剥离到
+// 为什么值得单独看：`mnemo index --inline-max`（默认 2048 字节）把超长事件的尾巴剥离到
 // event_blobs，而召回只用 events.text 的前缀。所以长轮次语料里，答案若在尾巴上，
-// 词法路永远看不见它。2026-11-30 在 LongMemEval-S 上量过：4096 就能把收益吃满
-// （hit@3 +2、R@8 +0.011、库 +0.2%），8192 以上无额外收益；本机 986 道回归题里有 22 道
-// （2.2%）的覆盖率会因为截断而跨过 50% 那道闸门。默认不动（改默认要重建库），
-// 这里只把"值得重建"的信号暴露出来。
+// 词法路永远看不见它。
+//
+// ⚠️ 2026-12-01 修：早先这里用 `LENGTH(text) >= inlineMax`，两个错叠在一起 ——
+//   - `LENGTH(text)` 对 TEXT 返回**字符数**，而截断是按**字节**（TruncateUTF8）。中文多字节
+//     事件永远不会被数进来；
+//   - 截断保证 UTF-8 边界，实际留下来的是 inlineMax−1~−3 字节，`>= inlineMax` 连 ASCII 都漏。
+// 后果：本机报 2100，真实是 **33204**（少报 16 倍），"要不要回填"这个决策的依据一直是错的。
 func (d *DB) TruncatedEvents(inlineMax int) (int64, error) {
 	if inlineMax <= 0 {
 		inlineMax = 2048
 	}
+	floor := inlineMax - 8
+	if floor < 1 {
+		floor = 1
+	}
 	var n int64
-	err := d.R().QueryRow(`SELECT COUNT(*) FROM events WHERE LENGTH(text) >= ?`, inlineMax).Scan(&n)
+	err := d.R().QueryRow(`SELECT COUNT(*) FROM events
+		WHERE LENGTH(CAST(text AS BLOB)) >= ?1 AND EXISTS (SELECT 1 FROM event_blobs b WHERE b.event_id = events.id)`,
+		floor).Scan(&n)
 	return n, err
 }
