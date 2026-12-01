@@ -93,7 +93,7 @@ func feedbackCmd() *cobra.Command {
 	f.IntVar(&top, "top", 5, "每类列几条")
 	f.BoolVar(&asJSON, "json", false, "JSON 输出")
 	f.BoolVar(&drain, "drain", false, "先把 feedback.jsonl 落库再汇总")
-	c.AddCommand(feedbackPurgeEvalCmd(&dbPath), feedbackAdoptCmd(&dbPath))
+	c.AddCommand(feedbackPurgeEvalCmd(&dbPath), feedbackAdoptCmd(&dbPath), feedbackGapsCmd(&dbPath))
 	return c
 }
 

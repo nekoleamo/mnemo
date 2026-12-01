@@ -1,0 +1,293 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// feedbackGapsCmd 把"零命中查询"从只读数字变成可操作待办（D3，2026-12-01）。
+//
+// 为什么需要这个命令：`mnemo feedback` 早就能列出零命中名单，但它是**只读**的 ——
+// 看过就忘，下一轮还是同一批查询空着。而且名单本身分不清两件事：
+//
+//	lex  查询的**词**在库里有（只是整串 AND 卡住了）→ 该加同义/别名，或换个说法再问；
+//	new  连一个实词都没出现过 → 库里真的没有，该补语料。
+//
+// 这两种的处理方式完全不同（一个改查询习惯、一个补内容），所以必须先分开。
+//
+// `--accept N` 直接把第 N 条落成 **pending 待办笔记**（人确认后才进召回）：
+// 零命中从此不是"看一眼就算了"，而是有归属、有出处的一条待补项。
+func feedbackGapsCmd(dbPath *string) *cobra.Command {
+	var days, top, minTimes, accept int
+	var project string
+	var asJSON bool
+	c := &cobra.Command{
+		Use:   "gaps",
+		Short: "零命中查询 → 待补清单（区分“该补语料”和“该换说法”，可一键落成待办）",
+		Long: `读 query_log 里 result_n=0 的查询，给每条算出它属于哪一类：
+
+  lex  查询里的词在库里有，整串 AND 没命中 → 说法/词序/同义问题
+  new  连一个实词都没出现过                → 库里真的没有，该补语料
+
+` + "`--accept N`" + ` 把第 N 条写成 pending 笔记（kind=todo），带出处与最接近的会话。
+
+  mnemo feedback gaps                       # 近 14 天
+  mnemo feedback gaps --days 30 --top 20
+  mnemo feedback gaps --accept 1            # 落成待办（人确认后才进召回）
+  mnemo feedback gaps --json | jq .`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(*dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			items, err := zeroHitGaps(db, days, top, minTimes, project)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(items)
+			}
+			if len(items) == 0 {
+				fmt.Fprintf(out, "近 %d 天没有零命中查询（`mnemo feedback --drain` 先把日志落库？）\n", days)
+				return nil
+			}
+			if accept > 0 {
+				if accept > len(items) {
+					return fmt.Errorf("--accept %d 越界：只有 %d 条", accept, len(items))
+				}
+				return acceptGap(db, items[accept-1], days, out)
+			}
+			lex, fresh := 0, 0
+			for _, it := range items {
+				if it.Class == "lex" {
+					lex++
+				} else {
+					fresh++
+				}
+			}
+			fmt.Fprintf(out, "近 %d 天零命中 %d 条（该换说法 %d · 该补语料 %d）\n\n", days, len(items), lex, fresh)
+			for i, it := range items {
+				fmt.Fprintf(out, "%2d. [%s] %s\n", i+1, it.Class, oneLine(it.Query, 70))
+				fmt.Fprintf(out, "     %d 次 · 项目 %s · %s\n", it.Times, it.Project, it.When)
+				if it.Nearest != "" {
+					hint := ""
+					if it.Class == "new" {
+						hint = "，只碰到泛词"
+					}
+					fmt.Fprintf(out, "     最接近：%s「%s」（实词命中 %d/%d%s）\n",
+						it.Nearest, oneLine(it.NearestTitle, 40), it.TermsHit, it.TermsTotal, hint)
+				}
+			}
+			fmt.Fprintf(out, "\n--accept N 落成待办；lex 类优先试“换个说法/加同义”，new 类只能补语料。\n")
+			return nil
+		},
+	}
+	c.Flags().IntVar(&days, "days", 14, "看最近几天")
+	c.Flags().IntVar(&top, "top", 20, "最多列几条")
+	c.Flags().IntVar(&minTimes, "min", 1, "出现次数下限（≥2 = 只看被反复问的）")
+	c.Flags().StringVar(&project, "project", "", "只看这个项目（默认全部）")
+	c.Flags().BoolVar(&asJSON, "json", false, "JSON 输出")
+	c.Flags().IntVar(&accept, "accept", 0, "把第 N 条落成 pending 待办笔记（1 起）")
+	return c
+}
+
+// GapItem 一条零命中查询的判定结果。
+type GapItem struct {
+	Query        string `json:"query"`
+	Times        int    `json:"times"`
+	Project      string `json:"project"`
+	When         string `json:"when"`
+	Class        string `json:"class"` // lex | new
+	Nearest      string `json:"nearest,omitempty"`
+	NearestTitle string `json:"nearest_title,omitempty"`
+	NearestHits  int    `json:"nearest_events,omitempty"` // 最接近会话里踩到几个实词
+	TermsHit     int    `json:"terms_hit"`
+	TermsTotal   int    `json:"terms_total"`
+}
+
+// zeroHitGaps 汇总零命中查询并逐条判定 lex/new。
+//
+// 判定只用"实词在正文里出现过几次"这一条（零模型、可解释）：
+// 任一词命中 ⇒ lex（词在，是组合/词序问题）；全不命中 ⇒ new（库是空白）。
+func zeroHitGaps(db *store.DB, days, top, minTimes int, project string) ([]GapItem, error) {
+	since := store.NowMS() - int64(days)*86400000
+	q := `SELECT COALESCE(q,''), COUNT(*), COALESCE(MAX(project),''), MAX(ts)
+		FROM query_log WHERE result_n = 0 AND ts >= ?1 AND COALESCE(q,'') <> ''`
+	args := []any{since}
+	if project != "" {
+		q += ` AND project = ?2`
+		args = append(args, project)
+	}
+	q += ` GROUP BY q HAVING COUNT(*) >= ` + fmt.Sprint(minTimes) + ` ORDER BY COUNT(*) DESC, MAX(ts) DESC LIMIT ` + fmt.Sprint(top)
+	rows, err := db.R().Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	type raw struct {
+		q       string
+		times   int
+		project string
+		lastTS  int64
+	}
+	var raws []raw
+	for rows.Next() {
+		var r raw
+		if err := rows.Scan(&r.q, &r.times, &r.project, &r.lastTS); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		raws = append(raws, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]GapItem, 0, len(raws))
+	for _, r := range raws {
+		it := GapItem{Query: strings.TrimSpace(r.q), Times: r.times, Project: r.project, Class: "new",
+			When: agoShort(r.lastTS)}
+		sid, title, events, hit, total, err := nearestSession(db, it.Query)
+		it.TermsHit, it.TermsTotal = hit, total
+		if err == nil && hit > 0 {
+			it.Nearest, it.NearestTitle, it.NearestHits = shortID(sid), title, events
+		}
+		// lex 的判据是"**大部分**实词都在"（≥ 一半），不是"碰到一个算一个"：
+		// 中文里"分析/方案/继续"这种泛 bigram 到处都有，只踩一个不代表库里讲过这件事。
+		if hit > 0 && hit*2 >= total {
+			it.Class = "lex"
+		}
+		out = append(out, it)
+	}
+	return out, nil
+}
+
+// nearestSession 库里"最接近"的会话：查询的实词命中最多那一个。
+//
+// 为什么不直接用召回：这条查询本身零命中（召回给不出东西）；这里要的是**诊断**，
+// 所以退回"逐词 instr 计数" —— 它天然能回答"这些词到底在不在库里"。
+// 返回（最接近的会话、标题、它命中的事件数、**该会话里**命中几个实词、共几个实词）。
+func nearestSession(db *store.DB, query string) (sid, title string, events, termsHit, termsTotal int, err error) {
+	terms := contentTermsOf(query)
+	if len(terms) == 0 {
+		return "", "", 0, 0, 0, nil
+	}
+	termsTotal = len(terms)
+	conds := make([]string, len(terms))
+	args := make([]any, len(terms))
+	for i, t := range terms {
+		conds[i] = fmt.Sprintf("instr(text_norm, ?%d) > 0", i+1)
+		args[i] = t
+	}
+	row := db.R().QueryRow(`SELECT session_id, COUNT(*) c FROM events WHERE `+
+		strings.Join(conds, " OR ")+` GROUP BY session_id ORDER BY c DESC LIMIT 1`, args...)
+	if err := row.Scan(&sid, &events); err != nil {
+		return "", "", 0, 0, termsTotal, nil // 一个实词都没出现过 = 真新话题
+	}
+	// 实词命中数必须落在**这个会话里**数（跨全库数会把"每个词都在库里某处"
+	// 读成"这几句就在讲这件事"，实测直接把分类毁掉）。
+	for _, t := range terms {
+		var n int
+		if e := db.R().QueryRow(`SELECT COUNT(*) FROM events WHERE session_id = ?1 AND instr(text_norm, ?2) > 0`,
+			sid, t).Scan(&n); e == nil && n > 0 {
+			termsHit++
+		}
+	}
+	var t string
+	if err := db.R().QueryRow(`SELECT COALESCE(title,'') FROM sessions WHERE id = ?1`, sid).Scan(&t); err == nil {
+		title = t
+	}
+	return sid, title, events, termsHit, termsTotal, nil
+}
+
+// contentTermsOf 拆出查询里的实词：ASCII 词整段保留，中文按 **bigram** 切。
+//
+// 为什么中文要切 bigram（2026-12-01 实测踩到）：按标点切的话一整句中文就是一个"词"，
+// 于是"命中 1/1 个实词"退化成"这句话原样在库里"—— 分类失去意义。
+// bigram 才是中文的最小可判据（与召回侧 cjk 通道同一套口径），最多取 6 个。
+func contentTermsOf(q string) []string {
+	fields := strings.FieldsFunc(strings.ToLower(q), func(r rune) bool {
+		return !(r == '_' || r == '-' || r == '.' || r == '/' || r >= '0' && r <= '9' ||
+			r >= 'a' && r <= 'z' || r >= 0x4e00 && r <= 0x9fff)
+	})
+	seen := map[string]bool{}
+	out := make([]string, 0, 8)
+	add := func(t string) {
+		t = strings.TrimSpace(t)
+		if len([]rune(t)) < 2 || seen[t] {
+			return
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	for _, f := range fields {
+		runes := []rune(f)
+		if len(runes) >= 2 && runes[0] >= 0x4e00 && runes[0] <= 0x9fff {
+			for i := 0; i+1 < len(runes); i++ {
+				add(string(runes[i : i+2]))
+				if len(out) >= 6 {
+					break
+				}
+			}
+		} else {
+			add(f)
+		}
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
+}
+
+// acceptGap 把一条零命中落成 pending 待办（人确认后才进召回）。
+func acceptGap(db *store.DB, it GapItem, days int, out io.Writer) error {
+	text := fmt.Sprintf("补语料：%s（近 %d 天零命中 %d 次", it.Query, days, it.Times)
+	if it.Class == "lex" && it.Nearest != "" {
+		text += fmt.Sprintf("；最接近 %s「%s」命中 %d/%d 个实词 —— 先试换说法",
+			it.Nearest, oneLine(it.NearestTitle, 30), it.TermsHit, it.TermsTotal)
+	} else {
+		text += "；库里连一个实词都没有 —— 真的缺这段语料"
+	}
+	text += "）"
+	proj := it.Project
+	if proj == "" || proj == "*" {
+		proj = currentProject("")
+	}
+	id, err := db.AddNote(store.Note{
+		Project: proj,
+		Kind:    "todo",
+		State:   "pending",
+		Text:    text,
+		Tags:    `{"via":"feedback-gaps"}`,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "已记下 #%d（pending：人确认后才进召回；`mnemo note state %d accepted`）\n%s\n", id, id, text)
+	return nil
+}
+
+// agoShort 毫秒时间戳 → "3 天前" 这种短描述（gaps 输出用）。
+func agoShort(ms int64) string {
+	if ms <= 0 {
+		return "-"
+	}
+	d := (store.NowMS() - ms) / 1000
+	switch {
+	case d < 3600:
+		return fmt.Sprintf("%d 分钟前", d/60+1)
+	case d < 86400:
+		return fmt.Sprintf("%d 小时前", d/3600)
+	default:
+		return fmt.Sprintf("%d 天前", d/86400)
+	}
+}
