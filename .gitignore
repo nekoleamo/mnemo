@@ -29,3 +29,6 @@ feedback.jsonl
 # 评测排除名单：含真实会话 id（本机产物）。格式见 bench/golden/README.md
 bench/golden/exclude-sessions.txt
 __pycache__/
+
+# pi 工作流扩展的项目级覆盖文件（wf-sync 生成，含本机 gate 配置）
+/.pi/
