@@ -115,6 +115,11 @@ func srcCmd() *cobra.Command {
 			},
 		}
 	}
-	c.AddCommand(toggle(false), toggle(true))
+	c.AddCommand(&cobra.Command{
+		Use:   "check",
+		Short: "采集覆盖自查：每个已知 harness 的目录/登记/会话数",
+		Args:  cobra.NoArgs,
+		RunE:  srcCheckCmd(&dbPath).RunE,
+	}, toggle(false), toggle(true))
 	return c
 }

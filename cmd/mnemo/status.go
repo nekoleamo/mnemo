@@ -413,6 +413,26 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 		}
 	}
 
+	// 3.4 采集覆盖（R3，2026-12-01）：**「源启用 + 有会话」不等于「该采的采到了」**。
+	// 本机实测过的两种静默漏采：claude 目录里 8 个 jsonl 但库里只有 2 个会话；
+	// codex 目录压根不存在却从没人提过。只报"可采集文件 ≥1 且库里为 0"这一种硬缺口
+	// （部分入库交给 `mnemo src check` 细看，体检不刷长表）。
+	for _, sp := range sources.All() {
+		root := sp.RootDir()
+		if _, err := os.Stat(root); err != nil {
+			continue // 没有这个目录 = 你不用那个 harness，不是缺陷
+		}
+		c := countCollectable(root, sp.Suffix)
+		if c.main == 0 {
+			continue
+		}
+		var sess int64
+		_ = db.R().QueryRow(`SELECT COUNT(*) FROM sessions WHERE source_id = ?1`, sp.ID).Scan(&sess)
+		if sess == 0 {
+			warn("%s 目录里有 %d 个会话文件但库里 0 个会话（没登记或没索引）→ `mnemo src check`", sp.ID, c.main)
+		}
+	}
+
 	// 3.5 起步验收：setup 跑完之后这四项必须非零（空库/只配 MCP 的典型症状）
 	setupDoneCheck(w, ok, db, counts)
 
