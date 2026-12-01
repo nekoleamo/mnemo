@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -90,56 +91,24 @@ func injectCmd() *cobra.Command {
 			if exclFile != "" {
 				excl = evalExcludes(exclFile)
 			}
-			opt := retrieve.Options{Limit: limit, Mode: string(retrieve.ModeInject),
-				Project: currentProject(project), Exclude: excl}
-			rc := retrieve.New(db)
-			res, err := rc.SearchWith(cmd.Context(), q, retrieve.ModeInject, opt)
+			r, err := runInjectQuery(cmd.Context(), db, injectOpts{
+				Query: q, Budget: budget, Limit: limit, MinScore: minScore,
+				Prefix: prefix, PrefixSet: cmd.Flags().Changed("prefix"),
+				LexicalOnly: lexicalOnly, Project: project, Exclude: excl,
+			})
 			if err != nil {
 				return err
 			}
-			// 英文查询额外接受合成问路命中（见下面对 lexicalOnly 的注释）。
-			englishQuery := store.IsEnglishQuery(store.Normalize(q))
-			// 注入首行跟着**查询语言**走（没显式传 --prefix 时）：英文提问的块不该顶着一行中文标签。
-			if !cmd.Flags().Changed("prefix") {
-				if englishQuery {
-					prefix = injectPrefixEN
-				} else {
-					prefix = injectPrefixZH
-				}
-			}
-			// 只注入"真的提到了这些词"的会话。合成问/向量/LSA 这几条增强通道在随机串上也会有
-			// 最近邻（实测 `zzq123不存在的词zzq` 能拿到 3 条 synth 命中，分数 0.013~0.016），
-			// 直接拼进上下文就是纯噪声——注入宁缺毋滥，漏了模型还能自己调 MCP。
-			// 笔记（note:<id>）与其它命中同一道门：它也是词法真命中（notes_fts / notes_cjk），
-			// 分数是 w × 覆盖率，满覆盖 0.08、命中一个查询 token ≈ 0.013（会被挡住）。
-			var kept []retrieve.Hit
-			for _, h := range res.Hits {
-				if keepForInject(h, englishQuery, minScore, lexicalOnly) {
-					kept = append(kept, h)
-				}
-			}
-			// 笔记排最前：短、信息密度高，同样的字节预算里它比事件片段更值。
-			kept = notesFirst(kept)
-			// 有会话卡就用卡的结论当摘要：事件切片常常是 `{"command":…` 这种
-			// 一屏乱码（readableInto 只是抢救），而卡是零模型算出来的"这个会话讲了什么"。
-			// 召回排序不受影响（卡路默认关），这里只换**展示文本**。
-			var rendered string
-			if len(kept) > 0 {
-				rendered = renderInject(kept, prefix, cardSummaries(db, kept), rc.FactLines(cmd.Context(), q, kept), budget)
-			}
+			rendered := r.Text
 			// 记账：追加一行到 feedback.jsonl（不碰库，maintain 时批量落库）。
 			// 为什么不在召回里写库：inject 是只读打开，每轮为一行审计去抢写锁不值当。
 			// **零命中也要记**（result_n=0）：那正是"库里没有/说法差太远"的证据，
 			// 只记有命中的等于把最有价值的信号扔掉。
 			if !feedbackOff() {
-				sids := make([]string, 0, len(kept))
-				for _, h := range kept {
-					sids = append(sids, h.SessionID)
-				}
 				_ = store.AppendFeedback(store.FeedbackPath(dbPath), store.FeedbackRow{
 					Kind: "inject", Mode: string(retrieve.ModeInject), Q: q,
-					Project: currentProject(project), ResultN: len(kept),
-					Bytes: len(rendered), LatencyMS: res.Stats.LatencyMS, Sids: sids,
+					Project: currentProject(project), ResultN: r.Kept,
+					Bytes: len(rendered), LatencyMS: r.LatencyMS, Sids: r.Sids,
 					// 会话归属 + 判别片段：这两个字段是"注入采纳率"的唯一依据（mnemo feedback adopt）。
 					// harness 不传 --session 时 session 为空，那条注入仍会记账，只是无法判采纳。
 					Session: sessionID, Keys: store.InjectKeys(rendered, 6),
@@ -164,6 +133,80 @@ func injectCmd() *cobra.Command {
 	c.Flags().StringVar(&stdinJSON, "stdin-json", "",
 		"stdin 是 JSON 时从这个字段取查询（harness 钩子事件；如 Claude Code 的 prompt）")
 	return c
+}
+
+// injectOpts 一次注入渲染的全部输入（CLI 与 `bench inject` 共用一份）。
+//
+// 为什么抽出来：`bench inject` 以前是 rootCmd() 再跑一遍 `inject`（同进程，但走整条命令链），
+// 而 `inject` 会 opportunistic spawn `maintain --force` —— 几十条查询并发时把 embedding
+// 服务打满，向量路 300 ms 超时**静默降级**，会话命中 45/58 → 1/58（看着像代码回归）。
+// 现在 bench 直接调 runInjectQuery：渲染链一字不差，既不碰维护也不重复解析 flag。
+type injectOpts struct {
+	Query       string
+	Budget      int
+	Limit       int
+	MinScore    float64
+	Prefix      string
+	PrefixSet   bool // 显式给了 --prefix（否则首行按查询语言自动选）
+	LexicalOnly bool
+	Project     string
+	Exclude     []string
+}
+
+// injectResult 渲染结果。Kept/LatencyMS/Sids 只服务记账（feedback.jsonl），不参与渲染。
+type injectResult struct {
+	Text      string
+	Kept      int
+	LatencyMS int
+	Sids      []string
+}
+
+// runInjectQuery `inject` 的整条主链：召回 → 注入门 → 笔记优先 → 渲染。
+//
+// 纯读取（不记账、不保鲜）：维护与 feedback 都在命令层的 RunE 里，bench 因此可以直接复用。
+func runInjectQuery(ctx context.Context, db *store.DB, o injectOpts) (injectResult, error) {
+	opt := retrieve.Options{Limit: o.Limit, Mode: string(retrieve.ModeInject),
+		Project: currentProject(o.Project), Exclude: o.Exclude}
+	rc := retrieve.New(db)
+	res, err := rc.SearchWith(ctx, o.Query, retrieve.ModeInject, opt)
+	if err != nil {
+		return injectResult{}, err
+	}
+	// 英文查询额外接受合成问路命中（见 keepForInject）。
+	englishQuery := store.IsEnglishQuery(store.Normalize(o.Query))
+	// 注入首行跟着**查询语言**走（没显式传 --prefix 时）：英文提问的块不该顶着一行中文标签。
+	prefix := o.Prefix
+	if !o.PrefixSet {
+		if englishQuery {
+			prefix = injectPrefixEN
+		} else {
+			prefix = injectPrefixZH
+		}
+	}
+	// 只注入"真的提到了这些词"的会话。合成问/向量/LSA 这几条增强通道在随机串上也会有
+	// 最近邻（实测 `zzq123不存在的词zzq` 能拿到 3 条 synth 命中，分数 0.013~0.016），
+	// 直接拼进上下文就是纯噪声——注入宁缺毋滥，漏了模型还能自己调 MCP。
+	// 笔记（note:<id>）与其它命中同一道门：它也是词法真命中（notes_fts / notes_cjk），
+	// 分数是 w × 覆盖率，满覆盖 0.08、命中一个查询 token ≈ 0.013（会被挡住）。
+	var kept []retrieve.Hit
+	for _, h := range res.Hits {
+		if keepForInject(h, englishQuery, o.MinScore, o.LexicalOnly) {
+			kept = append(kept, h)
+		}
+	}
+	// 笔记排最前：短、信息密度高，同样的字节预算里它比事件片段更值。
+	kept = notesFirst(kept)
+	out := injectResult{Kept: len(kept), LatencyMS: res.Stats.LatencyMS}
+	for _, h := range kept {
+		out.Sids = append(out.Sids, h.SessionID)
+	}
+	// 有会话卡就用卡的结论当摘要：事件切片常常是 `{"command":…` 这种
+	// 一屏乱码（readableInto 只是抢救），而卡是零模型算出来的"这个会话讲了什么"。
+	// 召回排序不受影响（卡路默认关），这里只换**展示文本**。
+	if len(kept) > 0 {
+		out.Text = renderInject(kept, prefix, cardSummaries(db, kept), rc.FactLines(ctx, o.Query, kept), o.Budget)
+	}
+	return out, nil
 }
 
 // feedbackOff 是否关掉反馈记账（`MNEMO_FEEDBACK=0`）。

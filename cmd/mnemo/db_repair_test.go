@@ -87,9 +87,20 @@ func TestDBBackupConsistentAndPrunes(t *testing.T) {
 		t.Fatalf("应报告备份路径：\n%s", out)
 	}
 	ents, err := os.ReadDir(dir)
-	if err != nil || len(ents) != 1 {
-		t.Fatalf("应生成 1 份备份，实际 %d err=%v", len(ents), err)
+	if err != nil {
+		t.Fatalf("读备份目录: %v", err)
 	}
+	// `.snapshot` 是快照的"冻结名片"（守卫靠它认身份），不算备份份数。
+	var dbs []os.DirEntry
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".db") {
+			dbs = append(dbs, e)
+		}
+	}
+	if len(dbs) != 1 {
+		t.Fatalf("应生成 1 份备份，实际 %d err=%v", len(dbs), err)
+	}
+	ents = dbs
 	if !strings.HasPrefix(ents[0].Name(), "mnemo-v") || !strings.HasSuffix(ents[0].Name(), ".db") {
 		t.Fatalf("备份文件名不符合约定：%s", ents[0].Name())
 	}

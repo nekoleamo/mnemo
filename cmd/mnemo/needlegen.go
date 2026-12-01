@@ -341,6 +341,12 @@ type VerifyCase struct {
 	Expect   string `json:"expect_session,omitempty"`
 	OK       bool   `json:"ok"`
 	Reason   string `json:"reason,omitempty"`
+	// Matched 正文里真出现了这句查询的会话（已扣掉排除表）。
+	//
+	// 为什么要把 id 带出来：脏了以后光知道"出现在 3 个会话里"没用，人还得自己去
+	// 找是哪 3 个。2026-12-01 本轮两次漏掉污染会话（xling 3/39、multi-pages 命中掉）
+	// 都是因为这个数不可直接下嘴。现在 verify 能用它直接给出"加谁进排除表"。
+	Matched []string `json:"matched_sessions,omitempty"`
 }
 
 // VerifySet 污染检查：每条查询"应该出现在几个会话里"由 kind 决定。
@@ -430,6 +436,7 @@ func VerifySet(db *store.DB, cases []needle, excludes []string) ([]VerifyCase, e
 			return nil, err
 		}
 		n := 0
+		var matched []string
 		for rows.Next() {
 			var sid string
 			if err := rows.Scan(&sid); err != nil {
@@ -438,10 +445,11 @@ func VerifySet(db *store.DB, cases []needle, excludes []string) ([]VerifyCase, e
 			}
 			if !excludedSession(sid, excludes) {
 				n++
+				matched = append(matched, sid)
 			}
 		}
 		rows.Close()
-		c := VerifyCase{Query: g.Q, Kind: g.Kind, Sessions: n, Expect: g.Expect, OK: true}
+		c := VerifyCase{Query: g.Q, Kind: g.Kind, Sessions: n, Expect: g.Expect, OK: true, Matched: matched}
 		// 以"笔记/页/文档"为真值的题：查询本来就从会话里来，出现在多个会话是正常的
 		// （真值是那条笔记，不是某个会话）。这类不按会话唯一性判定。
 		if isPseudoSession(g.Expect) {

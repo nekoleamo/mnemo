@@ -10,7 +10,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/nekoleamo/mnemo/internal/retrieve"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -34,6 +33,7 @@ func benchInjectCmd() *cobra.Command {
 		asJSON, save             bool
 		showFail, repeat         int
 		exclFile                 string
+		allowLive                bool
 	)
 	c := &cobra.Command{
 		Use:   "inject",
@@ -56,13 +56,17 @@ func benchInjectCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			db, err := store.Open(dbPath)
-			if err != nil {
+			if err := guardLiveDB(cmd, dbPath, allowLive); err != nil {
 				return err
 			}
+			// 只读打开：与线上 inject 同一种连接（不跑迁移、不抢写锁、query_log 记账退化为空操作）——
+			// 评测查询不该进 query_log（它会被当成"用户真的在问"，污染 feedback 的零命中分析）。
+			db, err := store.OpenRead(dbPath)
+			if err != nil {
+				return fmt.Errorf("打开库 %s: %w", dbPath, err)
+			}
 			defer db.Close()
-			rc := retrieve.New(db)
-			_ = rc
+			excl := evalExcludes(exclFile)
 			out := cmd.OutOrStdout()
 
 			type row struct {
@@ -92,7 +96,7 @@ func benchInjectCmd() *cobra.Command {
 					if nd.LabelIssue {
 						continue
 					}
-					got, err := injectText(cmd.Context(), dbPath, nd.Q, budget, limit, minScore, exclFile)
+					got, err := injectText(cmd.Context(), db, nd.Q, budget, limit, minScore, excl)
 					if err != nil {
 						return st, err
 					}
@@ -215,14 +219,20 @@ func benchInjectCmd() *cobra.Command {
 			if save {
 				var sessionsAt int
 				_ = db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessionsAt)
+				// 落库需要写连接：只为这一行元数据另开一条，渲染仍走只读（上面那条）。
+				wdb, err := store.Open(dbPath)
+				if err != nil {
+					return fmt.Errorf("落库需要写连接：%w", err)
+				}
+				defer wdb.Close()
 				rec := store.InjectRecord{
-					Set: setPath, N: len(rows), Runs: nRuns, Tier: effectiveTierOf(db),
+					Set: setPath, N: len(rows), Runs: nRuns, Tier: effectiveTierOf(wdb),
 					SessionN: nSess, SessionHit: hitSess,
 					FactN: nFacts, FactHit: hitFacts,
 					AvgBytes: totalBytes / len(rows), AvgItems: float64(totalItems) / float64(len(rows)),
 					Budget: budget, Empty: len(fails), SessionsAt: sessionsAt,
 				}
-				if err := db.SaveInjectRecord(rec); err != nil {
+				if err := wdb.SaveInjectRecord(rec); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
 				} else {
 					fmt.Fprintf(cmd.OutOrStdout(), "已落库：注入基线（meta.inject_baseline，留最近 %d 次）——比上次好还是差看 mnemo doctor\n", store.InjectKeep())
@@ -251,47 +261,26 @@ func benchInjectCmd() *cobra.Command {
 		"要排除的出题会话（一行一个 id；与 bench eval 同一份。空串 = 不排除）")
 	f.StringVar(&outPath, "out", "", "把逐条结果写成 JSON")
 	f.BoolVar(&asJSON, "json", false, "JSON 输出")
+	f.BoolVar(&allowLive, "allow-live", false, "允许在活库上量（默认拦：活库的页/卡重建与当前会话会让注入命中抖 ±2）")
 	return c
 }
 
-// injectText 跑一次 inject（与 CLI 同一条路径：同预算、同条目数、同分数门）。
-// 为什么走子进程而不是内部调函数：`inject` 的渲染、卡摘要、笔记优先、字节裁剪
-// 全在命令层，内部调函数就等于测一个"看起来一样"的复制品。子进程只有一个代价
-// （每题 ~50 ms 冷启动），换来"测的就是线上的那条路"。
-func injectText(ctx context.Context, dbPath, q string, budget, limit int, minScore float64, exclFile string) (string, error) {
-	cmd := rootCmd()
-	var buf strings.Builder
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-	args := []string{"inject", "--db", dbPath, "--budget", fmt.Sprint(budget),
-		"--limit", fmt.Sprint(limit), "--min-score", fmt.Sprint(minScore)}
-	if exclFile != "" {
-		args = append(args, "--exclude-sessions", exclFile)
-	}
-	cmd.SetArgs(append(args, "--", q))
-	// 反馈记账在这里没有意义（评测不是"用户真的在问"），关掉免得污染 feedback.jsonl。
-	//
-	// 维护**也必须**关掉（2026-12-01 真踩过）：inject 会 opportunistic spawn `maintain --force`，
-	// 而 `--force` 绕过 Due() ⇒ 每条查询都拉一个维护子进程，几十个并发把 embedding 服务打满，
-	// 于是向量路整批超时（召回静默降级成"只有词法"的数），连"会话命中 45/58"都会掉到 1/58，
-	// 看起来像代码回归。评测期间绝不允许后台维护。
-	//
-	// 用"保存-恢复"而不是 `defer os.Unsetenv`：测试的 TestMain 会把这两个变量钉成 0，
-	// 直接 Unset 会把别人的设置抹掉（TestTestMainDisablesMaintain 就是这么红起来的）。
-	for k, v := range map[string]string{"MNEMO_FEEDBACK": "0", "MNEMO_MAINT": "0"} {
-		prev, had := os.LookupEnv(k)
-		os.Setenv(k, v)
-		key := k
-		if had {
-			defer os.Setenv(key, prev)
-		} else {
-			defer os.Unsetenv(key)
-		}
-	}
-	if err := cmd.ExecuteContext(ctx); err != nil {
+// injectText 跑一次注入（**进程内**，与 CLI 同一条主链：同预算、同条目数、同分数门）。
+//
+// 为什么不走 rootCmd()：那条路会把 opportunistic 的 `maintain --force` 一起拉起来，
+// 几十条查询并发就把 embedding 服务打满，于是向量路 300 ms 超时静默降级 ——
+// 实测会话命中 45/58 → 1/58，看起来像代码回归（2026-12-01）。渲染全在 runInjectQuery 里，
+// 直接调它既没有子进程也没有维护，而结果与 CLI 逐字节一致（TestBenchInjectSameAsCLI 看着）。
+// 反馈记账本来就不该有（评测不是"用户真的在问"），runInjectQuery 不碰它。
+func injectText(ctx context.Context, db *store.DB, q string, budget, limit int, minScore float64, excl []string) (string, error) {
+	r, err := runInjectQuery(ctx, db, injectOpts{
+		Query: q, Budget: budget, Limit: limit, MinScore: minScore,
+		LexicalOnly: true, Exclude: excl,
+	})
+	if err != nil {
 		return "", err
 	}
-	return buf.String(), nil
+	return r.Text, nil
 }
 
 // countInjectedItems 注入块里的条目数（每条形如 "- 标题 · 项目 · 短id"）。

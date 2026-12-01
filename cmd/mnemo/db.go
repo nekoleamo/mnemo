@@ -164,6 +164,11 @@ func dbBackupCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "已备份 %s（%.1f MB，schema v%d）\n", dst, float64(fi.Size())/(1<<20), dbVer)
+			// 留一张"冻结名片"：`bench eval/inject` 的活库守卫读它，于是留存下来复量时
+			// 不会被当成活库拦下（快照自己声明身份，比让守卫猜路径可靠得多）。
+			if err := writeSnapshotMarker(dst, dbPath, dbVer); err != nil {
+				fmt.Fprintf(out, "（快照名片没写上：%v —— 复量时可能被当成活库，需要 --allow-live）\n", err)
+			}
 			if outPath != "" {
 				return nil // 指定文件不参与保留策略
 			}
@@ -295,8 +300,8 @@ func pruneBackups(out io.Writer, dir string, keep int) error {
 		if i < keep {
 			continue
 		}
-		// 同名的 -wal/-shm 一起清（否则 .backups 里会留一堆孤儿文件）
-		for _, suf := range []string{"-wal", "-shm"} {
+		// 同名的 -wal/-shm/快照名片 一起清（否则 .backups 里会留一堆孤儿文件）
+		for _, suf := range []string{"-wal", "-shm", ".snapshot"} {
 			_ = os.Remove(b.path + suf)
 		}
 		if err := os.Remove(b.path); err != nil {

@@ -236,7 +236,7 @@ func labelIssueCount(db *store.DB, setPath string) (bad, total int) {
 
 func benchVerifyCmd() *cobra.Command {
 	var dbPath, setPath string
-	var asJSON, mark bool
+	var asJSON, mark, appendExcl bool
 	var excludeFile string
 	c := &cobra.Command{
 		Use:   "verify",
@@ -284,6 +284,39 @@ func benchVerifyCmd() *cobra.Command {
 				}
 				fmt.Fprintf(out, "  ✗ [%s] %s\n      %s\n", r.Kind, truncRunes(r.Query, 60), r.Reason)
 				shown++
+			}
+			if bad > 0 {
+				// 最直接的修法：把"多出来的会话"加进排除表（不用改代码、不用重生成集）。
+				// 2026-12-01 之前这里是纯人工：看数字不对 → 翻库找 id → 手编辑排除表。
+				var cands []string
+				seen := map[string]bool{}
+				for _, r := range res {
+					if r.OK {
+						continue
+					}
+					for _, sid := range excludeCandidates(r) {
+						if !seen[sid] {
+							seen[sid] = true
+							cands = append(cands, sid)
+						}
+					}
+				}
+				if len(cands) > 0 {
+					fmt.Fprintf(out, "\n可加进排除表的多余会话 %d 个（新→旧；最新的一般就是刚写文档那个）：\n", len(cands))
+					for _, line := range sessionBriefLines(db, cands) {
+						fmt.Fprintln(out, "  "+line)
+					}
+					if appendExcl {
+						added, err := appendExcludeFile(excludeFile, cands)
+						if err != nil {
+							return fmt.Errorf("写排除表 %s: %w", excludeFile, err)
+						}
+						fmt.Fprintf(out, "已追加 %d 个到 %s（备份 %s.bak），重跑 `mnemo bench verify --set %s` 复核\n",
+							len(added), excludeFile, excludeFile, setPath)
+						return nil
+					}
+					fmt.Fprintf(out, "  一条命令补：mnemo bench verify --set %s --append-excludes\n", setPath)
+				}
 			}
 			if bad > 0 && mark {
 				// 写回 label_issue：这些查询的真值本身不唯一（同一个路径被上百个会话提到），
@@ -342,6 +375,8 @@ func benchVerifyCmd() *cobra.Command {
 	c.Flags().StringVar(&setPath, "set", "bench/golden/needles-950.jsonl", "评测集")
 	c.Flags().BoolVar(&asJSON, "json", false, "JSON 输出")
 	c.Flags().BoolVar(&mark, "mark", false, "把问题条目写回 label_issue（先备份 .bak）")
+	c.Flags().BoolVar(&appendExcl, "append-excludes", false,
+		"把「多出来的会话」追加进排除表（先备份 .bak；与 --mark 二选一：前者补口径，后者摘分母）")
 	c.Flags().StringVar(&excludeFile, "exclude-file", "bench/golden/exclude-sessions.txt",
 		"排除的出题会话（一行一个 id；不算进污染计数）")
 	return c
@@ -376,6 +411,7 @@ func benchEvalCmd() *cobra.Command {
 		mode            string
 		project         string
 		save            bool
+		allowLive       bool
 	)
 	c := &cobra.Command{
 		Use:   "eval",
@@ -383,6 +419,9 @@ func benchEvalCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			set, err := readNeedles(setPath)
 			if err != nil {
+				return err
+			}
+			if err := guardLiveDB(cmd, dbPath, allowLive); err != nil {
 				return err
 			}
 			db, err := store.Open(dbPath)
@@ -759,6 +798,7 @@ func benchEvalCmd() *cobra.Command {
 	c.Flags().StringVar(&project, "project", currentProject(""),
 		"笔记排序偏向的项目（默认与线上同源：cwd 的目录名；传空串 = 旧 bench 口径）")
 	c.Flags().BoolVar(&save, "save", false, "把结果落库（doctor 会拿它和库里现状对照，判断成绩是否过期）")
+	c.Flags().BoolVar(&allowLive, "allow-live", false, "允许在活库上量（默认拦：活库的页/卡重建与当前会话会让同一套集差 0.04）")
 	return c
 }
 

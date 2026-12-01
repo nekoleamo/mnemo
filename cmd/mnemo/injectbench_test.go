@@ -417,3 +417,49 @@ func TestAlreadyInSnip(t *testing.T) {
 		t.Fatal("不足 10 字不做判据（容易误判）")
 	}
 }
+
+// TestBenchInjectMatchesCLI `bench inject` 必须与 `inject` 输出**逐字节一致**。
+//
+// 判据来自 2026-12-01 的踩坑：bench 以前走 rootCmd() 跑 `inject`，那条路会 opportunistic
+// spawn `maintain --force`，几十条查询并发打满 embedding 服务 → 向量路静默降级，
+// 会话命中 45/58 → 1/58（看着像代码回归）。改成进程内调 runInjectQuery 之后，
+// "测的就是线上那条路"这件事**必须由测试守着**，否则两条路迟早分叉（渲染、门、首行语言）。
+func TestBenchInjectMatchesCLI(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	dir := t.TempDir()
+	set := filepath.Join(dir, "inject.jsonl")
+	qs := []string{"沙箱里跑构建脚本总失败", "sandbox.sh 构建产物缺少导出符号", "完全查不到的东西 zzq"}
+	var body strings.Builder
+	for _, q := range qs {
+		b, _ := json.Marshal(map[string]any{"q": q})
+		body.Write(append(b, '\n'))
+	}
+	if err := os.WriteFile(set, []byte(body.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "bench", "inject", "--db", dbPath, "--set", set, "--json")
+	if err != nil {
+		t.Fatalf("bench inject: %v\n%s", err, out)
+	}
+	var got struct {
+		Rows []struct {
+			Q   string `json:"q"`
+			Got string `json:"got"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("--json 不合法：%v\n%s", err, out)
+	}
+	if len(got.Rows) != len(qs) {
+		t.Fatalf("应有 %d 条：%d", len(qs), len(got.Rows))
+	}
+	for _, r := range got.Rows {
+		want, err := runCLI(t, "inject", "--db", dbPath, "--", r.Q)
+		if err != nil {
+			t.Fatalf("inject %q: %v\n%s", r.Q, err, want)
+		}
+		if want != r.Got {
+			t.Fatalf("bench inject 与 CLI inject 不一致（%q）\nCLI   : %q\nbench : %q", r.Q, want, r.Got)
+		}
+	}
+}
