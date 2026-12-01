@@ -231,10 +231,10 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 			}
 			defer db.Close()
 			out := cmd.OutOrStdout()
-			if drain || true { // 先把 jsonl 落库：不落库就永远看不到今天的注入
-				if n, err := db.DrainFeedback(store.FeedbackPath(*dbPath)); err == nil && n > 0 && !asJSON {
-					fmt.Fprintf(out, "已落库 %d 条反馈\n\n", n)
-				}
+			// 先落库：注入是每轮追加 jsonl 的，不落库就永远看不到今天的记录（--drain 只为显式表达）。
+			if n, err := db.DrainFeedback(store.FeedbackPath(*dbPath)); err == nil && n > 0 && !asJSON {
+				fmt.Fprintf(out, "已落库 %d 条反馈\n\n", n)
+				_ = drain
 			}
 			since := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
 			st, err := db.AdoptStatsOf(since, minAge.Milliseconds(), detail)
