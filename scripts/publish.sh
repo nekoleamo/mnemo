@@ -34,7 +34,9 @@ remote_url="$(git remote get-url origin 2>/dev/null || true)"
 repo_slug=""
 if [ -n "$remote_url" ]; then
   # git@github.com:owner/name.git 或 https://host/owner/name.git → owner/name
-  repo_slug="$(echo "$remote_url" | sed -E 's#^.*[:/]([^/]+/[^/]+?)(\.git)?$#\1#')"
+  # BSD sed（macOS）不支持惰性量词 `+?`，这里用贪婪匹配 —— 末尾永远是 `.git` 或无后缀，
+  # 贪婪到最后一个 `/` 不会把 owner/name 拆错。
+  repo_slug="$(echo "$remote_url" | sed -E 's#^.*[:/]([^/]+/[^/]+)(\.git)?$#\1#')"
 fi
 
 run() {
