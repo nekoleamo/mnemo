@@ -7,6 +7,12 @@
 
 ### 用户看得见的变化
 
+- **`bench eval` 会警告"重排降级"**：重排服务超时/不可用时召回一直静默放行原顺序（这是对的，
+  每轮都跑的路径不能被增强通道拖死），但数字长得像"算法变差"—— 实测同一份集在服务被灌满时
+  从 23/25/27 掉到 20/24/27、p95 649 ms。现在每次评测统计降级次数，>0 时表头打一行警告。
+- **`MNEMO_RERANK_TEXT`（默认 `snippet`）**：重排文本可切到会话卡结论骨架（`card` / `card+snippet`）。
+  **实测强负**（同 240 B 下 @1 23→6），旋钮留着下次重试直接开；`MNEMO_RERANK_DOC_BYTES`
+  的 240 也确认是曲线峰（120/180/300/480 → @1 20/21/22/20）。
 - **主动查询终于能被统计了**：CLI `recall`（含 `--json`、`--mode`、零命中）与 MCP 的
   `recall/context/orient/deep` 都把查询记进 `feedback.jsonl`（再由 `maintain` /
   `feedback --drain` 落到 `query_log`，`mode=recall`）；新增 `recall --no-log` 给压测/调试。

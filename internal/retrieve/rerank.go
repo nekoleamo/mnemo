@@ -25,6 +25,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nekoleamo/mnemo/internal/store"
@@ -33,6 +34,20 @@ import (
 
 // errRerankShape 重排服务回的形状不对（段数/下标对不上）→ 放行原顺序。
 var errRerankShape = errors.New("rerank: 返回的段数与请求不符")
+
+// rerankDegraded 本次进程里"重排失败/超时 → 静默放行原顺序"的次数。
+//
+// 为什么要数（2026-12-01 实测踩到）：服务被前面的评测灌满时，paraphrase 会从 23/25/27
+// 掉到 **20/24/27、p95 649 ms** —— 看起来像"改了参数变差"，其实是重排超时整批降级。
+// 静默放行是**对的**（召回是每轮都跑的路径，不能被增强通道拖死），但**必须可见**，
+// 否则每个看数字的人都会把"服务忙"读成"算法差"（纪律 #2 的量化版）。
+var rerankDegraded atomic.Int64
+
+// RerankDegraded 本次进程里重排降级的次数（bench eval / inject 用它标注"这组数字不可信"）。
+func RerankDegraded() int64 { return rerankDegraded.Load() }
+
+// ResetRerankDegraded 每轮评测开始前清零（跨集累计没有意义）。
+func ResetRerankDegraded() { rerankDegraded.Store(0) }
 
 // RerankURL 重排服务地址（空 = 通道关闭）。llama.cpp 的 `--rerank` 端点形状：
 // 请求 {"query":…, "documents":[…]}，回 {"results":[{"index":0,"relevance_score":…},…]}。
@@ -124,6 +139,39 @@ func rerankWorthIt(hits []Hit) bool {
 	return true
 }
 
+// 送进 cross-encoder 的文本来源（`MNEMO_RERANK_TEXT`）。
+//
+// 为什么要有这个旋钮（2026-12-01）：paraphrase 剩下的 5 条漏召**全是语义路**（synth+vector）
+// 且分差只有 0.004~0.02 —— 名次基本是随机定的。而"标题 + 命中片段"往往不含结论句，
+// cross-encoder 无从判断"这段到底有没有回答问题"。会话卡的 digest 就是结论骨架，
+// 换成它（或拼在片段前面）是唯一没试过的文本来源。
+const (
+	rerankTextSnippet     = "snippet"
+	rerankTextCard        = "card"
+	rerankTextCardSnippet = "card+snippet"
+)
+
+func rerankTextMode() string {
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("MNEMO_RERANK_TEXT"))); v {
+	case rerankTextCard, rerankTextCardSnippet:
+		return v
+	}
+	return rerankTextSnippet
+}
+
+// rerankHitTextMode 按 textMode 取重排文本（默认 snippet = 历史行为，逐字节不变）。
+func rerankHitTextMode(h Hit, mode string, cards map[string]store.Card) string {
+	if mode != rerankTextSnippet {
+		card, ok := cards[h.SessionID]
+		if ok && strings.TrimSpace(card.Digest) != "" {
+			// 与 snippet 路径同一个字节上限：文本来源是变量，长度不是
+			// （不截的话延迟从 290 ms 涨到 730 ms，那次实验两个变量一起动了）。
+			return clipRerankDoc(strings.TrimSpace(card.Digest))
+		}
+	}
+	return rerankHitText(h)
+}
+
 // rerankHit 送去重排的文本：标题 + 代表事件切片（系统已经拿到的东西，不额外查库）。
 //
 // 为什么不送整段会话：cross-encoder 的输入越长越慢、越噪；标题+命中片段正是
@@ -134,10 +182,15 @@ func rerankHitText(h Hit) string {
 	if t != "" && body != "" {
 		t += "\n"
 	}
-	s := t + body
-	// 文本长度直接决定延迟（llama.cpp 的 rerank 是按文档逐段前向的：实测 200 字/段
-	// 约 45 ms，120 字/段约 28 ms）。默认截到 240 字节 —— cross-encoder 判"这段能不能
-	// 回答这句话"用不了更长，截短反而少噪声。
+	return clipRerankDoc(t + body)
+}
+
+// clipRerankDoc 截到 `MNEMO_RERANK_DOC_BYTES`（默认 240 字节）。
+//
+// 文本长度直接决定延迟（llama.cpp 的 rerank 按文档逐段前向：实测 200 字/段约 45 ms、
+// 120 字/段约 28 ms）。交叉验证过：120/180/300/480 四档**都比 240 差**
+// （paraphrase @1 23 → 20/21/22/20，§134）—— 240 是这条曲线上的峰，不是随手取的。
+func clipRerankDoc(s string) string {
 	if max := envInt("MNEMO_RERANK_DOC_BYTES", 240); max > 0 && len(s) > max {
 		s = strings.ToValidUTF8(s[:max], "")
 	}
@@ -160,12 +213,27 @@ func (r *Recaller) rerankHeadN(ctx context.Context, query string, hits []Hit, to
 	if topN > 0 && n > topN {
 		n = topN
 	}
+	mode := rerankTextMode()
+	var digests map[string]store.Card
+	if mode != rerankTextSnippet {
+		// 一次 IN 查询取头部 n 条的会话卡（伪会话没有卡，跳过）。
+		sids := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			if !isPseudoID(hits[i].SessionID) {
+				sids = append(sids, hits[i].SessionID)
+			}
+		}
+		if cs, err := r.db.CardsBySessionIDs(sids); err == nil {
+			digests = cs
+		}
+	}
 	docs := make([]string, n)
 	for i := 0; i < n; i++ {
-		docs[i] = rerankHitText(hits[i])
+		docs[i] = rerankHitTextMode(hits[i], mode, digests)
 	}
 	scores, err := r.postRerank(ctx, query, docs)
 	if err != nil || len(scores) != n {
+		rerankDegraded.Add(1)
 		return hits, false
 	}
 	// 稳定排序：分数相同就保持原相对次序（同分时主链路的名次仍然说话）。

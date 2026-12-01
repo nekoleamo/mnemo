@@ -398,6 +398,7 @@ func benchEvalCmd() *cobra.Command {
 			// 于是"哪个会话提到这句查询"的第一名永远是它们。排除表与 verify 同一份口径。
 			excl := evalExcludes(evalExclFile)
 			rc := retrieve.New(db)
+			retrieve.ResetRerankDegraded() // 每集从 0 数：跨集累计没法判断"这组数字可不可信"
 
 			type agg struct {
 				n, h1, h3, h8, fp int
@@ -540,6 +541,11 @@ func benchEvalCmd() *cobra.Command {
 			}
 			if labelIssue > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "跳过 %d 条已标注 label_issue 的条目（真值本身有问题，不进分母）\n", labelIssue)
+			}
+			// 重排降级 = 这组数字是"关掉重排"的数，不是"重排没帮上忙"（纪律 #2 的量化版）。
+			if d := retrieve.RerankDegraded(); d > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(),
+					"⚠ 重排降级 %d 次（服务超时/不可用 → 放行原顺序）：本组数字等于“关重排”，先看 `bash ~/.pi/agent/local/reranker-ctl.sh status`\n", d)
 			}
 			lines := []string{"| 类别 | n | hit@1 | hit@3 | hit@8 | R@8 | MRR | 假阳性 | p50/p95 ms |", "|---|---|---|---|---|---|---|---|---|"}
 			var keys []string

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nekoleamo/mnemo/internal/store"
 )
 
 // stubRerank 一个假的重排服务：按 documents 里的标记给分（"好"=1，"坏"=0）。
@@ -173,5 +175,72 @@ func TestRerankOffByDefaultAndBaseTier(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("base 档不该发请求，实际 %d 次", calls)
+	}
+}
+
+// TestRerankTextModeDefaultUnchanged 默认（snippet）必须逐字节不变。
+//
+// 2026-12-01 的实验：把"标题 + 命中片段"换成会话卡 digest（结论骨架）或两者拼接，
+// 在 paraphrase-60 上 **强负**（@1 23 → 6/6、@3 25 → 14/14），延迟 +100~250 ms。
+// 旋钮留着（下次重试直接开），但默认值必须完全等于历史行为。
+func TestRerankTextModeDefaultUnchanged(t *testing.T) {
+	t.Setenv("MNEMO_RERANK_TEXT", "")
+	h := hit("01aaa")
+	want := rerankHitText(h)
+	if got := rerankHitTextMode(h, rerankTextMode(), nil); got != want {
+		t.Fatalf("默认路径必须等于 rerankHitText：%q vs %q", got, want)
+	}
+	// 未知值也退回 snippet（拼错不能变成"静默换文本来源"）
+	t.Setenv("MNEMO_RERANK_TEXT", "Card")  // 大小写不敏感
+	t.Setenv("MNEMO_RERANK_TEXT", "cardX") // 未知
+	if got := rerankTextMode(); got != rerankTextSnippet {
+		t.Fatalf("未知取值应退回 snippet，得到 %q", got)
+	}
+}
+
+// TestRerankTextCardUsesSameByteCap 换了文本来源也不能换长度：
+// 不截断时延迟从 290 ms 涨到 730 ms（那次实验两个变量一起动了）。
+func TestRerankTextCardUsesSameByteCap(t *testing.T) {
+	t.Setenv("MNEMO_RERANK_DOC_BYTES", "24")
+	h := hit("01aaa")
+	long := strings.Repeat("结论", 40)
+	got := rerankHitTextMode(h, rerankTextCard, map[string]store.Card{h.SessionID: {Digest: long}})
+	if len(got) > 24 {
+		t.Fatalf("卡摘要也必须截到 DOC_BYTES：%d 字节", len(got))
+	}
+	// 没有卡就退回 snippet（不能让"没建卡"变成"送空文本"）
+	if got := rerankHitTextMode(h, rerankTextCard, nil); got != rerankHitText(h) {
+		t.Fatalf("无卡时应退回 snippet，得到 %q", got)
+	}
+}
+
+// TestRerankDegradedCounted 静默放行必须**可数**。
+//
+// 2026-12-01 实测：服务被灌满时 paraphrase 从 23/25/27 掉到 20/24/27、p95 649 ms，
+// 看起来像"参数变差"，其实是重排超时整批降级。放行是对的，但看数字的人必须能分辨。
+func TestRerankDegradedCounted(t *testing.T) {
+	ResetRerankDegraded()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	t.Setenv("MNEMO_RERANK_URL", srv.URL)
+	t.Setenv("MNEMO_RERANK_TIMEOUT_MS", "200")
+
+	r := &Recaller{}
+	hits := []Hit{hit("a"), hit("b")}
+	out, ok := r.rerankHeadN(context.Background(), "q", hits, 2)
+	if ok {
+		t.Fatal("服务不可用时不该报“重排成功”")
+	}
+	if out[0].SessionID != "a" || out[1].SessionID != "b" {
+		t.Fatalf("失败要原顺序放行，得到 %v", out)
+	}
+	if n := RerankDegraded(); n != 1 {
+		t.Fatalf("降级次数应为 1，得到 %d", n)
+	}
+	ResetRerankDegraded()
+	if n := RerankDegraded(); n != 0 {
+		t.Fatalf("重新计数失败：%d", n)
 	}
 }
