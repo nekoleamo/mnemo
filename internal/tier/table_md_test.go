@@ -98,3 +98,39 @@ func TestEvidenceShape(t *testing.T) {
 		}
 	}
 }
+
+// TestDocRetiredTableUpToDate 文档里的退役清单 == tier.RetiredTable()（同能力表一样，手改必红）。
+//
+// 为什么这份也要锁：负结果是这个项目最贵的资产（每一条都花过一轮评测），
+// 而它以前只写在文档里，v11 之后再没人核对过。
+func TestDocRetiredTableUpToDate(t *testing.T) {
+	const doc = "../../docs/架构-档位边界.md"
+	raw, err := os.ReadFile(doc)
+	if err != nil {
+		t.Fatalf("读 %s：%v", doc, err)
+	}
+	s := string(raw)
+	const begin, end = "<!-- 退役表:begin -->", "<!-- 退役表:end -->"
+	i, j := strings.Index(s, begin), strings.Index(s, end)
+	if i < 0 || j < 0 || j < i {
+		t.Fatalf("%s 里找不到 %s / %s 标记", doc, begin, end)
+	}
+	got := strings.TrimSpace(s[i+len(begin) : j])
+	if want := strings.TrimSpace(RetiredTable()); got != want {
+		t.Fatalf("文档退役表与 tier.RetiredTable() 不一致（改完跑 `mnemo model ls --format md` 重新生成）\n文档：\n%s\n代码：\n%s", got, want)
+	}
+}
+
+// TestRetiredNotInRegistry 退役的通道不许回到能力表里（想让它们回来要重做实验，不是抄名字）。
+func TestRetiredNotInRegistry(t *testing.T) {
+	for _, r := range RetiredList() {
+		if r.Name == "" || r.Why == "" {
+			t.Fatalf("退役条目必须有名字与理由：%+v", r)
+		}
+		for _, c := range all {
+			if c.Key == r.Key || c.Name == r.Name {
+				t.Fatalf("退役的 %q 又出现在能力表里了（%s）", r.Name, c.Key)
+			}
+		}
+	}
+}

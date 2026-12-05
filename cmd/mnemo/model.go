@@ -71,6 +71,7 @@ func modelLsCmd(dbPath *string) *cobra.Command {
 					fill = f
 				}
 				fmt.Fprint(out, tier.MarkdownTableWith(fill))
+				fmt.Fprint(out, "\n"+tier.RetiredTable())
 				return nil
 			}
 			if format == "json" {

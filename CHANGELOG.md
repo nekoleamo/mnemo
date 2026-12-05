@@ -6,6 +6,9 @@
 ## 未发布
 
 ### 用户看得见的变化
+- **`mnemo model ls --format md` 末段多了「已退役的通道」表**：负结果是这个项目最贵的资产，
+  以前只写在文档里、v11 之后再没人核对过；现在搬进 `tier.RetiredCap` 生成，
+  文档与此比对（`TestDocRetiredTableUpToDate`），并有一条用例保证退役通道不会悄悄回到能力表。
 - **`mnemo note review --accepted --older-than 90d`：抽样复核"这个决定还成立吗"**（2026-12-04）。
   按"最久没动过"排序，每条带三个信号（多久没动 / 来源会话还在吗 / 引文核过没有），
   y=仍成立（不改库）、n=作废、s 跳过、q 退出；`--dry` 只列候选。默认行为（过 pending）不变。
