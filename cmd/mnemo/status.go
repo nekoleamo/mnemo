@@ -156,6 +156,11 @@ func initCmd() *cobra.Command {
 				_ = db.SetSyncOrigin(host)
 			}
 			fmt.Fprint(out, tierMatrix(db))
+			// 总开关（`MNEMO_CAP_<KEY>=0`）必须在这里看得见：关掉一条能力之后，
+			// "为什么这条通道不出现"最容易变成一次无头排查 —— 状态页是第一个该说话的地方。
+			if killed := killedCaps(); len(killed) > 0 {
+				fmt.Fprintf(out, "能力总开关：%s\n", strings.Join(killed, " · "))
+			}
 			if capUsable(db, "vector-embed") || embedURL != "" || embedModel != "" {
 				cfg := retrieve.ResolveEmbed(db)
 				kind := "本地"
@@ -240,6 +245,11 @@ func statusCmd() *cobra.Command {
 				dbPath, humanBytes(size), store.SchemaVersion, tierOf(db))
 			fmt.Fprintf(out, "会话 %d · 事件 %d · 笔记 %d · 外置大文本 %d\n",
 				counts.Sessions, counts.Events, counts.Notes, counts.Blobs)
+			// 总开关（MNEMO_CAP_<KEY>=0）必须在这一屏看得见：关掉一条能力之后，
+			// "为什么这条通道没出现"最容易变成无头排查 —— 状态页是第一个该说话的地方。
+			if killed := killedCaps(); len(killed) > 0 {
+				fmt.Fprintf(out, "能力总开关：%s\n", strings.Join(killed, " · "))
+			}
 			if len(srcs) == 0 {
 				fmt.Fprintln(out, "采集源：无（先 mnemo init）")
 				return nil
@@ -1083,6 +1093,19 @@ func checkDeepCacheHealth(out io.Writer, ok func(string, ...any), db *store.DB) 
 		return
 	}
 	ok("深挖缓存 %d 条 · 最近构建 %s（命中时 --deep 不再发模型请求）", n, agoText(lastAt))
+}
+
+// killedCaps 当前被 `MNEMO_CAP_<KEY>=0` 关掉的能力（key + 环境变量名）。
+//
+// 放在 status 与 doctor 都能用的位置：这一行是"我明明开了却没跑"的第一嫌疑。
+func killedCaps() []string {
+	var out []string
+	for _, c := range tier.All() {
+		if tier.Killed(c.Key) {
+			out = append(out, c.Key+"（"+tier.KillSwitchEnv(c.Key)+"=0）")
+		}
+	}
+	return out
 }
 
 // tierMatrix 打印"这个档位能用/不能用哪些能力"。

@@ -808,7 +808,7 @@ func (r *Recaller) synthHits(ctx context.Context, query, norm, bigram string) (m
 	// 三道门：① 只服务英文查询（中文查询吃英文词是纯噪声）；
 	// ② 精确标识符型查询不接（答案是逐字命中，英文关键词会抢名次）；
 	// ③ **pro 档不接** —— 向量路本身就是跨语言的，且比关键词强得多
-	//    （实测 pro 档：开英文关键词 33/50/58，关掉 44/52/54）。
+	//    （实测 pro 档：开英文关键词 33/50/58，关掉 44/52/54；口径见 bench-tuning §62）。
 	//    所以它是 base 档的跨语言兜底，不是 pro 的增强。
 	if !store.IsEnglishQuery(norm) || isIdentifierQuery(query) || tier.UsableIn(r.tier(), "vector-embed") {
 		wEn = 0

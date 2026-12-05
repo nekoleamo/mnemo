@@ -47,6 +47,7 @@ func modelCmd() *cobra.Command {
 
 func modelLsCmd(dbPath *string) *cobra.Command {
 	var format string
+	var fromBench bool
 	c := &cobra.Command{
 		Use:   "ls",
 		Short: "列出所有用模型的能力与配置",
@@ -61,7 +62,15 @@ func modelLsCmd(dbPath *string) *cobra.Command {
 			if format == "md" {
 				// 生成 markdown 能力表：docs/架构-档位边界.md 里那一块就是它，
 				// 手工抄过一次已经错账（9 缺 3 多），所以现在只认生成结果。
-				fmt.Fprint(out, tier.MarkdownTable())
+				var fill func(string) *tier.Evidence
+				if fromBench {
+					f, err := benchEvidence(db)
+					if err != nil {
+						return err
+					}
+					fill = f
+				}
+				fmt.Fprint(out, tier.MarkdownTableWith(fill))
 				return nil
 			}
 			if format == "json" {
@@ -142,6 +151,7 @@ func modelLsCmd(dbPath *string) *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&format, "format", "text", "输出格式：text|json|md（md = 能力表 markdown，文档里那块就是它）")
+	c.Flags().BoolVar(&fromBench, "from-bench", false, "（md/json）实测列改用本机 bench_results 里的最新成绩（而不是档案里的 Evidence）")
 	return c
 }
 
