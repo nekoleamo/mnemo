@@ -57,6 +57,10 @@ jobs:
           for f in scripts/*.sh; do bash -n "$f"; done
           sh -n scripts/install.sh            # POSIX sh：用户侧可能是 dash/busybox
           sh scripts/install.sh --help >/dev/null
+          # 外部基准适配器只校验可编译 + --help 能跑：数据集（280 MB）不在仓库里，跑不了真评测。
+          # run-eval-ext.sh 缺数据时会 exit 2，所以不能直接当 CI 步骤。
+          python3 -m py_compile scripts/eval-ext.py
+          bash scripts/run-eval-ext.sh --help >/dev/null
 
       - name: 安装脚本（Windows 侧语法）
         if: runner.os == 'Linux'

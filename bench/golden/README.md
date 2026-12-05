@@ -78,3 +78,16 @@ python3 bench/golden/verify_golden.py --help
 - `miss` 题是这套集的核心：写一条"题目字面能匹配但结论已被取代"的题，看它会不会冒出来。
   一个只会"多召回"的系统在这里会全线失败。
 - 与其它集一样**不入库**（含真实会话原文）：自己造一份，`--set` 指过去。
+
+**固定集由库现状生成（`bench memory-gen`）**：
+
+```bash
+./bin/mnemo bench memory-gen --db ./mnemo.db --out bench/golden/memory-40.jsonl
+./bin/mnemo bench memory --db ./mnemo.db --set bench/golden/memory-40.jsonl   # 周任务里已接
+```
+
+- 来源：`hit` ← `accepted`（优先“有引文且核验过”的，题面用引文原话）、`miss` ← `rejected`/`superseded`、
+  `issue` ← `note verify` 当前真能挑出的 `orphan`/`stale-path`（挑不出就是 0 条，会告警）。
+- **抽样是确定性的**（按 id 等距，不用随机数）：同一份库跑两遍逐字节一致 —— 这是它能当基线的前提。
+- **不要每轮重造**：重造 = 换题 = 基线作废（分母变了，掉一条分不清是代码改了还是抽样抖了）。
+  真要换题时手动跑一次，并跟旧集并排看一轮差量。

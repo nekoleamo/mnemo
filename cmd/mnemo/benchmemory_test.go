@@ -105,3 +105,69 @@ func TestBenchMemoryRejectsBadSet(t *testing.T) {
 		t.Fatal("坏 JSON 应报错")
 	}
 }
+
+// TestBenchMemoryGenDeterministic 造题器必须**可复现**：同一份库跑两遍，题集逐字节一致。
+//
+// 为什么这条是它的立身之本：它存在的唯一理由是"下次能比"。用随机抽样的话，两次跑出来的
+// 分母不同，掉一条分不清是代码改了还是抽样抖了（外部集 LME cat1 就吃过这个亏：n=60 时 @1=17、
+// n=282 时 77，同一份代码）。
+func TestBenchMemoryGenDeterministic(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		if _, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision",
+			Text: "第 " + itoa(int64(i)) + " 条结论：构建一律走 sandbox-run.sh，不要直跑宿主"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bad, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision",
+		Text: "已被推翻的结论：构建直接跑宿主没问题"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpdateNote(bad, store.NotePatch{State: "rejected"}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
+	for _, out := range []string{a, b} {
+		if o, err := runCLI(t, "bench", "memory-gen", "--db", dbPath, "--out", out, "--hit", "3", "--miss", "1"); err != nil {
+			t.Fatalf("memory-gen: %v\n%s", err, o)
+		}
+	}
+	ca, err := os.ReadFile(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, err := os.ReadFile(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ca) != string(cb) {
+		t.Fatalf("两次输出不一致（抽样不是确定性的）：\n%s\n---\n%s", ca, cb)
+	}
+	// 三类题都要有：hit 从 accepted 来、miss 从 rejected 来
+	var hit, miss int
+	for _, line := range strings.Split(strings.TrimSpace(string(ca)), "\n") {
+		var mc struct {
+			Expect string `json:"expect"`
+		}
+		if err := json.Unmarshal([]byte(line), &mc); err != nil {
+			t.Fatalf("题集行不是合法 JSON：%v（%s）", err, line)
+		}
+		switch mc.Expect {
+		case "hit":
+			hit++
+		case "miss":
+			miss++
+		}
+	}
+	if hit != 3 || miss != 1 {
+		t.Fatalf("抽到的条数不对：hit=%d miss=%d\n%s", hit, miss, ca)
+	}
+}

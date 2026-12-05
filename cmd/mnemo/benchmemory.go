@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -37,6 +38,179 @@ type memCase struct {
 	NoteID int64  `json:"note_id,omitempty"`
 	Code   string `json:"code,omitempty"` // orphan | stale-path | quote-mismatch | unverified
 	Why    string `json:"why,omitempty"`
+}
+
+// benchMemoryGenCmd 从库现状造一份**固定**的记忆层判据集（`bench/golden/memory-40.jsonl`）。
+//
+// 为什么必须有（2026-12-05）：`bench memory` 的三层判据（该召回 / 歧视 / 孤儿率）一直是对的，
+// 但题集是手工现造的 —— 改完孤儿权重、age 权重、引文默认值，没有人能说清“跟上次比动没动”。
+// 这里只做一件事：把“现在库里长什么样”定成一份可重跑的题集。
+//
+// 抽样规则全部**确定性**（不用随机数）：按 id 等距取，同一份库跑两遍输出逐字节一致。
+// 三类来源与它们的自洽性：
+//
+//	hit   ← state=accepted（优先带引文且核验过的）：q 用引文原话，没有就用正文
+//	miss  ← state=rejected/superseded：q 用正文。“已经被人否掉的结论”是最干净的歧视力样本
+//	issue ← `note verify` 现在真的挑得出来的 orphan / stale-path（挑不出来就 0 条，并告警）
+//
+// 题集不入库（含真实结论原文），与 `bench needles` 同一约定：写 bench/golden/ 下被 .gitignore 盖住。
+func benchMemoryGenCmd() *cobra.Command {
+	var dbPath, outPath string
+	var hitN, missN int
+	var maxQuote int
+	c := &cobra.Command{
+		Use:   "memory-gen --out bench/golden/memory-40.jsonl",
+		Short: "从库现状造一份固定的记忆层判据集（accepted→hit / rejected→miss / verify→issue）",
+		Long: `按当前库造题，供之后跑 ` + "`bench memory`" + ` 做回归：
+
+  hit   从 accepted 抽（优先“有引文且核验过”的，q 用引文原话）
+  miss  从 rejected / superseded 抽（q 用正文）
+  issue 从 ` + "`note verify`" + ` 现在挑得出来的 orphan / stale-path 抽
+
+抽样是确定性的（按 id 等距），同一份库跑两遍结果一致 —— 这是它能当基线的前提。
+题集含真实结论原文，只写本机（bench/golden/ 已被 .gitignore 盖住）。`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.TrimSpace(outPath) == "" {
+				return fmt.Errorf("还需要 --out <题集.jsonl>")
+			}
+			db, err := openDBReadOnly(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+
+			// 一条题的最小长度：太短的结论（“用 X”这类）几乎任何查询都能撞上，进题集只会稀释判据。
+			const minRunes = 12
+			take := func(list []memGenItem, n int) []memGenItem {
+				var ok []memGenItem
+				for _, it := range list {
+					if utf8.RuneCountInString(it.q) >= minRunes {
+						ok = append(ok, it)
+					}
+				}
+				if n <= 0 || len(ok) <= n {
+					return ok
+				}
+				// 等距抽样：不用随机数，题集才可复现（也保证跨项目/跨时间都有样本）
+				out := make([]memGenItem, 0, n)
+				step := float64(len(ok)) / float64(n)
+				for i := 0; i < n; i++ {
+					out = append(out, ok[int(float64(i)*step)])
+				}
+				return out
+			}
+			trunc := func(s string) string {
+				s = strings.Join(strings.Fields(s), " ")
+				if maxQuote > 0 {
+					if r := []rune(s); len(r) > maxQuote {
+						s = string(r[:maxQuote])
+					}
+				}
+				return s
+			}
+
+			// hit：优先核验过且带引文的（那类题面是“原话”，最接近真实提问）
+			accepted, err := db.ListNotes("", "", "accepted", 5000)
+			if err != nil {
+				return err
+			}
+			var verified, plain []memGenItem
+			for _, n := range accepted {
+				if n.SourceForeign {
+					continue // 来源在对端机器：本机召回它靠结论正文，与“会话被忘掉”混在一道题里分不开
+				}
+				q := n.Quote
+				verifiedQ := n.Quote != "" && n.VerifiedAt > 0
+				if q == "" {
+					q = n.Text
+				}
+				it := memGenItem{q: trunc(q), ref: fmt.Sprintf("note:%d", n.ID),
+					why: fmt.Sprintf("accepted/%s · 核验=%v", n.Kind, n.VerifiedAt > 0)}
+				if verifiedQ {
+					verified = append(verified, it)
+				} else {
+					plain = append(plain, it)
+				}
+			}
+			hitPick := take(append(verified, plain...), hitN)
+
+			// miss：“已经被人否掉/被取代”的结论 —— 它们还在库里，所以是真实的歧视力样本
+			var neg []memGenItem
+			for _, st := range []string{"rejected", "superseded"} {
+				list, err := db.ListNotes("", "", st, 5000)
+				if err != nil {
+					return err
+				}
+				for _, n := range list {
+					neg = append(neg, memGenItem{q: trunc(n.Text), ref: fmt.Sprintf("note:%d", n.ID),
+						why: "结论状态 " + st})
+				}
+			}
+			missPick := take(neg, missN)
+
+			// issue：只收 verify 现在真的挑得出的两类硬告警
+			audit, err := db.AuditNotes(5000, mustGetwd())
+			if err != nil {
+				return err
+			}
+			var issuePick []memCase
+			for _, it := range audit {
+				if !it.Hard() {
+					continue
+				}
+				issuePick = append(issuePick, memCase{Expect: "issue", NoteID: it.NoteID, Code: it.Code,
+					Why: oneLine(it.Text, 60)})
+			}
+
+			var b strings.Builder
+			for _, it := range hitPick {
+				b.WriteString(mustJSON(memCase{Expect: "hit", Q: it.q, Ref: it.ref, Why: it.why}) + "\n")
+			}
+			for _, it := range missPick {
+				b.WriteString(mustJSON(memCase{Expect: "miss", Q: it.q, Ref: it.ref, Why: it.why}) + "\n")
+			}
+			for _, mc := range issuePick {
+				b.WriteString(mustJSON(mc) + "\n")
+			}
+			if len(hitPick)+len(missPick)+len(issuePick) == 0 {
+				return fmt.Errorf("造不出题：库里 accepted/rejected 都太短或为空？先攒点结论")
+			}
+			if err := os.WriteFile(outPath, []byte(b.String()), 0o644); err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "写好了 %s：hit %d / miss %d / issue %d（等距抽样，可重复）\n",
+				outPath, len(hitPick), len(missPick), len(issuePick))
+			if len(issuePick) == 0 {
+				fmt.Fprintln(out, "  ⚠ verify 现在挑不出 orphan/stale-path → issue 段是空的，detect 指标这一轮量不到")
+			}
+			if len(missPick) == 0 {
+				fmt.Fprintln(out, "  ⚠ 库里没有 rejected/superseded 结论 → 歧视指标这一轮量不到")
+			}
+			fmt.Fprintf(out, "跑它：mnemo bench memory --db %s --set %s\n", defaultDB(), outPath)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().StringVar(&outPath, "out", "", "输出题集 JSONL（建议 bench/golden/memory-40.jsonl）")
+	c.Flags().IntVar(&hitN, "hit", 24, "hit 题条数上限")
+	c.Flags().IntVar(&missN, "miss", 12, "miss 题条数上限")
+	c.Flags().IntVar(&maxQuote, "max-quote", 200, "题面最长 rune 数（0 = 不截）")
+	return c
+}
+
+// memGenItem 抽样中间态（题面 + ref + 来源说明）。
+type memGenItem struct {
+	q, ref, why string
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
 }
 
 func benchMemoryCmd() *cobra.Command {
