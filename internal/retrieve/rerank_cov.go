@@ -127,6 +127,18 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	if len(cov) == 0 {
 		return hits, nil
 	}
+	// 第一名覆盖闸（`MNEMO_COV_RERANK_TOP1_MAX_COV`，默认 0 = 不设闸）：**只有当第一名自己
+	// 覆盖不够**时才重排。
+	//
+	// 为什么这道闸比"头部最大覆盖"更准（2026-12-05）：en-80 是"英文关键词 × 中文会话"，
+	// 被关键词命中的第一名覆盖率通常已经不低（词就在它里面），此时按覆盖重排等于拿
+	// "谁重复得更多"当相关度 —— 实测 hit@1 43→38。而 LoCoMo cat1 的第一名多半是向量挑的、
+	// 只沾到问句的一部分词，覆盖低，正是该重排的地带。
+	if tc := envFloat("MNEMO_COV_RERANK_TOP1_MAX_COV", 0); tc > 0 {
+		if cov[hits[0].SessionID] >= tc {
+			return hits, nil
+		}
+	}
 	// 覆盖信号闸（`MNEMO_COV_RERANK_MIN_COV`，默认 0 = 不设闸）：头部最大覆盖都低到
 	// 没有区分度时不重排。用来区分"真的读过问句里的词"（LoCoMo cat1，英文问英文料）与
 	// "词根本没出现在语料里、全靠语义/合成问连上"（en-80：英文关键词 × 中文会话）——

@@ -103,3 +103,18 @@ func TestCovRerankNewGatesDefaultOff(t *testing.T) {
 		}
 	}
 }
+
+// 准入闸（`MNEMO_COV_RERANK_TOP1_MAX_COV`）：第一名自己的覆盖已经够高就不重排。
+//
+// 依据（2026-12-05 实测，整集见 docs/评测报告 §7.2）：en-80（英文关键词 × 中文会话）的第一名
+// 覆盖本来就高，按覆盖重排等于拿"谁重复得多"当相关度 → hit@1 43→38；LoCoMo cat1（英文问英文料）
+// 的第一名多是向量挑的、只沾部分问句 → 该重排。这道闸把两边分开：cat1 77→90（+13），
+// 本地七套 × 两档 + 四组注入一位不动。
+//
+// 单测只钉"默认 0 = 不设闸"这一条：闸门行为依赖真实语料覆盖度，用整集量，
+// 在 fixture 里造覆盖率意义不大（会测到我自己造的分布）。
+func TestCovRerankTop1GateDefaultOff(t *testing.T) {
+	if got := envFloat("MNEMO_COV_RERANK_TOP1_MAX_COV", 0); got != 0 {
+		t.Fatalf("默认应为 0（不设闸），实际 %v", got)
+	}
+}
