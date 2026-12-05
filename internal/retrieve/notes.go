@@ -118,6 +118,20 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 		w *= identPenalty
 	}
 	minCos := envFloat("MNEMO_NOTE_MIN", noteMinCosine)
+	// 结论年龄（A2 age 变体，默认 0 = 关）：让"很久没动过的结论"退一步。
+	//
+	// 与 orphan 降权是**两个独立信号**：孤儿是"源头没了"（确定性的坏），年龄是"没人再确认过"
+	// （不确定性的弱信号）。为什么用 updatedAt 而不是 createdAt：改写/复核会刷 updatedAt，
+	// 而"改写本身就是一次复核"（`note review` 的 y 不改库，改写才刷新） —— 拿 created_at 会把
+	// 一条刚用 `note edit` 确认过的老结论当成过期。
+	//
+	// 引脚（pinned）不降：置顶是人明确说过"这条比年龄重要"。
+	ageW := envFloat("MNEMO_NOTE_AGE_W", 0)
+	ageHalfDays := envFloat("MNEMO_NOTE_AGE_HALF", 180)
+	if ageHalfDays <= 0 {
+		ageHalfDays = 180
+	}
+	nowMS := store.NowMS()
 	// 先算全候选的分数（**不过滤**）：关系通道要拿“过了 FTS 但没过 minCos”的那些当源，
 	// 否则“源在候选里但分数很低”的场景全都被过滤掉了（那正是关系该救的一类）。
 	raw := make(map[int64]float64, len(notes))
@@ -136,6 +150,13 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 		}
 		if n.State == "provisional" {
 			score *= noteProvisionalW
+		}
+		if ageW > 0 && ageW <= 1 && !n.Pinned && n.UpdatedAt > 0 {
+			ageDays := float64(nowMS-n.UpdatedAt) / 86400000
+			if ageDays > 0 {
+				fresh := math.Pow(0.5, ageDays/ageHalfDays) // 半衰期：过 ageHalfDays 天剩一半
+				score *= (1 - ageW) + ageW*fresh
+			}
 		}
 		if project != "" && !proj.Same(n.Project, project) && n.Project != "*" && off != 1 {
 			score *= off

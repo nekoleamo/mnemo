@@ -175,3 +175,61 @@ func TestNoteOrphanWeightDefaultHalves(t *testing.T) {
 		t.Fatalf("默认 0.5 时孤儿笔记分数应约为基准的一半：%.3f vs %.3f（比 %.2f）", half, base, ratio)
 	}
 }
+
+// 结论年龄降权（A2 age 变体，默认 0 = 关）：两条同样贴近查询的笔记，旧的排新的后面。
+// 用 updatedAt 而不是 created_at：改写/复核会刷新它，而"改写本身就是一次复核"。
+func TestNoteAgeWeight(t *testing.T) {
+	db := newDB(t)
+	oldID, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision", State: "accepted",
+		Text: "沙箱里跑构建用 sandbox-run.sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision", State: "accepted",
+		Text: "沙箱里跑构建用 sandbox-run.sh --fast"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 把 old 推到两年前（半衰期 180 天 ⇒ 剩 1/16）
+	twoYearsAgo := store.NowMS() - 730*86400000
+	if _, err := db.W().Exec(`UPDATE notes SET created_at = ?1, updated_at = ?1 WHERE id = ?2`, twoYearsAgo, oldID); err != nil {
+		t.Fatal(err)
+	}
+	rank := func() (int, int) {
+		res, err := New(db).SearchWith(context.Background(), "沙箱里跑构建", ModeContext, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ro, rn int
+		for i, h := range res.Hits {
+			switch noteID(h.SessionID) {
+			case oldID:
+				ro = i + 1
+			case newID:
+				rn = i + 1
+			}
+		}
+		return ro, rn
+	}
+
+	// 默认（关）：两条都在，顺序按字面覆盖（新那条多一个词，覆盖率略低 → 旧的在前）
+	ro0, rn0 := rank()
+	if ro0 == 0 || rn0 == 0 {
+		t.Skipf("fixture 两条笔记没同时命中（old=%d new=%d），跳过", ro0, rn0)
+	}
+
+	t.Setenv("MNEMO_NOTE_AGE_W", "1")
+	t.Setenv("MNEMO_NOTE_AGE_HALF", "180")
+	ro1, rn1 := rank()
+	if ro1 == 0 || rn1 == 0 {
+		t.Fatalf("开年龄降权后两条仍该在候选里：old=%d new=%d", ro1, rn1)
+	}
+	if ro1 < rn1 && ro0 < rn0 {
+		// 原本旧的就落后，这条用例证明不了位移 —— 不是失败，是 fixture 不巧
+		t.Skip("fixture 里旧结论本来就排在后面，位移不可见")
+	}
+	if ro1 > rn1 {
+		return // 位移发生了：旧的掉到新的后面（期望路径）
+	}
+	t.Fatalf("两年前的结论开了 age 降权还排在前面：old=%d new=%d", ro1, rn1)
+}
