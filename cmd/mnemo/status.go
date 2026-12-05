@@ -300,6 +300,12 @@ func doctorCmd() *cobra.Command {
 // 而那必须与 `mnemo doctor` 是**同一批判断** —— 界面另写一套判断，就会出现
 // "终端说没问题、界面说有问题"（方案 §一 明令禁止的反模式）。
 // 输出只有一种形态：一行一条带 ⚠/✓/· 标记的文本，结构化视图由 lineCollect 分类得到。
+// truncatedLoudRatio 长事件截断占比超过它才 warn（默认 30%）。
+//
+// 0.5% 曾经是阈值，而真库长期 14% —— 结果是这条提醒永远亮着，等于把体检变成"看一眼就关掉"。
+// 30% 的含义是"像换了一批语料"，那时值得看的是索引口径，而不是又跑一遍已知负收益的补尾巴。
+const truncatedLoudRatio = 0.30
+
 func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, derivedStaleHours int, derivedGap float64) int {
 	var problems int
 	warn := func(format string, a ...any) {
@@ -377,14 +383,20 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 		ok("%d 事件 / %d 会话 / %s", counts.Events, counts.Sessions, humanBytes(size))
 	}
 	// 2.5 长事件截断：尾巴被剥离到 event_blobs，FTS 只看得到前缀。
-	// 只在占比显著时提醒 —— 精确串/命令类查询要的常常正是尾部那行结论或报错。
+	//
+	// 这条**不是待修的问题，是已量过的取舍**（2026-12-01）：`db refill-inline` 把尾巴补进 FTS
+	// 是负收益（needles hit@1 −3、multi-pages R@8 −0.02、库 +21%）。所以默认只报事实（info），
+	// 不拿它当"体检不通过"—— 否则 `mnemo doctor` 永远非零退出，真正的新问题混在常驻噪声里。
+	// 只有占比大到"像换了一批语料"（默认 30%）才 warn：那时该看的是索引口径还合不合适，
+	// 而不是又跑一遍 refill-inline。
 	if counts.Events > 0 {
 		if n, err := db.TruncatedEvents(0); err == nil && n > 0 {
 			ratio := float64(n) / float64(counts.Events)
-			if ratio >= 0.005 {
-				warn("%d 条事件正文卡在 2048 字节（%.1f%%）：尾部没进 FTS。**别急着重索引** —— `mnemo db refill-inline` 实测是负的（needles hit@1 −3、multi-pages R@8 −0.02、库 +21%%），参见 bench-tuning §131", n, ratio*100)
-			} else {
-				ok("长事件截断 %d 条（%.2f%%）", n, ratio*100)
+			switch {
+			case ratio >= truncatedLoudRatio:
+				warn("%d 条事件正文卡在 2048 字节（%.0f%%）：占比已超阈值 —— 先别跑 refill-inline（实测负收益，bench-tuning §131），看是不是换了批语料、该调 `index --inline-max`", n, ratio*100)
+			default:
+				fmt.Fprintf(w, "· 长事件截断 %d 条（%.1f%%）：尾巴不进 FTS 是**已量过的取舍**，不是待修项（refill-inline 负收益，bench-tuning §131）\n", n, ratio*100)
 			}
 		}
 	}

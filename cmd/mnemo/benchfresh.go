@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nekoleamo/mnemo/internal/store"
@@ -35,6 +37,8 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 			warn("评测成绩可能过期：%s —— %s", score, note)
 		case "age":
 			warn("评测成绩过期：%s —— %s", score, note)
+		case "retired":
+			fmt.Fprintf(out, "· 评测成绩：%s —— %s\n", score, note)
 		default:
 			ok("评测成绩：%s（%s）", score, note)
 		}
@@ -51,6 +55,13 @@ type benchScore struct {
 	Tot        store.BenchResult `json:"total"`
 	CreatedAt  int64             `json:"created_at"`
 	SessionsAt int               `json:"sessions_at"`
+	// Retired 这套集已经退出评测口径（不在同目录的 eval-sets.txt 白名单里）。
+	//
+	// 为什么要这一位（2026-12-05）：成绩行留在 bench_results 里，而"哪几套集算数"的知识
+	// 只写在 bench/golden/eval-sets.txt —— 两处一失联，体检就天天拿一套已停用集的旧分数报警
+	// （queries-v2：30 条里 27 条真值不唯一，2026-11-29 起退出分母）。历史成绩不删（趋势要它），
+	// 只是不再参与"过期与否"的判定。
+	Retired bool `json:"retired,omitempty"`
 }
 
 // Name 显示名：needles-950.jsonl[pro]（集合名取 basename，现场跑临时集也能看懂）。
@@ -88,6 +99,10 @@ func (b benchScore) Line() string {
 // 两个阈值都由调用方给（doctor 的 derivedGap / derivedStaleHours），
 // 这样界面和体检用的是同一套数字，不用在两处各写一遍。
 func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now int64) (string, string) {
+	if b.Retired {
+		// 已停用的集不谈过期：它的分数本来就不参与分母，报警只会让人天天去关体检。
+		return "retired", "已停用（不在 eval-sets.txt 白名单里），成绩只作历史参考"
+	}
 	age := time.Duration(now-b.CreatedAt) * time.Millisecond
 	if total > 0 && b.SessionsAt > 0 {
 		pct := float64(total-b.SessionsAt) / float64(b.SessionsAt) * 100
@@ -130,6 +145,15 @@ func benchScores(db *store.DB) ([]benchScore, error) {
 		}
 		if r.SessionsAt > 0 {
 			b.SessionsAt = r.SessionsAt
+		}
+	}
+	// 标出"已停用"的集：白名单在 set_path 同目录（不依赖 cwd，doctor 与 /trend 走同一处）
+	if len(out) > 0 {
+		manifest, known := evalManifestSets(filepath.Dir(out[0].Tot.Set))
+		if known {
+			for i := range out {
+				out[i].Retired = !manifest[setBaseName(out[i].Tot.Set)]
+			}
 		}
 	}
 	// 没有"合计"行的组（写库时被打断）不显示：一个没有合计的成绩只会让人误读
@@ -303,4 +327,30 @@ func dbSizeCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB) {
 				st.Rows, float64(st.Bytes)/(1<<20), share*100, float64(st.OldBytes)/(1<<20))
 		}
 	}
+}
+
+// evalManifestSets 读评测集目录里的 eval-sets.txt 白名单（一行一个集名，`#` 注释）。
+//
+// known=false 表示没有清单：这时**不能**把"没有清单"当成"全都停用"，退回现行为
+// （别人克隆下来常常没有这个文件，见 sweepSets 的同一条理由）。
+func evalManifestSets(dir string) (sets map[string]bool, known bool) {
+	data, err := os.ReadFile(filepath.Join(dir, "eval-sets.txt"))
+	if err != nil {
+		return nil, false
+	}
+	sets = map[string]bool{}
+	for _, line := range strings.Split(string(data), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" || strings.HasPrefix(name, "#") {
+			continue
+		}
+		sets[setBaseName(name)] = true
+	}
+	return sets, true
+}
+
+// setBaseName 归一成"不带目录、不带 .jsonl"的集名：清单里写 `needles-950`，
+// 库里存的是绝对路径 `…/bench/golden/needles-950.jsonl`，两边要能对上。
+func setBaseName(p string) string {
+	return strings.TrimSuffix(filepath.Base(p), ".jsonl")
 }

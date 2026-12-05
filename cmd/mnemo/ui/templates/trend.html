@@ -36,7 +36,7 @@
     <td class="muted">{{printf "%.3f" .MRR}}</td>
     <td class="muted nw">{{.P50MS}}/{{.P95MS}} ms</td>
     <td class="muted nw">{{.When}}<br>{{.SessionsAt}} 会话</td>
-    <td>{{if eq .Level "gap"}}<span class="warn">语料已变</span>{{else if eq .Level "age"}}<span class="warn">太旧</span>{{else}}<span class="muted">可用</span>{{end}}
+    <td>{{if eq .Level "gap"}}<span class="warn">语料已变</span>{{else if eq .Level "age"}}<span class="warn">太旧</span>{{else if eq .Level "retired"}}<span class="muted">已停用</span>{{else}}<span class="muted">可用</span>{{end}}
       <br><span class="muted">{{.Note}}</span></td>
   </tr>
   {{end}}
