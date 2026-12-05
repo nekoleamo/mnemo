@@ -309,9 +309,13 @@ func (d *DB) RecheckQuotes(limit int) (int, []int64, error) {
 	if limit <= 0 {
 		limit = 200
 	}
+	// accepted 与 provisional 都要核：provisional 也以半权重参与召回，引文对不上同样是隐患。
 	notes, err := d.ListNotes("", "", "accepted", limit)
 	if err != nil {
 		return 0, nil, err
+	}
+	if prov, perr := d.ListNotes("", "", "provisional", limit); perr == nil {
+		notes = append(notes, prov...)
 	}
 	var okIDs []int64
 	for _, n := range notes {

@@ -1,0 +1,100 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/spf13/cobra"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// noteQuoteCmd 给"有来源会话但没引文"的老结论找回来源原话（默认只建议，不写库）。
+//
+// 为什么需要（2026-12-04）：库里 339 条 accepted 结论属于这一类 —— 多是 v18 之前
+// `note propose` 抽出来的，正文本来就是从某条事件摘的，只是当时没存原话。对它们来说
+// "引文"不是要人重新判断的东西，而是**库里已经有的那段原文**：拿正文与会话事件做
+// bigram 覆盖率，337/339 能找回覆盖 ≥0.9 的那条。
+//
+// 纪律：覆盖率不够（默认 0.7）就不给 —— 硬凑一句"看起来相关"的原话比没有引文更坏：
+// 核验会通过，但核的是错的证据。
+func noteQuoteCmd() *cobra.Command {
+	var dbPath string
+	var limit int
+	var minCov float64
+	var apply, jsonOut bool
+	c := &cobra.Command{
+		Use:   "quote [--apply] [--min 0.7]",
+		Short: "给没有引文的结论找回来源原话（默认只建议；--apply 才写库）",
+		Long: `在来源会话的事件的里找与正文最贴近的那条，把它的一段原文记成引文。
+
+  mnemo note quote                  # 只看建议（列出覆盖率与引文片段）
+  mnemo note quote --min 0.9        # 更严：只给几乎逐字摘来的
+  mnemo note quote --apply          # 写回 quote（不改正文、不改状态）
+  mnemo note verify --recheck       # 写完再核验，通过的标成"已核验"
+
+为什么可以自动：这批结论大多是 v18 之前从会话里抽出来的，正文就摘自那条事件 ——
+引文不是新判断，只是把"当初从哪句话来的"记回去。覆盖率低于 --min 的一律不给。`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			sugs, err := db.SuggestQuotes(limit, minCov)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if jsonOut {
+				if sugs == nil {
+					sugs = []store.QuoteSuggestion{}
+				}
+				return json.NewEncoder(out).Encode(sugs)
+			}
+			var keep []store.QuoteSuggestion
+			for _, s := range sugs {
+				if s.Coverage >= minCov {
+					keep = append(keep, s)
+				}
+			}
+			if len(keep) == 0 {
+				fmt.Fprintf(out, "没有可补引文的结论（扫了 %d 条候选，覆盖率下限 %.2f）\n", len(sugs), minCov)
+				return nil
+			}
+			fmt.Fprintf(out, "可补引文 %d 条（扫了 %d 条无引文的结论，下限 %.2f）：\n\n", len(keep), len(sugs), minCov)
+			for i, s := range keep {
+				if i >= 30 {
+					fmt.Fprintf(out, "  …还有 %d 条（加 --limit 或看上一次输出的前几条）\n", len(keep)-30)
+					break
+				}
+				fmt.Fprintf(out, "  #%d 覆盖 %.2f · %s\n", s.NoteID, s.Coverage, oneLine(s.NoteText, 70))
+				fmt.Fprintf(out, "      引文：%s\n", oneLine(s.Quote, 110))
+			}
+			if !apply {
+				fmt.Fprintln(out, "\n（只建议，未写库；确认后加 --apply，再跑 `mnemo note verify --recheck`）")
+				return nil
+			}
+			var n int
+			for _, s := range keep {
+				q := s.Quote
+				ok, err := db.UpdateNote(s.NoteID, store.NotePatch{Quote: &q})
+				if err != nil {
+					return err
+				}
+				if ok {
+					n++
+				}
+			}
+			fmt.Fprintf(out, "\n已写回 %d 条引文（正文与状态没动）；接着跑 `mnemo note verify --recheck`\n", n)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().IntVar(&limit, "limit", 500, "最多扫多少条无引文的结论")
+	c.Flags().Float64Var(&minCov, "min", 0.7, "正文 bigram 覆盖率下限（不够就不给引文）")
+	c.Flags().BoolVar(&apply, "apply", false, "真的写回 quote（默认只建议）")
+	c.Flags().BoolVar(&jsonOut, "json", false, "JSON 输出")
+	return c
+}

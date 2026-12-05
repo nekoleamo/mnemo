@@ -29,7 +29,7 @@ func noteCmd() *cobra.Command {
 	c.AddCommand(noteAddCmd(), noteLsCmd(), noteRmCmd(), noteEditCmd(), noteReindexCmd(), noteImportCmd(),
 		noteProposeCmd(), noteAcceptCmd(), noteRejectCmd(), noteReviewCmd(), noteRefineCmd(), noteRepoCmd(),
 		noteLinksCmd(), noteDedupeCmd(), noteStateCmd(), noteRelCmd(), noteRelsCmd(),
-		noteVerifyCmd(), noteSupersedeCmd(), noteConflictsCmd())
+		noteVerifyCmd(), noteSupersedeCmd(), noteConflictsCmd(), noteQuoteCmd())
 	return c
 }
 

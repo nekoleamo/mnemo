@@ -511,11 +511,23 @@ const NoteQuoteMaxRunes = 200
 // 为什么要折成一行：核验是按"逐字出现在来源事件里"做的，而来源事件里换行/缩进千奇百怪。
 // 统一把两边的空白压成单空格再比（见 store.QuoteInText），比"存原文再比原文"稳得多。
 func QuoteTrim(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
+	s = quoteFold(s)
 	if r := []rune(s); len(r) > NoteQuoteMaxRunes {
 		s = string(r[:NoteQuoteMaxRunes])
 	}
 	return s
+}
+
+// quoteFold 只做"折空白 + 剔除非法 UTF-8"，**不截断**。
+//
+// 为什么必须与截断分开（2026-12-04 实测踩的坑）：`QuoteInText` 曾经两边都过 `QuoteTrim`，
+// 于是**事件原文也被截到 200 字**——落在事件第 200 字之后的引文永远匹配不上。
+// 真库上表现为"337 条补了引文、只有 14 条核验通过"，且失败的那些看起来完全正常。
+//
+// 非法 UTF-8 也要剔：`events.text` 有 2KB 内联上限，是按字节截的，尾部可能劈开一个多字节字符。
+func quoteFold(s string) string {
+	s = strings.ToValidUTF8(s, "")
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // QuoteInText 引文是否逐字出现在文本里（两边都先压空白）。
@@ -523,11 +535,12 @@ func QuoteTrim(s string) string {
 // 为什么不用 SQL LIKE：事件文本里可能有 % / _，要转义；而且这里要的是"同一套规整"，
 // 一个函数两处用（写路径与核验路径）比两边各写一遍可靠。
 func QuoteInText(quote, text string) bool {
-	q := QuoteTrim(quote)
+	q := quoteFold(quote)
 	if q == "" {
 		return false
 	}
-	return strings.Contains(QuoteTrim(text), q)
+	// 文本侧**不截断**：引文可以落在事件原文的任何位置
+	return strings.Contains(quoteFold(text), q)
 }
 
 // NoteQuoteCheck 在来源会话的事件里找引文，返回 (命中, 事件 id)。
