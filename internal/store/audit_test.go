@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -169,5 +170,87 @@ func TestMarkPagesStaleBySession(t *testing.T) {
 	}
 	if n, _ := db.MarkPagesStaleBySession(""); n != 0 {
 		t.Fatalf("空会话 id 应短路：%d", n)
+	}
+}
+
+// 引文核验（v18）：错误记忆里最难发现的一类是"把来源里的意思抽歪了"，
+// 只有"结论 vs 原话"的逐字比对能自动抓到。
+
+func quoteFixture(t *testing.T) (*DB, string) {
+	t.Helper()
+	db := declTestDB(t)
+	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','/tmp')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES ('s1','pi','pi','/tmp/p',1,'t',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]EventRow{
+		{SessionID: "s1", TurnIdx: 1, TS: 1, Role: "assistant", Kind: "turn",
+			Text: "决定：构建一律走 tools/sandbox.sh，\n别直跑宿主"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return db, "s1"
+}
+
+func TestQuoteTrimAndMatch(t *testing.T) {
+	// 折空白 + 截断
+	if got := QuoteTrim("  决定：  构建\n一律走  "); got != "决定： 构建 一律走" {
+		t.Fatalf("空白没折成单空格：%q", got)
+	}
+	long := strings.Repeat("字", NoteQuoteMaxRunes+10)
+	if n := len([]rune(QuoteTrim(long))); n != NoteQuoteMaxRunes {
+		t.Fatalf("引文没截到 %d：%d", NoteQuoteMaxRunes, n)
+	}
+	// 逐字命中（换行/多空格不影响）
+	if !QuoteInText("构建一律走 tools/sandbox.sh， 别直跑宿主", "决定：构建一律走 tools/sandbox.sh，\n别直跑宿主") {
+		t.Fatal("折空白后应判定命中")
+	}
+	if QuoteInText("", "任何文本") || QuoteInText("不在这句话里", "决定：构建走沙箱") {
+		t.Fatal("空引文或不在文本里的引文不该命中")
+	}
+}
+
+func TestNoteQuoteCheckScopedToSession(t *testing.T) {
+	db, sid := quoteFixture(t)
+	hit, evID, err := db.NoteQuoteCheck(sid, "构建一律走 tools/sandbox.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hit || evID == 0 {
+		t.Fatalf("应在本会话找到引文：hit=%v ev=%d", hit, evID)
+	}
+	// 别的会话里的同一句话不能算（否则"从哪来"就无从证明了）
+	if hit, _, _ := db.NoteQuoteCheck("s-other", "构建一律走 tools/sandbox.sh"); hit {
+		t.Fatal("别的会话不算命中")
+	}
+	if hit, _, _ := db.NoteQuoteCheck(sid, ""); hit {
+		t.Fatal("空引文不算命中")
+	}
+}
+
+func TestRecheckQuotes(t *testing.T) {
+	db, sid := quoteFixture(t)
+	good := auditNote(t, db, Note{Project: "p", Text: "构建走 sandbox.sh", SourceSession: sid, Quote: "构建一律走 tools/sandbox.sh"})
+	bad := auditNote(t, db, Note{Project: "p", Text: "构建直接跑宿主", SourceSession: sid, Quote: "允许直跑宿主"})
+	n, ids, err := db.RecheckQuotes(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || len(ids) != 1 || ids[0] != good {
+		t.Fatalf("只该核验通过 good：n=%d ids=%v", n, ids)
+	}
+	g, _ := db.NoteByID(good)
+	if g.VerifiedAt == 0 {
+		t.Fatal("通过核验的笔记应写 verified_at")
+	}
+	b, _ := db.NoteByID(bad)
+	if b.VerifiedAt != 0 {
+		t.Fatal("引文对不上的不该被标成已核验")
+	}
+	if b.State != "accepted" {
+		t.Fatal("核验失败不改状态（作废是人的决定）")
 	}
 }

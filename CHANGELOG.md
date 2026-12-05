@@ -6,11 +6,18 @@
 ## 未发布
 
 ### 用户看得见的变化
+- **笔记带"来源引文"，accept 时核验**（schema v18，`notes.quote` / `notes.verified_at`）。
+  `note propose` 抽候选时顺手存下原话；`note accept` 把引文与来源会话的事件**逐字比对** ——
+  对不上就拒绝接受（`--force` 才能接受，且记成未核验、在 `mnemo note verify` 里列为 `quote-mismatch`）。
+  这是"把来源里的意思抽歪了"这类错误唯一的自动发现手段：那种错句子通顺、来源也确实在，
+  只有比对原话才看得出来。界面（笔记页的接受按钮）不给 `--force` —— 顺手点一下不该关掉这道闸。
+  老笔记升级后一律"未核验"（这是事实不是缺陷）。
 - **新增 `mnemo note verify`：找出已经对不上现实的结论**（2026-12-04）。写路径一直很保守，
   但"结论过期之后谁来发现"是空的 —— 错的结论一直以真值形态参与召回。只报两类机械可判的：
-  来源会话没了（`orphan`）、结论里的路径在项目/文档层索引里都没了（`stale-path`）；
-  `--json` 给 GUI，退出码非零给脚本。真库首跑 15 条（10 orphan + 5 stale-path），
-  `doctor` 里也会提示"结论层有 N 条对不上现实"。
+  来源会话没了（`orphan`）、结论里的路径在项目/文档层索引里都没了（`stale-path`）、
+  引文对不上（`quote-mismatch`）；`--json` 给 GUI，退出码非零给脚本。
+  `--unverified` 另列"没核验过"的（提示级、不影响退出码），`--recheck` 把引文逐字命中的标成已核验。
+  真库首跑 15 条（10 orphan + 5 stale-path），`doctor` 里也会提示"结论层有 N 条对不上现实"。
 - **新增 `mnemo note supersede <新> <旧> --evidence …`**：换结论一次做完三件事 ——
   写 `supersedes` 边（证据必填）、旧结论退出召回但留档、把相关页标 stale（不自动重建）。
   以前要记 `note add --rel supersedes:N` / `note accept --rel …` 两种写法，而"旧结论会退出召回"

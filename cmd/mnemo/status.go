@@ -922,23 +922,39 @@ func checkMemoryHealth(out io.Writer, warn func(string, ...any), ok func(string,
 	if err != nil {
 		return // 老库缺列之类的读错误：别在这里加一条噪声（schema 体检另有其人）
 	}
-	if len(issues) == 0 {
+	// 只把"对不上现实"的那一档当问题；"没核验过"在 v18 之前写的笔记里是全量的（真库 329 条），
+	// 混进来会让真正要处理的那 15 条被淹掉。
+	var hard []store.NoteIssue
+	soft := 0
+	for _, it := range issues {
+		if it.Hard() {
+			hard = append(hard, it)
+		} else {
+			soft++
+		}
+	}
+	if len(hard) == 0 {
+		if soft > 0 {
+			fmt.Fprintf(out, "· 结论层 %d 条没核验过（没有来源引文）→ mnemo note verify --unverified\n", soft)
+		}
 		return
 	}
-	orphan, stale := 0, 0
-	for _, it := range issues {
+	orphan, stale, mismatch := 0, 0, 0
+	for _, it := range hard {
 		switch it.Code {
 		case "orphan":
 			orphan++
 		case "stale-path":
 			stale++
+		case "quote-mismatch":
+			mismatch++
 		}
 	}
-	warn("结论层有 %d 条对不上现实（来源会话没了 %d · 路径没了 %d）→ mnemo note verify 看清单",
-		len(issues), orphan, stale)
-	for i, it := range issues {
+	warn("结论层有 %d 条对不上现实（来源没了 %d · 路径没了 %d · 引文对不上 %d）→ mnemo note verify 看清单",
+		len(hard), orphan, stale, mismatch)
+	for i, it := range hard {
 		if i >= 3 {
-			fmt.Fprintf(out, "  · 还有 %d 条，跑 `mnemo note verify` 自己看\n", len(issues)-3)
+			fmt.Fprintf(out, "  · 还有 %d 条，跑 `mnemo note verify` 自己看\n", len(hard)-3)
 			break
 		}
 		fmt.Fprintf(out, "  #%d [%s] %s\n", it.NoteID, it.Code, oneLine(it.Text, 60))

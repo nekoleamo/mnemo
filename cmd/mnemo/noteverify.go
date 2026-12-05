@@ -21,7 +21,7 @@ import (
 func noteVerifyCmd() *cobra.Command {
 	var dbPath, root string
 	var limit int
-	var jsonOut bool
+	var jsonOut, recheck, listSoft bool
 	c := &cobra.Command{
 		Use:   "verify",
 		Short: "核验 accepted 笔迹还对不对得上现实（来源会话/路径），列出可疑清单",
@@ -33,8 +33,12 @@ func noteVerifyCmd() *cobra.Command {
 
 两类机械可判的问题：
 
-  orphan      来源会话不存在了（forget 软删/硬删，或从没索引成功）→ 结论无从核对
-  stale-path  结论里写的文件路径在项目目录下已经不存在 → 这条结论的前提变了
+  orphan          来源会话不存在了（forget 软删/硬删，或从没索引成功）→ 结论无从核对
+  stale-path      结论里写的文件路径在项目目录下已经不存在 → 这条结论的前提变了
+  unverified      没核验过（没引文 / --force 接受 / v18 之前写的）
+  quote-mismatch  引文在来源会话里找不到了 → 结论可能从别处抽歪，或来源被改过
+
+--recheck 会把"引文逐字命中"的那些标成已核验（写 verified_at），其余照旧留清单里。
 
 判不了的（"这个决定还成立吗"）不进这张表：那是 ` + "`mnemo note review`" + ` 的抽样问题，不是机器能判的。
 退出码：0 = 没有可疑项；1 = 有（方便脚本/CI 用）。`,
@@ -45,6 +49,17 @@ func noteVerifyCmd() *cobra.Command {
 			}
 			defer db.Close()
 			out := cmd.OutOrStdout()
+			if recheck {
+				// 只把"引文对得上"的标成已核验：不改正文、不改状态 —— 核验是记一笔，不是篡改结论。
+				n, _, err := db.RecheckQuotes(limit)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "已核验 %d 条（引文在来源会话里逐字命中）；引文对不上的仍然留在清单里\n", n)
+				if n > 0 && !jsonOut {
+					return nil // 只核验不列清单：没有新可疑项时不必再刷一遍
+				}
+			}
 			if root == "" {
 				if wd, err := os.Getwd(); err == nil {
 					root = wd
@@ -60,11 +75,19 @@ func noteVerifyCmd() *cobra.Command {
 				}); err != nil {
 					return err
 				}
-			} else if len(issues) == 0 {
+			}
+			hard, soft := splitIssues(issues)
+			if jsonOut {
+				// JSON 保持全量（GUI 自己分档），但把两档数也给出来
+				_ = hard
+				_ = soft
+			} else if len(hard) == 0 && len(soft) == 0 {
 				fmt.Fprintf(out, "✓ 没有发现可疑结论（最近 %d 条 accepted/provisional）\n", limit)
+			} else if len(hard) == 0 {
+				fmt.Fprintf(out, "✓ 没有对不上现实的结论（最近 %d 条里）\n", limit)
 			} else {
-				fmt.Fprintf(out, "⚠ %d 条结论对不上现实（最近 %d 条里）：\n\n", len(issues), limit)
-				for _, it := range issues {
+				fmt.Fprintf(out, "⚠ %d 条结论对不上现实（最近 %d 条里）：\n\n", len(hard), limit)
+				for _, it := range hard {
 					fmt.Fprintf(out, "  #%d [%s] %s · %s\n", it.NoteID, it.Code, it.Project, it.Kind)
 					fmt.Fprintf(out, "      %s\n", oneLine(it.Text, 160))
 					fmt.Fprintf(out, "      → %s\n", it.Detail)
@@ -72,8 +95,20 @@ func noteVerifyCmd() *cobra.Command {
 				}
 				fmt.Fprintln(out, "修完再跑一次；这些结论在修之前仍然会参与召回（它现在还是 accepted）。")
 			}
-			if len(issues) > 0 {
-				return errStatus{len(issues)}
+			if !jsonOut && len(soft) > 0 {
+				// 没核验过是"提示级"：v18 之前写的笔记全是这一类，全列出来会把真正的问题淹掉。
+				fmt.Fprintf(out, "· 另有 %d 条没核验过（没有引文 / --force 接受）：mnemo note verify --unverified 列出，--recheck 能核的会标成已核验\n", len(soft))
+				if listSoft {
+					for _, it := range soft {
+						fmt.Fprintf(out, "  #%d %s · %s\n", it.NoteID, it.Project, it.Kind)
+						fmt.Fprintf(out, "      %s\n", oneLine(it.Text, 120))
+						fmt.Fprintf(out, "      %s\n", it.Action)
+					}
+				}
+			}
+			// 退出码只看"对不上现实"那一档：否则 v18 之前的库永远 exit 1，脚本没法用。
+			if len(hard) > 0 {
+				return errStatus{len(hard)}
 			}
 			return nil
 		},
@@ -82,5 +117,19 @@ func noteVerifyCmd() *cobra.Command {
 	c.Flags().StringVar(&root, "root", "", "路径类结论按哪个目录解析（默认当前目录；跨机结论还会对文档层索引查一次）")
 	c.Flags().IntVar(&limit, "limit", 200, "只看最近多少条 accepted/provisional")
 	c.Flags().BoolVar(&jsonOut, "json", false, "JSON 输出（给 GUI / 脚本）")
+	c.Flags().BoolVar(&listSoft, "unverified", false, "列出没核验过的笔记（提示级，不影响退出码）")
+	c.Flags().BoolVar(&recheck, "recheck", false, "重跑引文核验并把通过的标成已核验（写 verified_at；不改正文与状态）")
 	return c
+}
+
+// splitIssues 把清单分成"要人处理"与"提示级（没核验过）"两档。
+func splitIssues(issues []store.NoteIssue) (hard, soft []store.NoteIssue) {
+	for _, it := range issues {
+		if it.Hard() {
+			hard = append(hard, it)
+		} else {
+			soft = append(soft, it)
+		}
+	}
+	return hard, soft
 }

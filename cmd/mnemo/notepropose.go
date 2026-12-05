@@ -22,7 +22,7 @@ func noteProposeCmd() *cobra.Command {
 	var dbPath, since, kinds, profile string
 	var limit, maxPerSession, sessions, eventsPerSession int
 	var minScore float64
-	var dry, accept bool
+	var dry, accept, force bool
 	var format string
 	c := &cobra.Command{
 		Use:   "propose",
@@ -131,17 +131,21 @@ func noteProposeCmd() *cobra.Command {
 				fmt.Fprintln(out, "  mnemo note ls --state pending  然后  mnemo note accept <id...>")
 			}
 			if accept {
-				n, err := acceptNotes(db, ids)
+				res, err := acceptNotes(db, ids, force)
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(out, "已把全部 %d 条升为 accepted\n", n)
+				fmt.Fprintf(out, "已把 %d 条升为 accepted\n", res.Accepted)
+				for _, why := range res.Rejected {
+					fmt.Fprintf(out, "✗ %s\n", why)
+				}
 			}
 			return nil
 		},
 	}
 	f := c.Flags()
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	f.BoolVar(&force, "force", false, "跳过引文核验接受（会记成未核验，mnemo note verify 会列出来）")
 	f.StringVar(&since, "since", "", "只看这之后的会话（2006-01-02 或 7d/24h 形式的时间点）；默认全库")
 	f.IntVar(&limit, "limit", 20, "最多几条候选")
 	f.IntVar(&maxPerSession, "max-per-session", 2, "单个会话最多贡献几条")
@@ -201,7 +205,7 @@ func writePending(db *store.DB, cands []extract.Candidate) ([]int64, error) {
 		}
 		id, err := db.AddNote(store.Note{
 			Project: project, Scope: "local", Kind: c.Kind, State: state,
-			Text: c.Text, Tags: tags, SourceSession: c.SessionID,
+			Text: c.Text, Tags: tags, SourceSession: c.SessionID, Quote: c.Quote,
 		})
 		if err != nil {
 			return ids, err
@@ -212,18 +216,67 @@ func writePending(db *store.DB, cands []extract.Candidate) ([]int64, error) {
 }
 
 // acceptNotes 把 pending 笔记改成 accepted。
-func acceptNotes(db *store.DB, ids []int64) (int, error) {
-	n := 0
+// acceptResult 一次批量接受的结果：成功几条、哪几条因为核验不过被挡下（附人话原因）。
+type acceptResult struct {
+	Accepted   int
+	Rejected   []string // "#12 引文对不上：…"
+	Unverified []int64  // 接受但没有引文可核验（verified_at=0）
+}
+
+// acceptNotes 批量接受，并**在唯一的这处**做引文核验（CLI 与 GUI 共用一份判据）。
+//
+// 核验规则（2026-12-04，v18）：
+//
+//	有来源会话 + 有引文 → 引文必须逐字出现在该会话的某条事件里，通过才 accepted 并写 verified_at
+//	有来源会话 + 引文对不上 / 没有引文 → **拒绝接受**（它正是"从会话里抽歪了"的那一类），
+//	                         `--force` 才能接受，且 verified_at 保持 0（未核验）
+//	没有来源会话 → 直接 accepted、verified_at=0（人写的结论本来就无从核验）
+//
+// 为什么放在这里而不是各 CLI 里：state=accepted 的入口有四五个（accept / --all / GUI 批处理 /
+// MCP remember 之后人工转正），每个入口各写一遍核验，必然漏一个 —— 而漏的那个就是错误记忆的入口。
+func acceptNotes(db *store.DB, ids []int64, force bool) (acceptResult, error) {
+	var res acceptResult
 	for _, id := range ids {
-		ok, err := db.UpdateNote(id, store.NotePatch{State: "accepted"})
+		n, err := db.NoteByID(id)
 		if err != nil {
-			return n, err
+			return res, err
+		}
+		if n == nil {
+			res.Rejected = append(res.Rejected, "#"+store.NoteIDStr(id)+" 不存在")
+			continue
+		}
+		patch := store.NotePatch{State: "accepted"}
+		if n.SourceSession != "" {
+			hit, _, err := db.NoteQuoteCheck(n.SourceSession, n.Quote)
+			if err != nil {
+				return res, err
+			}
+			switch {
+			case hit:
+				now := store.NowMS()
+				patch.VerifiedAt = &now
+			case force:
+				// 明确记下来："我明知没核验过还是接受了"
+				res.Unverified = append(res.Unverified, id)
+			case n.Quote == "":
+				res.Rejected = append(res.Rejected,
+					"#"+store.NoteIDStr(id)+" 缺来源引文（无法核对是不是从会话抽歪的）→ mnemo note edit "+store.NoteIDStr(id)+" --quote '来源那句原话'，或 --force 接受未核验")
+				continue
+			default:
+				res.Rejected = append(res.Rejected,
+					"#"+store.NoteIDStr(id)+" 引文对不上来源会话（结论可能被抽歪）→ 看一眼来源再 mnemo note edit "+store.NoteIDStr(id)+" --quote '…'，或 --force 接受未核验")
+				continue
+			}
+		}
+		ok, err := db.UpdateNote(id, patch)
+		if err != nil {
+			return res, err
 		}
 		if ok {
-			n++
+			res.Accepted++
 		}
 	}
-	return n, nil
+	return res, nil
 }
 
 // rejectNotes 批量拒绝（→ rejected：留着但不参与召回）。与 acceptNotes 成对，
@@ -248,6 +301,7 @@ func noteAcceptCmd() *cobra.Command {
 	var all bool
 	var rels []string
 	var evidence, why string
+	var force bool
 	c := &cobra.Command{
 		Use:   "accept <id...>",
 		Short: "接受 pending 笔记（→ accepted，开始参与召回）；可顺手声明关系",
@@ -300,11 +354,20 @@ func noteAcceptCmd() *cobra.Command {
 					return errors.New("--rel 必须配 --evidence：没有证据的关系一律不写")
 				}
 			}
-			n, err := acceptNotes(db, ids)
+			res, err := acceptNotes(db, ids, force)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "已接受 %d 条\n", n)
+			fmt.Fprintf(cmd.OutOrStdout(), "已接受 %d 条\n", res.Accepted)
+			for _, why := range res.Rejected {
+				fmt.Fprintf(cmd.OutOrStdout(), "✗ %s\n", why)
+			}
+			for _, id := range res.Unverified {
+				fmt.Fprintf(cmd.OutOrStdout(), "· #%d 已接受，但引文没核对过（--force）：mnemo note verify 会把它列进 unverified\n", id)
+			}
+			if len(res.Rejected) > 0 {
+				return fmt.Errorf("%d 条没通过引文核验（见上面每一条的原因）", len(res.Rejected))
+			}
 			// 关系失败不回滚 accept（笔记状态已经是人定的），但必须说清楚哪条没写进去。
 			for _, r := range parsed {
 				created, err := db.DeclareNoteRel(store.NoteRel{
@@ -331,6 +394,7 @@ func noteAcceptCmd() *cobra.Command {
 	c.Flags().StringArrayVar(&rels, "rel", nil, "声明关系 kind:id（只能配单个 id）")
 	c.Flags().StringVar(&evidence, "evidence", "", "关系证据（给 --rel 时必填）")
 	c.Flags().StringVar(&why, "why", "", "关系理由（显示用）")
+	c.Flags().BoolVar(&force, "force", false, "跳过引文核验接受（会记成未核验）")
 	return c
 }
 

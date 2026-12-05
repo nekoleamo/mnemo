@@ -764,6 +764,10 @@ func (s *uiServer) noteConfirm(w http.ResponseWriter, r *http.Request) {
 
 // setNoteState 执行接受/拒绝：写连接只在这一次请求里开，方法复用 CLI 的
 // acceptNotes / rejectNotes（口径只有一处）。
+//
+// 引文核验（v18）在界面这一侧**不给 --force**：界面是"顺手点一下"的地方，
+// 让它一键接受未核验的结论，等于把这道闸关掉。核验不过时界面会把原因显示出来
+// （去 CLI 加引文或显式 --force 是人的决定，不是点一下的决定）。
 func (s *uiServer) setNoteState(w http.ResponseWriter, r *http.Request, action string) error {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -773,7 +777,11 @@ func (s *uiServer) setNoteState(w http.ResponseWriter, r *http.Request, action s
 	err = s.withWriteDB(func(db *store.DB) error {
 		var e error
 		if action == "accept" {
-			n, e = acceptNotes(db, []int64{id})
+			r, e := acceptNotes(db, []int64{id}, false)
+			n = r.Accepted
+			if e == nil && len(r.Rejected) > 0 {
+				e = fmt.Errorf("%s", r.Rejected[0])
+			}
 		} else {
 			n, e = rejectNotes(db, []int64{id})
 		}
@@ -822,7 +830,11 @@ func (s *uiServer) setNotesStateBatch(w http.ResponseWriter, r *http.Request, ac
 	if err := s.withWriteDB(func(db *store.DB) error {
 		var e error
 		if action == "accept" {
-			n, e = acceptNotes(db, ids)
+			r, e := acceptNotes(db, ids, false)
+			n = r.Accepted
+			if e == nil && len(r.Rejected) > 0 {
+				e = fmt.Errorf("%d 条没通过引文核验（第一条：%s）", len(r.Rejected), r.Rejected[0])
+			}
 		} else {
 			n, e = rejectNotes(db, ids)
 		}

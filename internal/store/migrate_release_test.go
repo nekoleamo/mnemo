@@ -20,6 +20,15 @@ import (
 // 每次改 schema 要做的两件事之一：把 testdata/schema_v16_release.sql 换成"改动前的
 // schema.sql"（另一件是改 ensureColumns）。忘了加列，这里就是红灯。
 
+// releasedV17Schema 是上一个内部版本（SchemaVersion = 17）的建库脚本原文。
+//
+// v18 加了 notes.quote / notes.verified_at：结论层要能核验"这句结论是不是从那句话抽歪的"，
+// 老库升上来必须补上这两列（空引文 = 未核验，这是事实不是缺陷）。
+const releasedV17Schema = "testdata/schema_v17_release.sql"
+
+// releasedV17 是 fixture 的版本号（改了 fixture 就得一起改这个常量）。
+const releasedV17 = 17
+
 // releasedV16Schema 是上一个内部版本（SchemaVersion = 16）的建库脚本原文。
 //
 // 取法：`git show <改 schema 前的 commit>:internal/store/schema.sql > testdata/schema_v16_release.sql`。
@@ -78,6 +87,11 @@ func upgradeFromRelease(t *testing.T, fixPath string, version int) (dbPath strin
 //     而 pro 档英文召回完全依赖它 —— 那时是迁移链只升级已有对象、schema.sql 新增的对象没人补）。
 func TestUpgradeFromReleasedV14(t *testing.T) {
 	assertUpgradeOK(t, upgradeFromRelease(t, releasedV16Schema, releasedV16))
+}
+
+// TestUpgradeFromReleasedV17 上一版（v17）→ 当前版：老笔记补上空引文与新列，其余一模一样。
+func TestUpgradeFromReleasedV17(t *testing.T) {
+	assertUpgradeOK(t, upgradeFromRelease(t, releasedV17Schema, releasedV17))
 }
 
 // assertUpgradeOK 升级后的断言（改 schema 后这是第一道验收）。

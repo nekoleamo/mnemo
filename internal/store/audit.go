@@ -15,8 +15,10 @@ import (
 //
 // 这里只放**机械可判**的检查（不猜）：
 //
-//	orphan      来源会话没了（forget 软删 / 硬删 / 从未索引）：结论无从核对，也不该再当证据
-//	stale-path  结论里写的文件路径在项目目录下已经不存在：这条结论的前提变了
+//	orphan          来源会话没了（forget 软删 / 硬删 / 从未索引）：结论无从核对，也不该再当证据
+//	stale-path      结论里写的文件路径在项目目录下已经不存在：这条结论的前提变了
+//	unverified      引文没核验过（v18 之前写的，或 --force 接受的）：召回时它和核验过的一样可信
+//	quote-mismatch  引文在来源会话里找不到了：决论可能是从别处抽歪的，或来源被改过
 //
 // 判不了的不进这张表（"这个决定还成立吗"不可机械判，交给 `note review` 抽样问人）。
 
@@ -32,6 +34,13 @@ type NoteIssue struct {
 	Action  string `json:"action"` // 建议的下一步命令
 }
 
+// Hard 这条可疑项算不算"对不上现实"（要人处理），还是只是"没核验过"（提示级）。
+//
+// 为什么必须分开：`unverified` 在 v18 之前写的笔记里是**全量的**（真库 329 条），
+// 把它跟 orphan（10 条）/quote-mismatch 混在一张清单里，真正要处理的会被淹掉 ——
+// 一份"每条都可疑"的清单等于没有清单。
+func (i NoteIssue) Hard() bool { return i.Code != "unverified" }
+
 // AuditNotes 体检结论层，返回可疑清单（只读，不改库）。
 //
 // 范围：state 为 accepted / provisional 的笔记 —— pending 还没进召回，rejected/superseded
@@ -43,24 +52,27 @@ func (d *DB) AuditNotes(limit int, root string) ([]NoteIssue, error) {
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := d.r[0].Query(`SELECT id, project, kind, state, COALESCE(text,''), COALESCE(source_session,'')
+	rows, err := d.r[0].Query(`SELECT id, project, kind, state, COALESCE(text,''), COALESCE(source_session,''),
+		COALESCE(quote,''), COALESCE(verified_at,0)
 		FROM notes WHERE state IN ('accepted','provisional')
 		ORDER BY COALESCE(updated_at,0) DESC LIMIT ?1`, limit)
 	if err != nil {
 		return nil, err
 	}
 	type row struct {
-		id      int64
-		project string
-		kind    string
-		state   string
-		text    string
-		session string
+		id         int64
+		project    string
+		kind       string
+		state      string
+		text       string
+		session    string
+		quote      string
+		verifiedAt int64
 	}
 	var all []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.project, &r.kind, &r.state, &r.text, &r.session); err != nil {
+		if err := rows.Scan(&r.id, &r.project, &r.kind, &r.state, &r.text, &r.session, &r.quote, &r.verifiedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -88,6 +100,16 @@ func (d *DB) AuditNotes(limit int, root string) ([]NoteIssue, error) {
 			if n == 0 {
 				add("orphan", "来源会话 "+shortSID(r.session)+" 不存在（忘了或从未索引）",
 					"mnemo note state "+itoa64(r.id)+" rejected  # 结论无从核对；确实要留就把来源补上")
+			} else if r.quote == "" {
+				// 有来源、没引文：机器没法判断这句结论是不是从会话里抽歪的（v18 之前写的都在这一类）
+				add("unverified", "没有来源引文（无法核对结论是否抽歪）",
+					"补引文后重跑：mnemo note edit "+itoa64(r.id)+" --quote '来源那句原话'")
+			} else if hit, _, err := d.NoteQuoteCheck(r.session, r.quote); err == nil && !hit {
+				add("quote-mismatch", "引文在来源会话里找不到了（结论可能来自别处，或来源被改过）",
+					"核对后：mnemo note edit "+itoa64(r.id)+" --quote '…'，或 mnemo note state "+itoa64(r.id)+" rejected")
+			} else if r.verifiedAt == 0 {
+				add("unverified", "引文对得上但没核验过（--force 接受或 v18 之前写的）",
+					"重新核验：mnemo note verify --recheck 会写回 verified_at")
 			}
 		}
 		// ② 结论里写的路径还在吗（只有项目目录还活着时才判 —— 目录没了不等于结论错）
@@ -233,4 +255,71 @@ func shortSID(s string) string {
 		return s
 	}
 	return s[:8] + "…"
+}
+
+// MarkNotesVerified 把引文核对通过的笔记标成"已核验"（写 verified_at = now）。
+//
+// 用途：`mnemo note verify --recheck` —— 它不改正文、不改状态，只把"核对过"这件事记下来，
+// 好让"这条结论多久没核对过"成为一个可查的数（召回侧将来要靠它判断新鲜度）。
+func (d *DB) MarkNotesVerified(ids []int64) (int, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	now := NowMS()
+	n := 0
+	for _, id := range ids {
+		res, err := d.w.Exec(`UPDATE notes SET verified_at = ?1 WHERE id = ?2 AND state IN ('accepted','provisional')`, now, id)
+		if err != nil {
+			return n, err
+		}
+		if k, err := res.RowsAffected(); err == nil && k > 0 {
+			n += int(k)
+		}
+	}
+	return n, nil
+}
+
+// NoteQuoteOK 这条笔记的引文是否能在来源会话里找到（给 --recheck 用；没有引文/没有来源返回 false）。
+func (d *DB) NoteQuoteOK(id int64) (bool, error) {
+	n, err := d.NoteByID(id)
+	if err != nil || n == nil {
+		return false, err
+	}
+	if n.SourceSession == "" || n.Quote == "" {
+		return false, nil
+	}
+	hit, _, err := d.NoteQuoteCheck(n.SourceSession, n.Quote)
+	return hit, err
+}
+
+// RecheckQuotes 重跑一遍引文核验：引文逐字命中的标成已核验，返回 (标了几条, 相关 id)。
+//
+// 不做"对不上就作废"：引文对不上有很多原因（来源事件被编辑过、结论是后来改写的），
+// 自动降级会把"人写的正确结论"误杀。这一步只负责把"核对过"记下来，作废仍是人的决定。
+func (d *DB) RecheckQuotes(limit int) (int, []int64, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	notes, err := d.ListNotes("", "", "accepted", limit)
+	if err != nil {
+		return 0, nil, err
+	}
+	var okIDs []int64
+	for _, n := range notes {
+		if n.SourceSession == "" || n.Quote == "" {
+			continue
+		}
+		hit, _, err := d.NoteQuoteCheck(n.SourceSession, n.Quote)
+		if err != nil {
+			return 0, nil, err
+		}
+		if hit {
+			okIDs = append(okIDs, n.ID)
+		}
+	}
+	n, err := d.MarkNotesVerified(okIDs)
+	return n, okIDs, err
 }

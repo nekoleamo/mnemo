@@ -168,7 +168,9 @@ CREATE TABLE notes (
   superseded_by  INTEGER REFERENCES notes(id),
   prev_text      TEXT,                      -- 改写前正文（note review 显示 diff）
   importance     REAL NOT NULL DEFAULT 0.5, -- v12：0~1，零模型算；只在同分时决定注入先后
-  project_raw    TEXT                       -- v14（B0）：归一化前的 project 原值（NULL = 未回填）
+  project_raw    TEXT,                      -- v14（B0）：归一化前的 project 原值（NULL = 未回填）
+  quote          TEXT NOT NULL DEFAULT '',  -- v18：来源引文（逐字，≤200 rune）—— accept 时核验它出自来源会话
+  verified_at    INTEGER NOT NULL DEFAULT 0 -- v18：上次核验通过的时间（0 = 未核验）
 );
 CREATE INDEX ix_notes_project_state ON notes(project, state, updated_at DESC);
 
@@ -629,7 +631,7 @@ CREATE TABLE IF NOT EXISTS relations (
   PRIMARY KEY (src, dst, kind, evidence)
 ) WITHOUT ROWID;
 
--- ============ 版本与初始元信息（schema_version=12：未发布前 squash 过一次） ============
+-- ============ 版本与初始元信息（未发布前 squash 过一次） ============
 -- v2（2026-11-25）：events_trgm 只索引「≤500 字符 ∪ kind='tool_result'」（0 召回损失，省 101 MB）。
 -- v3（2026-11-25）：events_trgm 改 detail=column（不存位置，再省 96 MB），查询侧改用
 --                   "三元组 AND + instr 逐字校验"。老库分别走 schema_v2.sql / schema_v3.sql。
@@ -641,9 +643,9 @@ CREATE TABLE IF NOT EXISTS relations (
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
 -- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
-PRAGMA user_version = 17;
+PRAGMA user_version = 18;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '17'),
+  ('schema_version', '18'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

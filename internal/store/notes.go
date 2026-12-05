@@ -33,6 +33,11 @@ type Note struct {
 	CreatedAt     int64  `json:"created_at"`
 	UpdatedAt     int64  `json:"updated_at"`
 	SupersededBy  int64  `json:"superseded_by,omitempty"`
+	// Quote 来源引文（逐字，≤200 rune）。为什么存它而不是只存 session id：
+	// 没有引文，机器无法判断"这条结论是不是从那句话抽歪的" —— 那是错误记忆里最难发现的一类。
+	Quote string `json:"quote,omitempty"`
+	// VerifiedAt 上次核验通过的时间（0 = 未核验）。召回侧将来要靠它判"这条结论多久没核对过"。
+	VerifiedAt int64 `json:"verified_at,omitempty"`
 	// Importance 0~1（v12，零模型规则算：kind 权重 + 人工编辑加成）。
 	// 只当**同分时的次序**用，不改变主分数 —— 它没有经过评测，不该有排序话语权。
 	Importance float64 `json:"importance,omitempty"`
@@ -112,9 +117,10 @@ func (d *DB) AddNote(n Note) (int64, error) {
 	}
 	now := NowMS()
 	res, err := d.w.Exec(`INSERT INTO notes(project, scope, kind, state, text, text_bigram, tags_json,
-		pinned, source_session, created_at, updated_at)
-		VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7,''), ?8, NULLIF(?9,''), ?10, ?10)`,
-		n.Project, n.Scope, n.Kind, n.State, text, NoteBigram(text), n.Tags, boolInt(n.Pinned), n.SourceSession, now)
+		pinned, source_session, quote, verified_at, created_at, updated_at)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7,''), ?8, NULLIF(?9,''), ?10, ?11, ?12, ?12)`,
+		n.Project, n.Scope, n.Kind, n.State, text, NoteBigram(text), n.Tags, boolInt(n.Pinned), n.SourceSession,
+		QuoteTrim(n.Quote), n.VerifiedAt, now)
 	if err != nil {
 		return 0, err
 	}
@@ -130,6 +136,9 @@ type NotePatch struct {
 	// Pinned / SupersededBy 用指针：0 与 nil 意思不同（"取消置顶" vs "不改"）。
 	Pinned       *bool
 	SupersededBy *int64
+	// Quote 用指针：空串是"清掉引文"，nil 是"不改"（与 Pinned 同一套语义）。
+	Quote      *string
+	VerifiedAt *int64
 }
 
 // UpdateNote 改一条笔记。改 text 时重算 bigram（两张 FTS 由触发器同步）。
@@ -159,6 +168,14 @@ func (d *DB) UpdateNote(id int64, p NotePatch) (bool, error) {
 	if p.Pinned != nil {
 		sets = append(sets, "pinned = ?")
 		args = append(args, boolInt(*p.Pinned))
+	}
+	if p.Quote != nil {
+		sets = append(sets, "quote = ?")
+		args = append(args, QuoteTrim(*p.Quote))
+	}
+	if p.VerifiedAt != nil {
+		sets = append(sets, "verified_at = ?")
+		args = append(args, *p.VerifiedAt)
 	}
 	if p.SupersededBy != nil {
 		n := *p.SupersededBy
@@ -198,7 +215,7 @@ func (d *DB) ListNotes(project, kind, state string, limit int) ([]Note, error) {
 	}
 	q := `SELECT id, project, scope, kind, state, text, COALESCE(tags_json,''), pinned,
 		COALESCE(prev_text,''), COALESCE(source_session,''), created_at, updated_at, COALESCE(superseded_by,0),
-		COALESCE(importance,0)
+		COALESCE(importance,0), COALESCE(quote,''), COALESCE(verified_at,0)
 		FROM notes WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR kind = ?2) AND (?3 = '' OR state = ?3)
 		ORDER BY updated_at DESC, id DESC LIMIT ?4`
 	// 过滤参数归一（见 ListFacts 同一处注释）；scope='repo' 的笔记存的是仓库绝对路径，
@@ -213,7 +230,8 @@ func (d *DB) ListNotes(project, kind, state string, limit int) ([]Note, error) {
 		var n Note
 		var pinned int
 		if err := rows.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
-			&n.PrevText, &n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &n.Importance); err != nil {
+			&n.PrevText, &n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &n.Importance,
+			&n.Quote, &n.VerifiedAt); err != nil {
 			return nil, err
 		}
 		n.Pinned = pinned == 1
@@ -252,7 +270,7 @@ func (d *DB) NotesByIDs(ids []int64) (map[int64]Note, error) {
 	}
 	q := fmt.Sprintf(`SELECT id, project, scope, kind, state, text, COALESCE(tags_json,''), pinned,
 		COALESCE(prev_text,''), COALESCE(source_session,''), created_at, updated_at, COALESCE(superseded_by,0),
-		COALESCE(importance,0)
+		COALESCE(importance,0), COALESCE(quote,''), COALESCE(verified_at,0)
 		FROM notes WHERE id IN (%s)`, placeholdersN(len(ids)))
 	rows, err := d.r[0].Query(q, args...)
 	if err != nil {
@@ -263,7 +281,8 @@ func (d *DB) NotesByIDs(ids []int64) (map[int64]Note, error) {
 		var n Note
 		var pinned int
 		if err := rows.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
-			&n.PrevText, &n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &n.Importance); err != nil {
+			&n.PrevText, &n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &n.Importance,
+			&n.Quote, &n.VerifiedAt); err != nil {
 			return nil, err
 		}
 		n.Pinned = pinned == 1
@@ -417,4 +436,79 @@ func (d *DB) NoteTextExists(text string) (bool, error) {
 	var n int
 	err := d.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE text = ?1`, text).Scan(&n)
 	return n > 0, err
+}
+
+// NoteQuoteMaxRunes 引文上限：够长到能定位一句话，够短到不会被当正文备份。
+const NoteQuoteMaxRunes = 200
+
+// QuoteTrim 规整引文：折成一行、截到 200 个字符。
+//
+// 为什么要折成一行：核验是按"逐字出现在来源事件里"做的，而来源事件里换行/缩进千奇百怪。
+// 统一把两边的空白压成单空格再比（见 store.QuoteInText），比"存原文再比原文"稳得多。
+func QuoteTrim(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > NoteQuoteMaxRunes {
+		s = string(r[:NoteQuoteMaxRunes])
+	}
+	return s
+}
+
+// QuoteInText 引文是否逐字出现在文本里（两边都先压空白）。
+//
+// 为什么不用 SQL LIKE：事件文本里可能有 % / _，要转义；而且这里要的是"同一套规整"，
+// 一个函数两处用（写路径与核验路径）比两边各写一遍可靠。
+func QuoteInText(quote, text string) bool {
+	q := QuoteTrim(quote)
+	if q == "" {
+		return false
+	}
+	return strings.Contains(QuoteTrim(text), q)
+}
+
+// NoteQuoteCheck 在来源会话的事件里找引文，返回 (命中, 事件 id)。
+//
+// 只在**来源会话内**找：跨会话找到同一句话不能证明这条结论来自那个会话。
+func (d *DB) NoteQuoteCheck(sessionID, quote string) (bool, int64, error) {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(quote) == "" {
+		return false, 0, nil
+	}
+	rows, err := d.r[0].Query(`SELECT id, COALESCE(text,'') FROM events WHERE session_id = ?1`, sessionID)
+	if err != nil {
+		return false, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var text string
+		if err := rows.Scan(&id, &text); err != nil {
+			return false, 0, err
+		}
+		if QuoteInText(quote, text) {
+			return true, id, nil
+		}
+	}
+	return false, 0, rows.Err()
+}
+
+// NoteIDStr 笔记 id → 命令里能直接粘贴的字符串。
+func NoteIDStr(id int64) string {
+	if id == 0 {
+		return "0"
+	}
+	var buf [24]byte
+	i := len(buf)
+	neg := id < 0
+	if neg {
+		id = -id
+	}
+	for id > 0 {
+		i--
+		buf[i] = byte('0' + id%10)
+		id /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }

@@ -42,6 +42,7 @@ func noteAddCmd() *cobra.Command {
 		scope    string
 		tags     string
 		session  string
+		quote    string
 		pinned   bool
 		quiet    bool
 		rels     []string
@@ -109,7 +110,7 @@ project：项目名，'*' 表示全局（默认）
 			}
 			id, err := db.AddNote(store.Note{
 				Project: project, Scope: scope, Kind: kind, State: state,
-				Text: text, Tags: tags, Pinned: pinned, SourceSession: session,
+				Text: text, Tags: tags, Pinned: pinned, SourceSession: session, Quote: quote,
 			})
 			if err != nil {
 				return err
@@ -178,6 +179,7 @@ project：项目名，'*' 表示全局（默认）
 	c.Flags().StringVar(&scope, "scope", "local", "作用域：local|repo|global")
 	c.Flags().StringVar(&tags, "tag", "", "逗号分隔的标签")
 	c.Flags().StringVar(&session, "session", "", "来源会话 id（可选）")
+	c.Flags().StringVar(&quote, "quote", "", "来源引文（逐字那句原话）：accept 时据此核验结论没被抽歪")
 	c.Flags().BoolVar(&pinned, "pinned", false, "标记为人工编辑（模型不得覆盖）")
 	c.Flags().BoolVar(&quiet, "quiet", false, "不打印确认行（含候选）")
 	c.Flags().StringArrayVar(&rels, "rel", nil, "声明关系 kind:id（可重复）：supersedes|contradicts|depends_on|derived_from|related")
@@ -285,6 +287,7 @@ func noteEditCmd() *cobra.Command {
 		project    string
 		pinned     string
 		superseded int64
+		quote      string
 	)
 	c := &cobra.Command{
 		Use:   `edit <id> [--kind K] [--state S] [--pinned=1|0] [--superseded-by N] -- "新文本"`,
@@ -319,8 +322,12 @@ func noteEditCmd() *cobra.Command {
 			if cmd.Flags().Changed("superseded-by") {
 				sup = &superseded
 			}
-			if text == "" && kind == "" && state == "" && project == "" && pin == nil && sup == nil {
-				return errors.New("没有要改的字段（给文本或 --kind/--state/--project/--pinned/--superseded-by）")
+			var q *string
+			if cmd.Flags().Changed("quote") {
+				q = &quote
+			}
+			if text == "" && kind == "" && state == "" && project == "" && pin == nil && sup == nil && q == nil {
+				return errors.New("没有要改的字段（给文本或 --kind/--state/--project/--pinned/--superseded-by/--quote）")
 			}
 			db, err := store.Open(dbPath)
 			if err != nil {
@@ -328,7 +335,7 @@ func noteEditCmd() *cobra.Command {
 			}
 			defer db.Close()
 			ok, err := db.UpdateNote(id, store.NotePatch{Text: text, Kind: kind, State: state, Project: project,
-				Pinned: pin, SupersededBy: sup})
+				Pinned: pin, SupersededBy: sup, Quote: q})
 			if err != nil {
 				return err
 			}
@@ -345,6 +352,7 @@ func noteEditCmd() *cobra.Command {
 	c.Flags().StringVar(&project, "project", "", "新项目名")
 	c.Flags().StringVar(&pinned, "pinned", "", "置顶标记：1 = 人工编辑（模型不得覆盖）")
 	c.Flags().Int64Var(&superseded, "superseded-by", 0, "被哪条笔记取代（会自动把 state 设成 superseded；0 = 撤销）")
+	c.Flags().StringVar(&quote, "quote", "", "来源引文（逐字那句原话；空串 = 清掉）")
 	return c
 }
 

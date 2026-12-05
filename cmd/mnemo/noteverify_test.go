@@ -133,3 +133,102 @@ func TestNoteSupersedeTakesOldOutOfRecall(t *testing.T) {
 		}
 	}
 }
+
+// TestNoteAcceptVerifiesQuote accept 是引文核验的唯一闸口（CLI 与 GUI 共用 acceptNotes）。
+//
+// 守的是"把来源里的意思抽歪了"这一类错误：它写出来的句子本身很通顺、来源会话也确实在，
+// 只有"结论 vs 原话"的逐字比对能发现。v18 之前这类笔记会直接被 accept、然后长期参与召回。
+func TestNoteAcceptVerifiesQuote(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var sid string
+	if err := db.R().QueryRow(`SELECT id FROM sessions LIMIT 1`).Scan(&sid); err != nil {
+		t.Fatal(err)
+	}
+	var quote string
+	if err := db.R().QueryRow(`SELECT text FROM events WHERE session_id = ?1 AND length(text) > 20 LIMIT 1`, sid).Scan(&quote); err != nil {
+		t.Fatal(err)
+	}
+
+	// ① 引文对得上 → 接受 + 写 verified_at
+	good, err := db.AddNote(store.Note{Kind: "decision", State: "pending", Text: "沙箱里构建必失败",
+		SourceSession: sid, Quote: quote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCLI(t, "note", "accept", itoa(good), "--db", dbPath); err != nil {
+		t.Fatalf("accept: %v\n%s", err, out)
+	}
+	n, _ := db.NoteByID(good)
+	if n.State != "accepted" || n.VerifiedAt == 0 {
+		t.Fatalf("核验通过应 accepted 且写 verified_at：state=%s verified=%d", n.State, n.VerifiedAt)
+	}
+
+	// ② 引文对不上 → 拒绝接受（这是"抽歪了"的信号）
+	bad, err := db.AddNote(store.Note{Kind: "decision", State: "pending", Text: "沙箱里可以直接跑构建",
+		SourceSession: sid, Quote: "这条原话根本不存在于会话里"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "note", "accept", itoa(bad), "--db", dbPath)
+	if err == nil {
+		t.Fatalf("引文对不上不该接受：\n%s", out)
+	}
+	if !strings.Contains(out, "引文对不上来源会话") {
+		t.Fatalf("要说清是引文对不上：\n%s", out)
+	}
+	if n, _ := db.NoteByID(bad); n.State == "accepted" {
+		t.Fatal("被挡下的笔记不该变成 accepted")
+	}
+
+	// ③ --force → 接受但记成未核验
+	if out, err := runCLI(t, "note", "accept", itoa(bad), "--db", dbPath, "--force"); err != nil {
+		t.Fatalf("--force accept: %v\n%s", err, out)
+	}
+	n, _ = db.NoteByID(bad)
+	if n.State != "accepted" || n.VerifiedAt != 0 {
+		t.Fatalf("--force 应接受且不写 verified_at：state=%s verified=%d", n.State, n.VerifiedAt)
+	}
+	// 而它会被 verify 列进 quote-mismatch
+	vout, _ := runCLI(t, "note", "verify", "--db", dbPath, "--limit", "100")
+	if !strings.Contains(vout, "quote-mismatch") {
+		t.Fatalf("verify 应报出引文对不上的那条：\n%s", vout)
+	}
+}
+
+// TestNoteVerifyRecheck --recheck 只把引文逐字命中的标成已核验，不改状态。
+func TestNoteVerifyRecheck(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var sid, quote string
+	if err := db.R().QueryRow(`SELECT id FROM sessions LIMIT 1`).Scan(&sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.R().QueryRow(`SELECT text FROM events WHERE session_id = ?1 AND length(text) > 20 LIMIT 1`, sid).Scan(&quote); err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.AddNote(store.Note{Kind: "decision", Text: "沙箱里构建必失败",
+		SourceSession: sid, Quote: quote}) // accepted 但 verified_at=0
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "note", "verify", "--db", dbPath, "--recheck")
+	if err != nil {
+		t.Fatalf("verify --recheck: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已核验 1 条") {
+		t.Fatalf("应核验 1 条：\n%s", out)
+	}
+	n, _ := db.NoteByID(id)
+	if n.VerifiedAt == 0 {
+		t.Fatal("没写回 verified_at")
+	}
+}

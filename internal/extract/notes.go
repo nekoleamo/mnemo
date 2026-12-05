@@ -27,7 +27,11 @@ import (
 
 // Candidate 一条候选笔记。
 type Candidate struct {
-	Text      string // 建议的笔记正文（已压成一行、截断）
+	Text string // 建议的笔记正文（已压成一行、截断）
+	// Quote 来源引文：这一条是从哪句原话抽出来的（逐字、已压空白、≤200 字符）。
+	// 为什么必须带上：`note accept` 要核验它 —— 抽歪的那类笔记（把"考虑过"写成"决定用"）
+	// 只有靠"结论 vs 原话"的逐字比对才能自动发现，而候选阶段正是唯一还握着原话的时刻。
+	Quote     string
 	Kind      string // decision | gotcha | convention | fact | todo | rejected
 	SessionID string
 	EventID   int64
@@ -423,6 +427,7 @@ func Scan(db *store.DB, opt Opt) ([]Candidate, error) {
 				}
 				seen[key] = struct{}{}
 				c.SessionID, c.EventID, c.Project = t.id, id, t.project
+				c.Quote = store.QuoteTrim(text)
 				cands = append(cands, c)
 				n++
 				if n >= opt.MaxPerSession {
