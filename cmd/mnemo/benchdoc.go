@@ -137,7 +137,7 @@ func benchDocCmd() *cobra.Command {
 			if w < 0 {
 				w = envFloatDefault("MNEMO_DOC_VECTOR_W", 2.0)
 			}
-			if envIntOr("MNEMO_DOC_VECTOR", 1) == 0 || !tier.Allows(tier.Resolve(db.Tier()), "doc-vector") {
+			if envIntOr("MNEMO_DOC_VECTOR", 1) == 0 || !tier.Usable(db, "doc-vector") {
 				w = 0
 			}
 			stats, misses, err := docEval(cases, func(q string, limit int) ([]docs.Hit, error) {

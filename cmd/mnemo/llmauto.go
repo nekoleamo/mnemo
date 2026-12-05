@@ -179,7 +179,7 @@ func llmPending(db *store.DB, key string) (int, string) {
 
 // llmBlocked 三道闸：档位 / 能力开关 / llm_cmd。返回空串表示可以跑。
 func llmBlocked(db *store.DB, key string) string {
-	if !tier.Allows(tier.Resolve(db.Tier()), key) {
+	if !tier.Usable(db, key) {
 		return "base 档不调模型（先 mnemo init --tier pro）"
 	}
 	if !modelcfg.Enabled(db, key) {

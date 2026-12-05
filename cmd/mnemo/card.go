@@ -7,7 +7,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nekoleamo/mnemo/internal/digest"
-	"github.com/nekoleamo/mnemo/internal/modelcfg"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -58,11 +57,8 @@ func cardBuildCmd() *cobra.Command {
 			}
 			if writer == "llm" {
 				// pro 档能力：base 档直接拒绕，而不是偷偷退化成 extractive（那样人以为写了，其实没写）
-				if err := requireTierFor(db, "card-refine"); err != nil {
+				if err := requireCap(db, "card-refine"); err != nil {
 					return err
-				}
-				if !modelcfg.Enabled(db, "card-refine") {
-					return fmt.Errorf("card-refine 开关没开：mnemo model on card-refine（配了 llm_cmd 才自动跑）")
 				}
 				if importPath != "" {
 					_, _, err := importCardLLM(db, importPath, fromPath, out)

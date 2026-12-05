@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nekoleamo/mnemo/internal/modelcfg"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -23,6 +24,11 @@ func relFixture(t *testing.T) (dbPath, sessionID string, evID int64) {
 	}
 	defer db.Close()
 	if err := db.MetaSet("tier", "pro"); err != nil { // 关系层是 pro 能力（模型离线跑，但仍是模型）
+		t.Fatal(err)
+	}
+	// 回写路径过 requireCap：档位 + 开关两道闸（2026-12-04 起开关真的接线了，
+	// 之前 `model off rel-extract` 是死键，所以这些用例从没开过它）。
+	if err := modelcfg.SetEnabled(db, "rel-extract", true); err != nil {
 		t.Fatal(err)
 	}
 	sid := "01cli0000-aaaa-bbbb-cccc-dddddddddddd"

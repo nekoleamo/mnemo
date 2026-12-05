@@ -307,14 +307,13 @@ func TestModelTestCoversEveryOfflineCap(t *testing.T) {
 	if err := db.MetaSet("tier", "pro"); err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range tier.ModelCaps() {
-		if c.Kind != tier.ModelOffline {
-			continue
-		}
+	// 遍历 ProCaps 而不是 ModelOffline：`mcp-remember` 是"零模型但只在 pro"的写路径，
+	// 它同样要有探活（以前靠 Kind=ModelOffline 混进这个循环，现在靠 Gate）。
+	for _, c := range tier.ProCaps() {
 		out, err := runCLI(t, "model", "test", c.Key, "--db", dbPath)
 		// 没配 llm_cmd 时应该报"还没配离线批处理命令"，而不是"不需要模型"
 		if err != nil && strings.Contains(err.Error(), "不需要模型") {
-			t.Fatalf("%s 是 model-offline 能力，探活却报「不需要模型」（switch 漏了这个 key）", c.Key)
+			t.Fatalf("%s 是 pro 能力，探活却报「不需要模型」（switch 漏了这个 key）", c.Key)
 		}
 		if strings.Contains(out, "不需要模型") {
 			t.Fatalf("%s 探活输出错误：%s", c.Key, out)
@@ -349,5 +348,106 @@ func TestModelLsMarksWritePaths(t *testing.T) {
 	}
 	if !strings.Contains(out, "写路径：没有开关与配置") {
 		t.Fatalf("应说明写路径没有开关：\n%s", out)
+	}
+}
+
+// TestCapSwitchIsWired 三处"只查档位"的入口必须真的看开关。
+//
+// 2026-12-04 之前 `page-llm` / `rel-extract` / `note-contradict` 的入口只过 requireTierFor，
+// 不查 modelcfg.Enabled —— `mnemo model off page-llm` 敲完照跑，而 `model ls` 显示 [关]。
+// 这类"旋钮不接线"比没有旋钮更坏：人以为自己关掉了。
+func TestCapSwitchIsWired(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.MetaSet("tier", "pro"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cap  string
+		args []string
+	}{
+		{"page-llm", []string{"page", "build", "--writer", "llm", "--db", dbPath}},
+		{"note-contradict", []string{"note", "links", "--judge", "--db", dbPath}},
+	} {
+		if err := modelcfg.SetEnabled(db, tc.cap, false); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runCLI(t, tc.args...)
+		if err == nil || !strings.Contains(err.Error(), "没开") {
+			t.Fatalf("%s 关了还跑：err=%v", tc.cap, err)
+		}
+		// 开了之后必须过闸（下一步报的是"没素材/两段式"，不再是"没开"）
+		if err := modelcfg.SetEnabled(db, tc.cap, true); err != nil {
+			t.Fatal(err)
+		}
+		_, err = runCLI(t, tc.args...)
+		if err != nil && strings.Contains(err.Error(), "没开") {
+			t.Fatalf("%s 开了还说没开：%v", tc.cap, err)
+		}
+	}
+}
+
+// TestDoctorCapabilityHealth 体检要看得见"能力的四要素互相矛盾"。
+//
+// 三种矛盾各一条：开关开着但档位不允许（死键的另一半）、开着但没通道、档位允许且数据在但开关关着。
+// 这三条以前都要靠人踩：`cap_digest=1` 却没配 llm_cmd，`doctor` 一句不吭。
+func TestDoctorCapabilityHealth(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.MetaSet("tier", "pro"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_LLM_CMD", "")
+
+	// ① 开着但没通道
+	if err := modelcfg.SetEnabled(db, "digest", true); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	if !strings.Contains(out, "digest 开着，但没有可用通道") {
+		t.Fatalf("开着却没通道应报出来：\n%s", out)
+	}
+
+	// ② 开着但档位不允许（把库切回 base）
+	if err := db.MetaSet("tier", "base"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_TIER", "")
+	out, _ = runCLI(t, "doctor", "--db", dbPath)
+	if !strings.Contains(out, "digest 开着，但当前档位（base）下它一次都不会跑") {
+		t.Fatalf("开关开着却被档位挡着，应报出来：\n%s", out)
+	}
+
+	// ③ 档位允许、数据都在、只差一个开关：文档段向量（造一行向量数据）
+	if err := db.MetaSet("tier", "pro"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_DOC_VECTOR", "")
+	if err := modelcfg.SetEnabled(db, "doc-vector", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO docs(root, rel, lang, bytes, mtime, updated_at) VALUES ('/tmp','x.md','zh',10,1,1)`); err != nil {
+		t.Fatalf("造文档：%v", err)
+	}
+	// 文档段向量：embeddings 里有一行 doc 段就算"数据在"（DocVectorCoverage 就是这么数的）
+	if _, err := db.W().Exec(`INSERT INTO doc_chunks(doc_id, line_from, line_to, text, text_bigram, heading, text_rel, built_at)
+		VALUES (1, 1, 1, '沙箱', '沙箱', '', '', 1)`); err != nil {
+		t.Fatalf("造文档段：%v", err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO embeddings(chunk_kind, chunk_id, model, dim, vec)
+		VALUES ('doc', 1, 'm', 4, x'00000000')`); err != nil {
+		t.Fatalf("造文档段向量：%v", err)
+	}
+	out, _ = runCLI(t, "doctor", "--db", dbPath)
+	if !strings.Contains(out, "doc-vector 关着，但它产出的数据都在") {
+		t.Fatalf("数据在而开关关着，应提示只差一个开关：\n%s", out)
 	}
 }

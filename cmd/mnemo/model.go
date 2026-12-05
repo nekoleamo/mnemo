@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -56,21 +58,30 @@ func modelLsCmd(dbPath *string) *cobra.Command {
 			defer db.Close()
 			out := cmd.OutOrStdout()
 			t := tier.Resolve(db.Tier())
+			if format == "md" {
+				// 生成 markdown 能力表：docs/架构-档位边界.md 里那一块就是它，
+				// 手工抄过一次已经错账（9 缺 3 多），所以现在只认生成结果。
+				fmt.Fprint(out, tier.MarkdownTable())
+				return nil
+			}
 			if format == "json" {
 				// GUI/脚本用：与 mnemo config dump 的 capabilities 字段同构
 				type capJSON struct {
-					Key, Name, Kind                string
-					Enabled, Available, NeedsModel bool
-					Fields                         []string
-					Note                           string
+					Key, Name, Kind                                  string
+					Enabled, Available, NeedsModel, NeedsPro, Killed bool
+					Switch, Probe, Note                              string
+					EnvOnly                                          bool
+					Fields                                           []string
 				}
 				var caps []capJSON
 				for _, mc := range modelcfg.Caps(db) {
 					caps = append(caps, capJSON{
 						Key: mc.Key, Name: mc.Name, Kind: mc.Kind, Enabled: mc.Enabled,
-						Available:  tier.Allows(t, mc.Key),
+						Available: tier.Allows(t, mc.Key), Killed: tier.Killed(mc.Key),
 						NeedsModel: mc.Kind == "model" || mc.Kind == "model-offline",
-						Fields:     mc.Fields, Note: mc.Note,
+						NeedsPro:   true,
+						Switch:     mc.Switch, EnvOnly: mc.EnvOnly, Probe: mc.Probe,
+						Fields: mc.Fields, Note: mc.Note,
 					})
 				}
 				return json.NewEncoder(out).Encode(map[string]any{
@@ -83,7 +94,8 @@ func modelLsCmd(dbPath *string) *cobra.Command {
 				// 写路径（如 mcp-remember）**没有开关也没有配置**：它只看档位。
 				// 这里显示 `[关]` 会让人以为 `mnemo model on` 能打开它 —— 那正是本项目
 				// 反复要防的"死键"（校准日志说改了、行为一动不动）。
-				writePath := len(c.Fields) == 0 && c.Kind == string(tier.ModelOffline)
+				// 判据用 spec 里的探活方式（probe=write-path），不再靠"Fields 为空 + Kind"猜。
+				writePath := c.Probe == string(modelcfg.ProbeWritePath)
 				switch {
 				case writePath:
 					state = "—"
@@ -91,13 +103,24 @@ func modelLsCmd(dbPath *string) *cobra.Command {
 					state = "开"
 				}
 				gate := ""
-				if t != tier.Pro {
+				switch {
+				case tier.Killed(c.Key):
+					// 总开关关掉与"档位不够"是两回事：前者是人主动关的（MNEMO_CAP_*），
+					// 提示必须说出来，否则人去 mnemo init --tier pro 也打不开。
+					gate = "  ← 被 " + tier.KillSwitchEnv(c.Key) + "=0 关掉"
+				case !tier.Allows(t, c.Key):
 					gate = "  ← 当前档位不可用（mnemo init --tier pro）"
 				}
 				fmt.Fprintf(out, "  [%s] %-16s %s%s\n", state, c.Key, c.Name, gate)
-				if writePath {
+				switch {
+				case writePath:
 					fmt.Fprintf(out, "       写路径：没有开关与配置，只看档位（base 档不写）\n")
-				} else if len(c.Fields) > 0 {
+				case c.EnvOnly:
+					fmt.Fprintf(out, "       开关：%s（值非空即开，清空即关；model on/off 对它无效）\n", c.Switch)
+				case len(c.Fields) > 0:
+					fmt.Fprintf(out, "       配置：%s\n", strings.Join(c.Fields, " · "))
+				}
+				if !writePath && c.EnvOnly && len(c.Fields) > 0 {
 					fmt.Fprintf(out, "       配置：%s\n", strings.Join(c.Fields, " · "))
 				}
 			}
@@ -118,7 +141,7 @@ func modelLsCmd(dbPath *string) *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&format, "format", "text", "输出格式：text|json")
+	c.Flags().StringVar(&format, "format", "text", "输出格式：text|json|md（md = 能力表 markdown，文档里那块就是它）")
 	return c
 }
 
@@ -179,8 +202,9 @@ func modelToggleCmd(dbPath *string, on bool) *cobra.Command {
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s：%s\n", key, state)
 			if on {
+				spec, _ := modelcfg.Spec(key)
 				for _, f := range modelcfg.Fields(db) {
-					for _, need := range capFieldsOf(key) {
+					for _, need := range spec.Fields {
 						if f.Key == need && f.Value == "" {
 							fmt.Fprintf(cmd.OutOrStdout(), "提示：还缺配置 %s（mnemo model set %s <值>）\n", need, need)
 						}
@@ -225,8 +249,12 @@ func modelTestCmd(dbPath *string) *cobra.Command {
 // "界面上说能连、命令行连不上"这种分叉最难查。差只差超时（CLI 10 s、界面 3 s）。
 // 返回的是不带 ✓ 的人话（界面直接把它写进 meta 显示）。
 func capPing(ctx context.Context, db *store.DB, key string, timeout time.Duration) (string, error) {
-	switch key {
-	case "vector-embed", "vector-build":
+	cap, ok := modelcfg.Spec(key)
+	if !ok {
+		return "", fmt.Errorf("能力 %q 不需要模型，无需测试", key)
+	}
+	switch modelcfg.Probe(cap.Probe) {
+	case modelcfg.ProbeEmbed:
 		cfg := retrieve.ResolveEmbed(db)
 		if !cfg.Configured() {
 			return "", fmt.Errorf("pro 档还没配 embedding 目标（没有内置默认值）：\n" +
@@ -243,13 +271,36 @@ func capPing(ctx context.Context, db *store.DB, key string, timeout time.Duratio
 		}
 		return fmt.Sprintf("embedding 可用：%s · %s（%s）", cfg.URL, cfg.Model,
 			time.Since(t0).Round(time.Millisecond)), nil
-	case "mcp-remember":
+	case modelcfg.ProbeRerank:
+		// 本地 cross-encoder：真相是地址非空 + 服务能连上（连不上就静默放行原顺序，等于没开）。
+		url := strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL"))
+		if url == "" {
+			return "", fmt.Errorf("没配 MNEMO_RERANK_URL：本地重排默认关（留空 = 完全回滚）\n" +
+				"  要开：export MNEMO_RERANK_URL=http://127.0.0.1:18202/rerank（llama.cpp --rerank）")
+		}
+		pctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		t0 := time.Now()
+		req, err := http.NewRequestWithContext(pctx, http.MethodGet, strings.TrimSuffix(url, "/rerank")+"/health", nil)
+		if err != nil {
+			return "", fmt.Errorf("重排地址不像 URL（%s）：%w", url, err)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("连不上 %s：%w\n重排挂了只会放行原顺序（等于没开），不会让召回报错", url, err)
+		}
+		res.Body.Close()
+		if res.StatusCode != 200 {
+			return "", fmt.Errorf("%s/health 返回 %d：重排通道不可用（同一路径会静默放行原顺序）", url, res.StatusCode)
+		}
+		return fmt.Sprintf("重排通道可用：%s（%s）", url, time.Since(t0).Round(time.Millisecond)), nil
+	case modelcfg.ProbeWritePath:
 		// 写路径不调模型：探活只确认"档位够 + 有来源会话"，免得把 LLM 通道的问题报成写不进去。
-		if tier.Resolve(db.Tier()) != tier.Pro {
-			return "", fmt.Errorf("remember 只在 pro 档可用（当前 %s）：base 档承诺纯读取", db.Tier())
+		if !tier.Usable(db, key) {
+			return "", fmt.Errorf("%s 只在 pro 档可用（当前 %s）：base 档承诺纯读取", key, db.Tier())
 		}
 		return "写路径可用（pro 档；来源会话由 MCP 环境的 MNEMO_SESSION / PI_SESSION_ID 提供）", nil
-	case "note-refine", "synth-generate", "page-llm", "card-refine", "fact-extract", "deep-rerank", "note-contradict", "digest", "rel-extract":
+	case modelcfg.ProbeLLM:
 		// 两条通道：llm_cmd（外部批处理，优先）或内置端点（llm_endpoint + llm_model）。
 		if tmpl := strings.TrimSpace(modelcfg.Get(db, "llm_cmd")); tmpl != "" {
 			bin, rest := modelcfg.Run(tmpl, "IN.jsonl", "OUT.jsonl")
@@ -280,16 +331,4 @@ func capPing(ctx context.Context, db *store.DB, key string, timeout time.Duratio
 			cfg.URL, cfg.Model, time.Since(t0).Round(time.Millisecond)), nil
 	}
 	return "", fmt.Errorf("能力 %q 不需要模型，无需测试", key)
-}
-
-func capFieldsOf(key string) []string {
-	switch key {
-	case "vector-embed", "vector-build":
-		return []string{"embed_url", "embed_model", "embed_key_env"}
-	case "note-refine", "synth-generate", "page-llm", "card-refine", "fact-extract", "deep-rerank", "note-contradict", "digest", "rel-extract":
-		return []string{"llm_cmd", "llm_endpoint", "llm_model", "llm_key_env"}
-	case "mcp-remember":
-		return nil // 写路径没有可配项（会话 id 来自 MCP 进程环境）
-	}
-	return nil
 }

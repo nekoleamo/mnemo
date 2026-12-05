@@ -42,7 +42,7 @@ const refinePrompt = `把下面这句改写成一条「自包含的长期笔记�
 //
 // 由 `mnemo maintain` 调用 —— 于是改写也变成"保鲜"的一部分，用户不用记两个命令。
 func runRefineJob(db *store.DB, dbPath string, out io.Writer) (int, error) {
-	if tier.Resolve(db.Tier()) != tier.Pro {
+	if !tier.Usable(db, "note-refine") {
 		return 0, nil
 	}
 	if !modelcfg.Enabled(db, "note-refine") {

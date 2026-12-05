@@ -317,7 +317,7 @@ func entRelImportCmd() *cobra.Command {
 				return err
 			}
 			defer db.Close()
-			if err := requireTierFor(db, "rel-extract"); err != nil {
+			if err := requireCap(db, "rel-extract"); err != nil {
 				return err
 			}
 			enabled, err := store.RelTypesFromEnvList(os.Getenv("MNEMO_REL_TYPES"))

@@ -80,35 +80,82 @@ const (
 // NeedsModel 这种实现方式是否需要模型。
 func (k Kind) NeedsModel() bool { return k == Model || k == ModelOffline }
 
+// Gate 档位闸门：这条能力是不是"只在 pro 档存在"。
+//
+// 为什么与 Kind 正交：Kind 答"要不要模型"，Gate 答"要不要 pro"。绝大多数时候两者同向，
+// 但有一个例外 —— `mcp-remember`（agent 把结论写回库）**一次模型都不调**，却只该在 pro 档出现
+// （base 档承诺纯读取）。2026-12-04 之前它靠 `Kind: ModelOffline` 冒充"要模型"来借闸门，
+// 代价是 `model on/off` 对它没意义、`mnemo model ls` 得靠探活方式特判、GUI 里
+// `needs_model` 是假话 —— 一份自认撒谎的表，比没有表更难守。
+type Gate string
+
+const (
+	GateNone Gate = ""    // 不额外限制：零模型能力对 base 可见
+	GatePro  Gate = "pro" // 只在 pro 档：即使不调模型
+)
+
+// NeedsPro 这项能力是否需要 pro 档（要模型的能力天然需要）。
+func (c Capability) NeedsPro() bool { return c.Kind.NeedsModel() || c.Gate == GatePro }
+
 // Capability 一项能力。
 type Capability struct {
-	Key     string // 稳定的键（env 开关、文档、status 输出都用它）
-	Name    string // 人看的名字
-	Kind    Kind
-	Default bool   // 默认是否启用
-	Note    string // 一句话说明，含"实测收益/代价"这种能据以决策的信息
+	Key      string // 稳定的键（env 开关、文档、status 输出都用它）
+	Name     string // 人看的名字
+	Kind     Kind
+	Gate     Gate   // 额外的档位闸门（只有"零模型但只属于 pro"的能力才写）
+	Default  bool   // 默认是否启用
+	Note     string // 一句话结论（"值不值得开"），数字放 Evidence
+	Evidence Evidence
+	Env      []string // 这条能力拥有的旋钮（`MNEMO_CAP_<KEY>=0` 会把它们置 0；只对零模型能力生效）
+}
+
+// Evidence 一条能力的实测依据：哪套集、什么口径、两档各多少。
+//
+// 为什么单独成字段：数字混在 Note 里就没人知道它是哪次实验、分母多少。
+// 2026-12-04 对账时同一句"复述 60"在两个文件里是 5/13/18 → 10/21/27（n=28）
+// 与 12/21/34 → 17/42/51（n=60）—— 两套都对，但读者无法判断该按哪个决策。
+//
+// 纪律：
+//   - 这里是"当时那次决定性实验"，**当前基线只在 README §四**，不要两边都写；
+//   - 有三元组数字就必须有 Set（`TestNotesCarryProvenance` 会拦）；
+//   - Date 按实测那天写，找不到就别编（留空比编一个更诚实）。
+type Evidence struct {
+	Set  string // 评测集 basename，如 "paraphrase-60"
+	Date string // 口径日期 YYYY-MM-DD
+	N    int    // 分母（0 = 不写）
+	Base string // base 档当时的值，如 "5/13/18" 或 "895@8"
+	Pro  string // pro 档当时的值（空 = 那套集只跑了一档）
 }
 
 // All 能力总表 —— **加新通道必须在这里登记**。
 //
 // 排序：先按档位（base 全部在前），再按重要性。
-var All = []Capability{
+//
+// 它是私有的：能力表是"唯一事实源"，允许任何包 append/replace 就等于允许别人改真相
+// （测试里最容易发生：一次 append 让后面的用例看到多出来的能力）。要读就用 All()。
+var all = []Capability{
 	// ---- base：零模型 ----
 	{Key: "fts", Name: "词法召回（FTS + bigram + trigram）", Kind: Lexical, Default: true,
 		Note: "主链路；950 精确集 hit@8 895"},
 	{Key: "synth-template", Name: "模板问（会话画像 → 模板句）", Kind: Lexical, Default: true,
+		Env:  []string{"MNEMO_PRIOR_TEMPLATE"},
 		Note: "零模型，455/480 会话覆盖"},
 	{Key: "synth-doc2query", Name: "合成问（doc2query，离线生成后导入）", Kind: Imported, Default: true,
+		Env:  []string{"MNEMO_PRIOR_SYNTH", "MNEMO_PRIOR_SYNTH_EN"},
 		Note: "生成用过模型，但**运行时零调用**；377/480 覆盖，复述集主力"},
 	{Key: "notes", Name: "笔记层（结论召回）", Kind: Imported, Default: true,
-		Note: "w=0.4 + 标识符降权；notes-20 10/10/10"},
+		Env:      []string{"MNEMO_PRIOR_NOTE", "MNEMO_NOTE_IDENT", "MNEMO_NOTE_PROJ_BONUS", "MNEMO_NOTE_OFFPROJECT", "MNEMO_NOTE_MIN", "MNEMO_NOTE_GATE", "MNEMO_NOTE_GATE_MIXED", "MNEMO_PRIOR_IMPORTANCE"},
+		Note:     "w=0.4 + 标识符降权；笔记层的问题只有它答得出来（hit@k 持平就算赢）",
+		Evidence: Evidence{Set: "notes-20", N: 20, Base: "10/10/10"}},
 	{Key: "page", Name: "页层（人工/抽取式页，成员是会话）", Kind: Derived, Default: true,
+		Env:  []string{"MNEMO_PRIOR_PAGE", "MNEMO_PAGE_IDENT", "MNEMO_PAGE_MEMBER", "MNEMO_PAGE_OFFPROJECT", "MNEMO_PAGE_MIN", "MNEMO_PAGE_GATE", "MNEMO_PAGE_EXPAND", "MNEMO_PAGE_EXPAND_KEEP", "MNEMO_PAGE_EXPAND_MARGIN", "MNEMO_PAGE_EXPAND_MIN_TERMS"},
 		Note: "手写页 w=0.25；hit@k 中性，价值在'点进去能看懂'"},
 	{Key: "page-extractive", Name: "抽取式写页（零模型）", Kind: Derived, Default: true,
 		Note: "质量 1.80 > 模型写 1.60，0 token / 1.5 s（20 簇）"},
 	{Key: "cluster", Name: "会话聚类底座（LSA 坐标，供 page build 用）", Kind: Derived, Default: true,
 		Note: "离线 SVD，零模型；**不再作为召回通道**（做过，零收益 §18），只给页提供簇"},
 	{Key: "doc", Name: "外部文档层（索引目录文本；命中挂尾，不占排名）", Kind: Derived, Default: true,
+		Env: []string{"MNEMO_PRIOR_DOC", "MNEMO_DOC_MODE", "MNEMO_DOC_TAIL", "MNEMO_DOC_TAIL_N", "MNEMO_DOC_IDENT", "MNEMO_DOC_PATH", "MNEMO_DOC_MIN", "MNEMO_DOC_GATE", "MNEMO_DOC_IDENT_GATE"},
 		Note: "索引后默认可用：命中挂在真实结果之后（Tail=true），" +
 			"全量评测集指标一字不差、延迟 +0~1 ms；提问式查询才挂、inject 永不读（MNEMO_DOC_TAIL=0 可关）。" +
 			"独立入口 doc find 命中 8/10；混排（MNEMO_DOC_MODE=mix）会拖累精确集 856→823，别开"},
@@ -119,11 +166,20 @@ var All = []Capability{
 
 	// ---- pro：需要模型 ----
 	{Key: "vector-embed", Name: "embedding 向量召回（本机 0.6B 为现役）", Kind: Model, Default: false,
-		Note: "pro 档默认开；复述 60 从 12/21/34 → 17/42/51，主链路 p50 14→40 ms。" +
-			"本机只常驻 0.6B（200 MB / 25 ms）；4B 与线上是升级项，见 docs/embedding-选型.md"},
+		Env: []string{"MNEMO_VECTOR", "MNEMO_VECTOR_MAIN", "MNEMO_PRIOR_VECTOR", "MNEMO_VECTOR_MIN", "MNEMO_VECTOR_TOP",
+			"MNEMO_VECTOR_SIM", "MNEMO_VECTOR_WEAK", "MNEMO_VECTOR_GATE", "MNEMO_VECTOR_GATE_EN", "MNEMO_VECTOR_GATE_EN_WORDS",
+			"MNEMO_VECTOR_GATE_EN_STOP", "MNEMO_VECTOR_GATE_EN_W", "MNEMO_VECTOR_EN_BOOST", "MNEMO_VECTOR_FALLBACK",
+			"MNEMO_VECTOR_ON_WEAK", "MNEMO_VECTOR_TIMEOUT_MS", "MNEMO_VECTOR_LEN_DAMP", "MNEMO_VECTOR_RERANK", "MNEMO_VECTOR_NOTE_DAMP"},
+		Note: "pro 档默认开；这是它值不值得开的决定性实验，**当前基线看 README §四**。" +
+			"主链路 p50 14→40 ms。本机只常驻 0.6B（200 MB / 25 ms）；4B 与线上是升级项，见 docs/embedding-选型.md",
+		Evidence: Evidence{Set: "paraphrase-60", Date: "2026-11-29", N: 60, Base: "12/21/34", Pro: "17/42/51"}},
 	{Key: "vector-build", Name: "构建会话向量（调 embedding 服务）", Kind: Model, Default: false,
 		Note: "离线一次，480 会话约 3.5 分钟"},
 	{Key: "rerank-local", Name: "本地 cross-encoder 重排（llama.cpp --rerank，只动头部名次）", Kind: Model, Default: false,
+		// MNEMO_RERANK_URL 也登记进来（它是开关本身）—— 但不会被置 0：ApplyKillSwitches
+		// 只动零模型能力，pro 能力的关闭走 Allows/MNEMO_CAP_，否则置 "0" 会被当成一个地址。
+		Env: []string{"MNEMO_RERANK_URL", "MNEMO_RERANK_TOPN", "MNEMO_RERANK_INJECT_TOPN", "MNEMO_RERANK_TIMEOUT_MS",
+			"MNEMO_RERANK_DOC_BYTES", "MNEMO_RERANK_TEXT", "MNEMO_RERANK_GATE", "MNEMO_RERANK_LANG"},
 		Note: "默认关（MNEMO_RERANK_URL 留空即完全回滚）；开时头部 20 候选重排，" +
 			"20 段 p50 215 ms / p95 290 ms（M3，-ngl 99 -t 8），服务挂了/超时一律放行原顺序。" +
 			"paraphrase-60 hit@1 实测见 docs/embedding-选型.md §6.6"},
@@ -141,19 +197,20 @@ var All = []Capability{
 	{Key: "page-llm", Name: "模型写页（读会话片段写'为什么'）", Kind: ModelOffline, Default: false,
 		Note: "实测 20 簇 0.0939 元 / 193 s，质量 1.60 不如抽取式 1.80；默认关"},
 	{Key: "fact-extract", Name: "事实层抽取（会话 → subject/claim/出处）", Kind: ModelOffline, Default: false,
+		Env: []string{"MNEMO_PRIOR_FACT", "MNEMO_FACT_DEBUG", "MNEMO_FACT_MIN", "MNEMO_FACT_TOP"},
 		Note: "只进 reflect 当证据，**不参与召回排名**（所以换模型/重跑都不改变 hit@k）；" +
 			"同 (project, subject) 的新事实取代旧事实"},
-	{Key: "mcp-remember", Name: "MCP 记忆块写入（agent 把结论写回库，落 pending 笔记）", Kind: ModelOffline, Default: false,
+	{Key: "mcp-remember", Name: "MCP 记忆块写入（agent 把结论写回库，落 pending 笔记）", Kind: Imported, Gate: GatePro, Default: false,
 		Note: "**只在 pro 档**：base 档承诺纯读取。写入必须带来源会话，且是 pending（人确认后才进召回）——" +
-			"否则 agent 会把自己的误判当历史证据再读回来。登记成 model-offline 只是为了借用档位闸，" +
-			"它本身不调模型（所以 `model on/off` 对它没有意义）"},
+			"否则 agent 会把自己的误判当历史证据再读回来。它一次模型都不调：限制它的是 Gate=pro，不是 Kind"},
 	{Key: "digest", Name: "周报归纳（把这周的笔记/事实/页编成带引用的一条条要点）", Kind: ModelOffline, Default: false,
 		Note: "两段式：喂已落库的**结论**而不是原始 transcript；每条必须带 note:/fact:/page: 引用，落库为 pending 笔记"},
 	{Key: "rel-extract", Name: "关系层（两段式：实体之间 4 类闭集关系 + 必带证据）", Kind: ModelOffline, Default: false,
-		Note: "**已判否（2026-11-29，四轮实验）：密度 0.31/0.35/0.10/0.28/0.13、精度 71%→38%**，" +
+		Note: "**已判否（四轮实验，口径见 Evidence）：密度逐轮下降、精度 71%→38%**，" +
 			"瓶颈在素材（卡片是摘要不是断言集）。能力保留作底座，默认关不变；" +
 			"关系现在走写时声明（`note rel`，declared 边），不再从摘要里批量抽；" +
-			"只在 `ent find --rel` / `ent graph` 出现，不进召回排名"},
+			"只在 `ent find --rel` / `ent graph` 出现，不进召回排名",
+		Evidence: Evidence{Set: "rel-set", Date: "2026-11-29"}},
 	{Key: "note-contradict", Name: "笔记边判「结论相反」（结论的演化关系）", Kind: ModelOffline, Default: false,
 		Note: "两段式：只在已有 related 边里挑近邻对判矛盾，判过的写 contradicts / compatible 不再重问。" +
 			"不参与召回排序（边先存在，要不要进排名得先量）"},
@@ -162,29 +219,164 @@ var All = []Capability{
 			"（§88：120 字符一句话必然丢错点；lead 留空 = 用 digest 最好）。能力与两段式管线保留作底座"},
 }
 
+// All 能力总表的一份副本（调用方随便改，改不到真相）。
+func All() []Capability {
+	out := make([]Capability, len(all))
+	copy(out, all)
+	return out
+}
+
 // For 返回该档位下可用的能力（pro = base 超集）。
 func For(t Tier) []Capability {
 	if t == Pro {
-		out := make([]Capability, len(All))
-		copy(out, All)
-		return out
+		return All()
 	}
 	var out []Capability
-	for _, c := range All {
-		if !c.Kind.NeedsModel() {
+	for _, c := range all {
+		if !c.NeedsPro() {
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
+// Source 当前档位的来源。*store.DB 天然满足（它已经有 `Tier() string`），
+// 这里只声明接口，省得 tier 反向依赖 store。
+//
+// 有了它，档位判断就只剩两种写法：`Usable(src, "能力key")` 与 `IsPro(t)` ——
+// 任何地方都不用再写 `tier.Resolve(x.Tier()) == tier.Pro` 这种比较。
+// 区别在改表那天才看得见：比较不会跟着能力变（Kind 改了、能力挪出 pro 了，比较照旧），
+// 而 key 会 —— 能力表是唯一事实源，判断就该按表来。
+//
+// 这条不只是风格：2026-11-24 的边界失守就发生在"比较散落在四处"的代码里。
+// 现在 `TestNoRawTierCompare` 会挡住包外的裸比较。
+type Source interface{ Tier() string }
+
+// Usable 这项能力在**当前档位**下是否可用（env 覆盖也算在内）。
+//
+// 例：`tier.Usable(db, "rerank-local")`，而不是 `tier.Resolve(db.Tier()) == tier.Pro`。
+func Usable(src Source, key string) bool { return Allows(Resolve(src.Tier()), key) }
+
+// UsableIn 同上，但档位来自一个已知的字符串（召回层缓存了 `r.tier()`，不必每轮再取一次库）。
+func UsableIn(dbTier, key string) bool { return Allows(Resolve(dbTier), key) }
+
+// IsPro 当前档位是否带模型能力。
+//
+// 只给"问的是档位本身"的地方用（例如界面上那句「想同时看 pro 就另起一个 --tier pro」）。
+// 问"这条能力能不能用"要写 Usable —— 它会随能力表变化，IsPro 不会。
+func IsPro(t Tier) bool { return t == Pro }
+
+// unownedPrefixes 不挂在任何能力上的旋钮，以及"为什么它没有 kill switch"。
+//
+// 与 Capability.Env 一起被 `TestCapabilityEnvCoversRegistry` 检查（在 internal/retrieve 里，
+// 因为注册表在那边）：registry 里每个旋钮**要么**被某条能力拥有，**要么**在这里有一条理由。
+// 为什么要有这一半：能力表说"`MNEMO_CAP_NOTES=0` 会关掉笔记"，就得保证笔记的旋钮一个不漏；
+// 而"关掉一个融合权重"根本不是关能力（`MNEMO_RRF_K=0` 会把名次分算成 0），列出来反而危险。
+var unownedPrefixes = []struct{ Prefix, Why string }{
+	{"MNEMO_RRF", "融合常数（名次分公式），改它等于改所有通道的相对权重，没有\"关掉\"语义"},
+	{"MNEMO_LANE_", "候选生成（lane）：置 0 会缺候选而不是关一条能力"},
+	{"MNEMO_PER_SESSION_TOP", "截断规则：每条会话最多进几个候选"},
+	{"MNEMO_TIE_RECENCY", "并列时的取舍规则"},
+	{"MNEMO_PARTIAL_", "部分词兜底路（主链路补召回）"},
+	{"MNEMO_OR_", "OR 兜底路（主链路补召回）"},
+	{"MNEMO_COV_", "覆盖度旁路（只在候选不足时启用）"},
+	{"MNEMO_WEAK_INJECT", "弱命中注入阈值（注入条数的闸，不是一条能力）"},
+	{"MNEMO_PRIOR_TITLE", "标题先验：作用于**全部**查询的排序，关掉不是\"关一条能力\"而是整体降级"},
+	{"MNEMO_PRIOR_PATH", "路径先验：同上（全局排序项）"},
+	{"MNEMO_PRIOR_TURN", "轮次先验：同上"},
+	{"MNEMO_PRIOR_TOOLCALL", "工具调用先验：同上"},
+	{"MNEMO_PRIOR_MATCHES", "命中数权重：同上"},
+	{"MNEMO_PRIOR_RECENCY", "时间衰减：同上"},
+	{"MNEMO_TITLE_", "标题通道（会话不在会话表里的兜底路，没有独立能力 key）"},
+	{"MNEMO_NOTE_REL_", "笔记边的调参：边由 note links 建，没有独立能力 key"},
+	{"MNEMO_NOTE_CONFLICT", "笔记矛盾标记（写法与 above 不同：0 = 不过滤）"},
+	{"MNEMO_ONEHOP", "引用链一跳传播：能力表里没有独立 key（README §二 判否，默认关）"},
+	{"MNEMO_CARD_", "会话卡通道：卡片由 card build 产出，没有独立能力 key（默认关）"},
+	{"MNEMO_PRIOR_CARD", "会话卡的召回权重（同上：没有独立能力 key，默认 0）"},
+	{"MNEMO_EMBED_", "embedding 目标（地址/模型/key）：这是配置项，开关是 MNEMO_VECTOR / MNEMO_DOC_VECTOR"},
+}
+
+// UnownedReason 这个旋钮为什么没有能力归属（空串 = 它必须被某条能力拥有）。
+func UnownedReason(knob string) string {
+	for _, u := range unownedPrefixes {
+		if strings.HasPrefix(knob, u.Prefix) {
+			return u.Why
+		}
+	}
+	return ""
+}
+
+// KillSwitchEnv 能力的总开关环境变量名：`mnemo_cap_notes=0` 那种写法统一到 `MNEMO_CAP_<KEY>`。
+func KillSwitchEnv(key string) string {
+	return "MNEMO_CAP_" + strings.ToUpper(strings.ReplaceAll(key, "-", "_"))
+}
+
+// Killed 这条能力是否被 `MNEMO_CAP_<KEY>=0` 关掉。
+//
+// 为什么需要它：118 个旋钮各自能调参数，却没有一个"关掉这条能力"的统一入口 ——
+// 做消融时只能去读代码拼环境变量（README 里那些消融表就是这么来的，读者无法复现）。
+// 现在一条能力一个总开关，命名与服务端的 `MNEMO_VECTOR` / `MNEMO_DOC_VECTOR` 同一个形状。
+//
+// 约定：只有 `0`/`off`/`false` 表示"关"，其它值（含 `1`）**不强制开** ——
+// 默认关的纪律（需要模型的能力一律 opt-in）不能被一个环境变量绕过。
+func Killed(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(KillSwitchEnv(key)))) {
+	case "0", "off", "false":
+		return true
+	}
+	return false
+}
+
+// LookupEnv 这条能力声明的旋钮（没登记 = nil）。
+func LookupEnv(key string) []string {
+	if c, ok := Lookup(key); ok {
+		return c.Env
+	}
+	return nil
+}
+
+// KillApplied 关掉一条能力时实际置 0 了哪些旋钮（给启动时的那行提示用）。
+type KillApplied struct {
+	Key  string
+	Name string
+	Env  []string
+}
+
+// ApplyKillSwitches 把 `MNEMO_CAP_<KEY>=0` 落到实处：零模型能力的召回**不查 tier**，
+// 光让 Allows 返回 false 拦不住它们，所以只能把它们的旋钮置 0（`envFloat` 见到 0 就是"这条通道关"）。
+//
+// 只处理零模型能力：pro 能力的闸门本来就走 `Allows`（那里已经能看见 Killed），
+// 而把它们旋钮置 0 有反噬 —— `MNEMO_RERANK_URL=0` 会被当成一个地址。
+//
+// 副作用要说清：这里是 `os.Setenv`，**子进程继承**（`mnemo` 自 spawn 的后台维护也会带着 0 跑）——
+// 语义一致（能力确实关了），但排查环境时要知道它是被启动时改过的。
+func ApplyKillSwitches(setenv func(k, v string) error) []KillApplied {
+	var out []KillApplied
+	for _, c := range all {
+		if c.NeedsPro() || !Killed(c.Key) || len(c.Env) == 0 {
+			continue
+		}
+		for _, e := range c.Env {
+			_ = setenv(e, "0")
+		}
+		out = append(out, KillApplied{Key: c.Key, Name: c.Name, Env: c.Env})
+	}
+	return out
+}
+
 // Allows 该档位能不能用这项能力。
+//
+// 总开关（`MNEMO_CAP_<KEY>=0`）在这里生效：它压过档位与能力专属开关 —— "我要它闭嘴"优先于
+// "这一档准不准"，否则关掉一条能力还得先想它在哪一档。
 func Allows(t Tier, key string) bool {
 	c, ok := Lookup(key)
 	if !ok {
 		return false // 没登记 = 不许用（宁可少做，不可悄悄加一条模型路径）
 	}
-	if c.Kind.NeedsModel() {
+	if Killed(key) {
+		return false
+	}
+	if c.NeedsPro() {
 		return t == Pro
 	}
 	return true
@@ -192,7 +384,7 @@ func Allows(t Tier, key string) bool {
 
 // Lookup 按 key 查能力。
 func Lookup(key string) (Capability, bool) {
-	for _, c := range All {
+	for _, c := range all {
 		if c.Key == key {
 			return c, true
 		}
@@ -200,10 +392,24 @@ func Lookup(key string) (Capability, bool) {
 	return Capability{}, false
 }
 
+// ProCaps 只属于 pro 的能力 = 要模型的 + 显式 Gate=pro 的（如 mcp-remember）。
+//
+// 界面与探活遍历它，而不是 ModelCaps：`mnemo model ls` 要能列出"这个能力只在 pro 才有"，
+// 而 `model test` 也要能探 mcp-remember 这条纯写路径（它不调模型，但确实要 pro）。
+func ProCaps() []Capability {
+	var out []Capability
+	for _, c := range all {
+		if c.NeedsPro() {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // ModelCaps 需要模型的能力（pro 独有）。
 func ModelCaps() []Capability {
 	var out []Capability
-	for _, c := range All {
+	for _, c := range all {
 		if c.Kind.NeedsModel() {
 			out = append(out, c)
 		}

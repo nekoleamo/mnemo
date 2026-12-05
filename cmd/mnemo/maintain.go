@@ -705,7 +705,7 @@ func noteProposeLimit(backlog int) noteProposeQuota {
 // 与 incrementalVectors（会话向量）分开：两者判据不同（会话按"有没有新事件"，
 // 文档按 docs.mtime+bytes 水位），失败互不牵连 —— 文档向量挂了不该拖住会话侧。
 func incrementalDocVectors(ctx context.Context, db *store.DB, limit int) (int, error) {
-	if !tier.Allows(tier.Resolve(db.Tier()), "doc-vector") {
+	if !tier.Usable(db, "doc-vector") {
 		return 0, nil
 	}
 	cfg := retrieve.ResolveEmbed(db)
@@ -729,7 +729,7 @@ func incrementalDocVectors(ctx context.Context, db *store.DB, limit int) (int, e
 // 一次补 30 个会话（本机约几秒、线上几毛），剩下的下一轮继续，永远不会让某一轮
 // 突然变成几分钟。base 档 / 没配 embedding 时直接返回 0（绝不偷偷调模型）。
 func incrementalVectors(ctx context.Context, db *store.DB, limit int) (int, error) {
-	if !tier.Allows(tier.Resolve(db.Tier()), "vector-build") {
+	if !tier.Usable(db, "vector-build") {
 		return 0, nil
 	}
 	cfg := retrieve.ResolveEmbed(db)

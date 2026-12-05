@@ -833,15 +833,14 @@ func (s *uiServer) noteConfirmVM(id int64, action string) (uiConfirm, error) {
 func (s *uiServer) maintainConfirmVM() uiConfirm {
 	steps := []string{"增量索引采集源", "重建派生层（会话卡/模板问/页标记）", "文档增量", "笔记候选"}
 	// 下面两条只在**闸门都过**时才写：与 maintain 里 runRefineJob / incrementalVectors / evalDue 同一批判据。
-	pro := tier.Resolve(s.db.Tier()) == tier.Pro
-	if pro && modelcfg.Enabled(s.db, "note-refine") {
+	if tier.Usable(s.db, "note-refine") && modelcfg.Enabled(s.db, "note-refine") {
 		if cmd := modelcfg.Get(s.db, "llm_cmd"); cmd != "" {
 			steps = append(steps, "笔记改写（会调用你配的批处理命令，可能几分钟、可能花模型额度）")
 		} else {
 			steps = append(steps, "笔记改写（已开启但没配 llm_cmd，这一步会跳过）")
 		}
 	}
-	if pro {
+	if tier.Usable(s.db, "vector-embed") {
 		if cfg := retrieve.ResolveEmbed(s.db); cfg.URL != "" && cfg.Model != "" {
 			steps = append(steps, "向量增量（本机/线上 embedding，每轮限量 30 个会话）")
 		}
@@ -905,7 +904,7 @@ func (s *uiServer) capTestVM(key string) (uiConfirm, error) {
 // runCapTest 执行探活并把结果写进 meta（成功失败都写：失败信息才是下次最想看的）。
 func (s *uiServer) runCapTest(w http.ResponseWriter, r *http.Request) error {
 	key := r.PathValue("key")
-	if !tier.Allows(tier.Resolve(s.db.Tier()), key) {
+	if !tier.Usable(s.db, key) {
 		return fmt.Errorf("%s 在当前档位（%s）不可用：mnemo init --tier pro", key, s.db.Tier())
 	}
 	// 界面给 3 s：浏览器不该被吊 10 秒，而"本机服务在不在"3 秒内必有结论；
@@ -1349,7 +1348,7 @@ func (s *uiServer) modelToggle(w http.ResponseWriter, r *http.Request) error {
 	if found == nil {
 		return fmt.Errorf("%q 不是已知能力", key)
 	}
-	if !tier.Allows(tier.Resolve(s.db.Tier()), key) {
+	if !tier.Usable(s.db, key) {
 		return fmt.Errorf("%s 在当前档位（%s）不可用：mnemo init --tier pro", key, s.db.Tier())
 	}
 	if found.Switch != "" && strings.TrimSpace(os.Getenv(found.Switch)) != "" {

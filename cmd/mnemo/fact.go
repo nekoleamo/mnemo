@@ -14,7 +14,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nekoleamo/mnemo/internal/digest"
-	"github.com/nekoleamo/mnemo/internal/modelcfg"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -187,11 +186,8 @@ delete 判定不再成立（target_id，写 state=invalid + invalid_at，**不�
 			}
 			defer db.Close()
 			out := cmd.OutOrStdout()
-			if err := requireTierFor(db, "fact-extract"); err != nil {
+			if err := requireCap(db, "fact-extract"); err != nil {
 				return err
-			}
-			if !modelcfg.Enabled(db, "fact-extract") {
-				return fmt.Errorf("fact-extract 开关没开：mnemo model on fact-extract（配了 llm_cmd 才自动跑）")
 			}
 			if importPath != "" {
 				_, err := importFacts(db, importPath, fromPathOf(cmd), out)

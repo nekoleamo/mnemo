@@ -172,7 +172,7 @@ func refreshDerivedLayers(cmd *cobra.Command, db *store.DB) {
 	// 档位闸门：**base 档连 Ping 都不发**。base 的承诺是"召回全程不调模型"，
 	// 而一次连接尝试就已经是"碰了模型服务"（本地服务还会被唤起、占端口、耗电）。
 	// 这条以前漏了：index 不看档位就 Ping embedding 服务，等于 base 档也在用模型。
-	if !tier.Allows(tier.Resolve(db.Tier()), "vector-build") {
+	if !tier.Usable(db, "vector-build") {
 		fmt.Fprintln(out, "派生层：向量刷新属于 pro 档能力（base 不调任何模型），已跳过")
 		return
 	}

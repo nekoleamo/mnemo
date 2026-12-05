@@ -6,6 +6,25 @@
 ## 未发布
 
 ### 用户看得见的变化
+- **一条能力一个总开关：`MNEMO_CAP_<KEY>=0`**（2026-12-04）。以前做消融要手拼十几个通道旋钮
+  （README 里那些表就是这么来的，读者无法复现）；现在一行关一条，`mnemo model ls` 会显示
+  `← 被 MNEMO_CAP_… 关掉`。零模型能力在启动时把它的旋钮置 0（打一行提示，**子进程继承**），
+  pro 能力由闸门直接拒绝；`1` 不强制开（"需要模型的能力一律 opt-in" 这条纪律不被环境变量绕过）。
+  哪些旋钮归哪条能力、哪些旋钮没有开关（融合常数、全局先验、没有独立 key 的通道），
+  现在都在 `internal/tier` 里登记，并由 `TestCapabilityEnvCoversRegistry` 对照注册表校验。
+- **`mnemo model off` 真的关得掉 page-llm / rel-extract / note-contradict**（2026-12-04）。
+  这三个入口以前只查档位不查开关，`model off` 敲完照跑而 `model ls` 显示「关」—— 死键，
+  比没有开关更坏。现在它们和 card-refine / fact-extract / digest 一样过 `requireCap`（档位 + 开关）。
+- **`mnemo model ls` 与 `model on` 不再互相矛盾**：配置信息（用哪些配置项 / 开关是哪个 / 怎么探活）
+  从三份硬编码合成 `internal/modelcfg` 的一张 `specs` 表。以前 `ls` 说 digest「没有开关与配置」，
+  同一进程里 `model on digest` 却提示缺 4 项配置；现在两边同一份真相。
+  同时 `model test rerank-local` 有了探活（查 `/health`），`model ls` 也不再谎报 `rerank-local` 为「关」
+  （它的开关是 `MNEMO_RERANK_URL` 地址非空，以前不认这个）。
+- **`mnemo model ls --format md`**：输出能力表 markdown。`docs/架构-档位边界.md` 里那块现在是它的
+  生成结果，并有测试比对（手抄的那份已经错账：少 9 条、多 3 条早已删掉的通道）。
+- **`mnemo doctor` 的档位提示现在认 `MNEMO_TIER`**：以前体检看的是库里的 `meta.tier`，
+  所以 `MNEMO_TIER=base mnemo doctor` 仍会按 pro 报“embedding 没配”；现在重排/embedding
+  两项跟实际要跑的档位一致（与召回主链路同一条闸）。
 - **新增 `mnemo bench reflect`：答案层的判据**（§146）。跑 `reflect` 并检查"当初为什么这么定"
   的证据包里有没有那条记录 —— 真值是**引用串**（`note:12`/`fact:273`/`page:1`），`expect` 是或关系
   （同一条决策常既有笔记也有事实）。指标与 `bench eval`/`doc` 同一套：证据@1/@3/@8、MRR、

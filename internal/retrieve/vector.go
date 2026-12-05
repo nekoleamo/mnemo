@@ -54,7 +54,7 @@ func (r *Recaller) vectorEnabled(mode string) bool {
 	case 0:
 		return false
 	case -1:
-		if tier.Resolve(r.tier()) != tier.Pro {
+		if !tier.UsableIn(r.tier(), "vector-embed") {
 			return false
 		}
 	}

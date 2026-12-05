@@ -312,7 +312,7 @@ func rememberSession() string {
 
 // remember 写一条 pending 笔记。
 func (s *Server) remember(text string) (string, error) {
-	if !tier.Allows(tier.Resolve(s.db.Tier()), "mcp-remember") {
+	if !tier.Usable(s.db, "mcp-remember") {
 		return "", fmt.Errorf("remember 只在 pro 档可用（mnemo init --tier pro）：base 档的承诺是纯读取")
 	}
 	text = strings.TrimSpace(text)

@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/tier"
 )
 
 // version 由 -ldflags "-X main.version=..." 覆盖（发布脚本按 git tag 注入）；
@@ -26,6 +27,20 @@ func main() {
 	// 单二进制常驻目标 ≤20MB：把 Go 堆软上限钉在 96MiB（宿主要求，见资源预算）。
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(96 << 20)
+	}
+	// 档位环境变量写错就警告一次：`MNEMO_TIER=PROX` / `=prod` 会被 Resolve 静默回落 base
+	// （回落本身是刻意的，见 tier.TestResolveEnvOverridesDB），但"我明明设了 pro"是最难查的形态。
+	// 只在这里提示，不放进 Resolve：那条路每个查询都会走，警告会把 stderr 刷满。
+	if v := strings.TrimSpace(os.Getenv("MNEMO_TIER")); v != "" {
+		if _, err := tier.Parse(v); err != nil {
+			fmt.Fprintf(os.Stderr, "mnemo: 忽略 MNEMO_TIER=%q（%v），按库里的档位运行\n", v, err)
+		}
+	}
+	// 能力总开关：`MNEMO_CAP_<KEY>=0` 关掉一整条能力。零模型能力不看档位，
+	// 所以在这里把它们的旋钮一次性置 0（否则"我关掉了"只是句空话）。
+	for _, k := range tier.ApplyKillSwitches(os.Setenv) {
+		fmt.Fprintf(os.Stderr, "mnemo: 已关闭能力 %s（%s）：%d 个旋钮置 0（%s），子进程继承\n",
+			k.Key, k.Name, len(k.Env), strings.Join(k.Env, ", "))
 	}
 	if err := rootCmd().Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "mnemo:", err)

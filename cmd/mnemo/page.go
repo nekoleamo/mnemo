@@ -483,7 +483,7 @@ func pageBuildCmd() *cobra.Command {
 			if writer == "llm" {
 				// 模型写页属于 pro 能力（见 internal/tier）：base 档直接拒绝，
 				// 而不是悄悄退化成 raw（那样人以为写了"为什么"，其实什么都没写）。
-				if err := requireTierFor(db, "page-llm"); err != nil {
+				if err := requireCap(db, "page-llm"); err != nil {
 					return err
 				}
 				if importPath != "" {

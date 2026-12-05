@@ -32,7 +32,7 @@ import (
 // Ready 三道前提：pro 档 + 能力 deep-rerank 显式开启 + 配了 llm_cmd。
 // 缺一条就报清楚哪条缺（不要静默降级成普通召回 —— 那样人以为深挖了）。
 func Ready(db *store.DB) (string, error) {
-	if tier.Resolve(db.Tier()) != tier.Pro {
+	if !tier.Usable(db, "deep-rerank") {
 		return "", fmt.Errorf("deep 需要 pro 档（它要调模型）：mnemo init --tier pro，或临时 MNEMO_TIER=pro")
 	}
 	if !modelcfg.Enabled(db, "deep-rerank") {

@@ -156,7 +156,7 @@ func initCmd() *cobra.Command {
 				_ = db.SetSyncOrigin(host)
 			}
 			fmt.Fprint(out, tierMatrix(db))
-			if tier == "pro" || embedURL != "" || embedModel != "" {
+			if capUsable(db, "vector-embed") || embedURL != "" || embedModel != "" {
 				cfg := retrieve.ResolveEmbed(db)
 				kind := "本地"
 				if cfg.Remote() {
@@ -530,7 +530,7 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	} else {
 		builtAt, _ := db.VectorBuiltAt()
 		check("会话向量", "mnemo vector build（需 embedding 服务）", with, builtAt)
-		if with == 0 && tier.Resolve(db.Tier()) == tier.Pro {
+		if with == 0 && tier.Usable(db, "vector-embed") {
 			warn("tier=pro 但库里没有会话向量：英文/复述类召回会退到比 base 更差（pro 档按设计关掉了关键词路）→ mnemo vector build")
 		}
 	}
@@ -545,10 +545,11 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	// 它没了不会报错，只会让复述类召回悄悄掉一半（实测 hit@8 34→11），所以单独提示一句。
 	// 门槛比别的派生层宽（50%）：它是离线生成的通道，本来就不追新会话，覆盖一半以上算正常；
 	// 真正要抓的是"整层没了"（重建库后典型）和"只剩零头"。
-	checkEmbedLayer(out, warn, ok, db, tierOf(db))
+	checkEmbedLayer(out, warn, ok, db)
 	checkNotesHealth(out, warn, ok, db)
 	checkPagesHealth(out, warn, ok, db)
 	checkFactsHealth(out, warn, ok, db)
+	checkCapabilityHealth(out, warn, ok, db)
 	checkDeepCacheHealth(out, ok, db)
 	// 英文合成问（§62）：中文模板/doc2query prompt 让英文查询在 base 档没有"预先写好的说法"，
 	// base 英文复述只有 7/14/20（pro 42/50/52 全靠向量路）。有了这条数字，缺口才是可执行的。
@@ -582,7 +583,7 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		if exe, err := os.Executable(); err == nil {
 			checkClaudeHook(out, ok, home, db.Path(), exe)
 		}
-		checkRerankLayer(warn, ok, tierOf(db))
+		checkRerankLayer(warn, ok, db)
 		checkSkill(out, warn, ok, home)
 	}
 	fmt.Fprintf(out, "· %s\n", maint.Status(db, time.Now()))
@@ -617,8 +618,8 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 //
 // 三种要报的情况：① tier=pro 但服务连不通（召回会静默退化成 base，用户却以为有语义能力）；
 // ② 线上服务但 key 没设（每次都会 401，白付延迟）；③ 库里向量是用别的模型建的（整条路会被闸掉）。
-func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB, tier string) {
-	if tier != "pro" {
+func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	if !tier.Usable(db, "vector-embed") {
 		// base 档不调模型是铁律，但如果库里已经建好向量，用户其实是“只差一个开关”：
 		// 新口径实测（2026-11-25）复述 60 题 @1/@3/@8 = 13/22/35 → 21/44/52，
 		// needles 669 不动、xling 67→68，主链路 p50/p95 = 29/34 ms。
@@ -674,12 +675,12 @@ func rerankGateName() string {
 // 为什么必须报：cross-encoder 通道是**失败放行**的（服务挂了/超时都退回原顺序），
 // 好处是召回不会坏，坏处是"以为开着、其实一直在放行"—— 没这条体检，
 // 用户只能从"复述题怎么没涨"里猜。默认关（MNEMO_RERANK_URL 空）时一行都不打。
-func checkRerankLayer(warn func(string, ...any), ok func(string, ...any), tier string) {
+func checkRerankLayer(warn func(string, ...any), ok func(string, ...any), db *store.DB) {
 	url := strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL"))
 	if url == "" {
 		return
 	}
-	if tier != "pro" {
+	if !tier.Usable(db, "rerank-local") {
 		warn("配了 MNEMO_RERANK_URL（%s）但档位是 base：重排通道不生效（pro 档才允许调模型）", url)
 		return
 	}
@@ -820,7 +821,7 @@ func checkDocLayer(out io.Writer, warn func(string, ...any), ok func(string, ...
 	//
 	// 为什么值得一行（2026-11-29）：这条路的失败形态是"跨语言问查不到"，
 	// 用户会把它归因成"向量没用"，而不是"pro 开了但没建向量"。0% 必须是可见的。
-	if tier.Resolve(db.Tier()) == tier.Pro {
+	if tier.Usable(db, "doc-vector") {
 		with, total, err := db.DocVectorCoverage("")
 		if err != nil || total == 0 {
 			return
@@ -908,6 +909,120 @@ func checkFactsHealth(out io.Writer, warn func(string, ...any), ok func(string, 
 	}
 }
 
+// checkCapabilityHealth 能力层体检：把"开关 / 档位 / 通道 / 派生数据"四件事对一遍。
+//
+// 为什么不与 checkXxxHealth 合并：那几条各自看**一层的健康度**（向量覆盖率、页的 bigram、
+// 事实的条数…），这里看的是**能力的四要素是否互相矛盾**。三种矛盾只有这里看得见：
+//
+//	① 开关开着但档位不允许 —— 今天 `mnemo model off rel-extract` 那种死键的另一半：
+//	   开关写着 1，base 档下永远不执行，人会以为"我开了它"。
+//	② 开关开着但没通道 —— LLM 类能力没配 llm_cmd/端点，跑起来只会报错或空转。
+//	③ 档位允许、数据都在、只差一个开关 —— 与 checkEmbedLayer 里那条"库里已有向量"同源，
+//	   这里把它推广到文档段向量 / 事实 / 页 / 会话卡。
+//
+// 判据全部来自 tier 与 modelcfg：这里不写"这个能力要不要模型/要不要 pro"，只读表。
+func checkCapabilityHealth(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	t := tier.Resolve(db.Tier())
+	caps := modelcfg.Caps(db)
+	// 数据探测器：只给"有现成 coverage 函数"的能力登记，其余能力不追覆盖率（它们的数据在各层的
+	// checkXxxHealth 里已经报了，重复报两个 ⚠ 只会让人以为坏了两处）。
+	// 只登记"这条能力自己产出的数据"：向量段、事实。
+	// 页与会话卡不在此列 —— 它们的条数由零模型的路（page build / card build）产出，
+	// 模型能力只改正文与首屏，拿条数说"只差一个开关"是假因果（2026-12-04 试过，报出来就是误导）。
+	// vector-embed 也不在这里：它的"差一个开关"由 checkEmbedLayer 报（连带说清开档后能涨多少）。
+	data := map[string]dataProbe{
+		"doc-vector": {"段", func() (int, error) { n, _, err := db.DocVectorCoverage(""); return n, err }},
+		"fact-extract": {"条", func() (int, error) {
+			n, _, _, err := db.FactStats()
+			return n, err
+		}},
+	}
+	var quiet []string // 一切正常的 pro 能力攒成一行，别刷屏
+	for _, c := range caps {
+		usable := tier.Allows(t, c.Key)
+		switch {
+		case c.Enabled && !usable:
+			warn("能力 %s 开着，但当前档位（%s）下它一次都不会跑 → 要么 mnemo model off %s，要么 mnemo init --tier pro",
+				c.Key, t, c.Key)
+			continue
+		case !c.Enabled:
+			if n, unit := probeData(data, c.Key); n > 0 && usable {
+				fmt.Fprintf(out, "· 能力 %s 关着，但它产出的数据都在（%d %s）：只差一个开关 → mnemo model on %s（先看 mnemo model ls 的配置行）\n",
+					c.Key, n, unit, c.Key)
+			}
+			continue
+		}
+		// 开着且档位允许：查通道。
+		if next := capChannelMissing(db, c); next != "" {
+			warn("能力 %s 开着，但没有可用通道：%s", c.Key, next)
+			continue
+		}
+		if n, _ := probeData(data, c.Key); n == 0 {
+			warn("能力 %s 开着，但库里一条数据都没有（跑一次看看：%s）", c.Key, capBuildHint(c.Key))
+			continue
+		}
+		quiet = append(quiet, c.Key)
+	}
+	if len(quiet) > 0 {
+		ok("能力就绪：%s", strings.Join(quiet, " · "))
+	}
+}
+
+// dataProbe 一条能力的"产出数据"探测器：数什么、单位是什么。
+type dataProbe struct {
+	unit string
+	n    func() (int, error)
+}
+
+// probeData 数据条数；没登记探针的返回 -1（调用方按"不判断"处理，别把 -1 当 0 报"没有数据"）。
+func probeData(m map[string]dataProbe, key string) (int, string) {
+	p, ok := m[key]
+	if !ok {
+		return -1, ""
+	}
+	n, err := p.n()
+	if err != nil {
+		return -1, ""
+	}
+	return n, p.unit
+}
+
+// capChannelMissing 能力"开着但通道不可用"的下一步；空串 = 通道就绪或这项能力不需要通道。
+//
+// 与 llmauto.llmBlocked 同一批判据（那边是执行前拦，这里是体检时报），措辞对齐免得两边说法不一致。
+func capChannelMissing(db *store.DB, c modelcfg.Capability) string {
+	switch modelcfg.Probe(c.Probe) {
+	case modelcfg.ProbeLLM:
+		if !llmChannelReady(db) {
+			return "mnemo model set llm_cmd '<命令> {in} {out}'，或 llm_endpoint + llm_model"
+		}
+	case modelcfg.ProbeEmbed:
+		if cfg := retrieve.ResolveEmbed(db); !cfg.Configured() {
+			return "mnemo model set embed_url <地址> + mnemo model set embed_model <模型名>"
+		}
+	}
+	return ""
+}
+
+// capBuildHint 该能力"一条数据都没有"时该跑什么。
+func capBuildHint(key string) string {
+	switch key {
+	case "vector-embed":
+		return "mnemo vector build"
+	case "doc-vector":
+		return "mnemo vector build --kind doc"
+	case "fact-extract":
+		return "mnemo fact build --export /tmp/f.jsonl（两段式）"
+	case "page-llm":
+		return "mnemo page build"
+	case "card-refine":
+		return "mnemo card build"
+	case "note-refine", "digest", "note-contradict", "rel-extract", "synth-generate", "deep-rerank":
+		return "mnemo llm run --dry（看它会做什么）"
+	}
+	return "mnemo status"
+}
+
 // checkDeepCacheHealth 深挖缓存（§91）：**纯缓存**，没有条目是正常的
 // （只有跑过 `mnemo deep cache` 或命中过 `--deep` 才会有）。
 func checkDeepCacheHealth(out io.Writer, ok func(string, ...any), db *store.DB) {
@@ -927,14 +1042,14 @@ func tierMatrix(db *store.DB) string {
 	var b strings.Builder
 	base := len(tier.For(tier.Base))
 	fmt.Fprintf(&b, "能力（tier=%s）：base 零模型 %d 项", t, base)
-	if t == tier.Pro {
-		fmt.Fprintf(&b, " + pro 模型能力 %d 项", len(tier.ModelCaps()))
+	if tier.IsPro(t) {
+		fmt.Fprintf(&b, " + pro 独占能力 %d 项", len(tier.ProCaps()))
 	}
 	b.WriteString("\n")
-	for _, c := range tier.All {
+	for _, c := range tier.All() {
 		var mark string
 		switch {
-		case c.Kind.NeedsModel() && t == tier.Pro:
+		case c.NeedsPro() && tier.Allows(t, c.Key):
 			mark = "+  "
 		case c.Kind.NeedsModel():
 			mark = "✗  "

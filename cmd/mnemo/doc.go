@@ -232,7 +232,7 @@ pro 档下默认再走一条向量路（跨语言/释义问靠它），两路加
 				w = 0
 			}
 			info := docs.VecInfo{State: "skipped", Why: "off"}
-			if w > 0 && !tier.Allows(tier.Resolve(db.Tier()), "doc-vector") {
+			if w > 0 && !tier.Usable(db, "doc-vector") {
 				w = 0
 				info.Why = "tier"
 			}

@@ -60,43 +60,93 @@ type Capability struct {
 	Kind    string   `json:"kind"`
 	Enabled bool     `json:"enabled"`
 	Default bool     `json:"default"`
-	Switch  string   `json:"switch"` // 环境变量开关名（空 = 用 meta cap_<key>）
-	Fields  []string `json:"fields"` // 用到的配置项 key
+	Switch  string   `json:"switch"`   // 能力专属环境变量（空 = 只有 meta cap_<key>）
+	EnvOnly bool     `json:"env_only"` // true：开关就是那个变量本身（地址非空即开），meta 开关无效
+	Fields  []string `json:"fields"`   // 用到的配置项 key
+	Probe   string   `json:"probe"`    // 探活方式（`mnemo model test`）
 	Note    string   `json:"note"`
 }
 
-// caps 能力 → 它用到的配置项。
+// Probe 探活方式：`mnemo model test <cap>` 按它决定"发什么、查什么"。
+type Probe string
+
+const (
+	ProbeEmbed     Probe = "embed"      // 真发一次 embedding 请求
+	ProbeLLM       Probe = "llm"        // llm_cmd 可执行 / 端点可连（二选一）
+	ProbeRerank    Probe = "rerank"     // GET <url>/health（本地 cross-encoder）
+	ProbeWritePath Probe = "write-path" // 不调模型的写路径：只核档位与会话来源
+)
+
+// spec 一个模型能力的"怎么配、怎么开、怎么探"。
 //
-// 与 tier.All 的关系：这里只列"要模型"的那些（tier.ModelCaps），
-// 但额外说明每个用哪些配置项 —— tier 表管"能不能用"，这里管"怎么配"。
-var capFields = map[string][]string{
-	"vector-embed":   {keyEmbedURL, keyEmbedModel, keyEmbedKeyEnv},
-	"vector-build":   {keyEmbedURL, keyEmbedModel, keyEmbedKeyEnv},
-	"note-refine":    llmFields,
-	"synth-generate": llmFields,
-	"page-llm":       llmFields,
-	"deep-rerank":    llmFields,
-	"card-refine":    llmFields,
-	"fact-extract":   llmFields,
+// 与 tier.All() 的分工：tier 管**能不能用**（档位边界），这里管**怎么配**。
+// 遍历的是 `tier.ProCaps()`（要模型的 + 显式 Gate=pro 的），不是 ModelCaps —— 否则 `mcp-remember`
+// 这种"零模型但只在 pro"的能力会从 `mnemo model ls` 里消失。
+//
+// 为什么合成一张表：这三类信息以前分在 `capFields`、`capSwitchEnv`、`cmd/mnemo/model.go`
+// 的三处 switch 里，加一条能力要改三个地方 —— 2026-12-04 已经不一致了：
+// `model ls` 说 digest「没有开关与配置」，同一个进程里 `model on digest` 却提示缺 4 项配置。
+// 现在只有这一张：`TestEveryProCapHasSpec` 会在登记了 tier 能力却忘了配 spec 时变红。
+type spec struct {
+	Fields []string
+	Switch switchSpec
+	Probe  Probe
 }
+
+// switchSpec 能力开关的形态。
+type switchSpec struct {
+	Env string // 能力专属环境变量（空 = 只有 meta cap_<key>）
+	// EnvOnly 这个变量本身就是开关，且**不看 meta**：rerank-local 的真相是
+	// `MNEMO_RERANK_URL` 非空（`retrieve.rerankOn` 判的就是这个）。
+	// 不给 meta 开关留口子，是因为留了就是一条死键：敲了 model on，行为一动不动。
+	EnvOnly bool
+}
+
+// embedFields embedding 家族配置项（向量召回、建向量、文档段向量共用）。
+var embedFields = []string{keyEmbedURL, keyEmbedModel, keyEmbedKeyEnv}
 
 // llmFields 两段式 LLM 能力用到的配置项：批处理命令或内置端点，任选其一。
 var llmFields = []string{keyLLMCmd, keyLLMEndpoint, keyLLMModel, keyLLMKeyEnv}
 
-var capSwitchEnv = map[string]string{
-	"vector-embed": "MNEMO_VECTOR",
-	"vector-build": "MNEMO_VECTOR",
-	"deep-rerank":  "MNEMO_DEEP",
+var specs = map[string]spec{
+	"vector-embed":    {embedFields, switchSpec{Env: "MNEMO_VECTOR"}, ProbeEmbed},
+	"vector-build":    {embedFields, switchSpec{Env: "MNEMO_VECTOR"}, ProbeEmbed},
+	"doc-vector":      {embedFields, switchSpec{Env: "MNEMO_DOC_VECTOR"}, ProbeEmbed},
+	"rerank-local":    {nil, switchSpec{Env: "MNEMO_RERANK_URL", EnvOnly: true}, ProbeRerank},
+	"deep-rerank":     {llmFields, switchSpec{Env: "MNEMO_DEEP"}, ProbeLLM},
+	"note-refine":     {llmFields, switchSpec{}, ProbeLLM},
+	"synth-generate":  {llmFields, switchSpec{}, ProbeLLM},
+	"page-llm":        {llmFields, switchSpec{}, ProbeLLM},
+	"card-refine":     {llmFields, switchSpec{}, ProbeLLM},
+	"fact-extract":    {llmFields, switchSpec{}, ProbeLLM},
+	"digest":          {llmFields, switchSpec{}, ProbeLLM},
+	"rel-extract":     {llmFields, switchSpec{}, ProbeLLM},
+	"note-contradict": {llmFields, switchSpec{}, ProbeLLM},
+	"mcp-remember":    {nil, switchSpec{}, ProbeWritePath},
+}
+
+// Spec 某能力的"怎么配"（没有登记 = 不属于 pro，探活会明确说不必测）。
+func Spec(capKey string) (Capability, bool) {
+	for _, c := range tier.ProCaps() {
+		if c.Key != capKey {
+			continue
+		}
+		sp := specs[capKey]
+		return Capability{
+			Key: c.Key, Name: c.Name, Kind: string(c.Kind), Default: c.Default, Note: c.Note,
+			Switch: sp.Switch.Env, EnvOnly: sp.Switch.EnvOnly,
+			Fields: sp.Fields, Probe: string(sp.Probe),
+		}, true
+	}
+	return Capability{}, false
 }
 
 // Caps 列出所有需要模型的能力 + 当前开关状态（供 `mnemo model ls`）。
 func Caps(db *store.DB) []Capability {
-	out := make([]Capability, 0, 8)
-	for _, c := range tier.ModelCaps() {
-		cap := Capability{
-			Key: c.Key, Name: c.Name, Kind: string(c.Kind), Default: c.Default, Note: c.Note,
-			Switch: capSwitchEnv[c.Key], Fields: capFields[c.Key],
-		}
+	pro := tier.ProCaps()
+	out := make([]Capability, 0, len(pro))
+	for _, c := range pro {
+		cap, _ := Spec(c.Key)
 		cap.Enabled = Enabled(db, c.Key)
 		out = append(out, cap)
 	}
@@ -108,11 +158,26 @@ func Caps(db *store.DB) []Capability {
 //
 // 优先级：能力专属环境变量（MNEMO_VECTOR）> meta cap_<key> > 默认（关）。
 // 为什么环境变量优先：临时试跑不该改库（与档位同一套思路）。
+//
+// EnvOnly 的能力（rerank-local）例外：开关就是那个变量本身，**不读 meta** ——
+// 否则 `model on rerank-local` 会写进一个没人读的 key（本仓反复要防的死键）。
 func Enabled(db *store.DB, capKey string) bool {
-	if env, ok := capSwitchEnv[capKey]; ok {
-		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+	// 总开关压过一切（含能力专属环境变量）：`MNEMO_CAP_X=0` 的语义就是"这条能力别跑"。
+	if tier.Killed(capKey) {
+		return false
+	}
+	sp := specs[capKey].Switch
+	if sp.Env != "" {
+		v := strings.TrimSpace(os.Getenv(sp.Env))
+		if sp.EnvOnly {
+			return v != ""
+		}
+		if v != "" {
 			return v != "0" && !strings.EqualFold(v, "off") && !strings.EqualFold(v, "false")
 		}
+	}
+	if sp.EnvOnly {
+		return false
 	}
 	if v, err := db.MetaGet(keyCapPrefix + capKey); err == nil && v != "" {
 		return v != "0"
@@ -122,7 +187,17 @@ func Enabled(db *store.DB, capKey string) bool {
 }
 
 // SetEnabled 写开关（meta）。
+//
+// EnvOnly 的能力没有 meta 开关：返回错误而不是静默写一个死键。
 func SetEnabled(db *store.DB, capKey string, on bool) error {
+	if sp := specs[capKey].Switch; sp.EnvOnly {
+		how := "想关就 unset " + sp.Env
+		if on {
+			how = "想开就 export " + sp.Env + "=<地址>"
+		}
+		return fmt.Errorf("%s 的开关就是 %s（地址非空即开）：%s；"+
+			"meta 开关对它不生效，所以这里不改库", capKey, sp.Env, how)
+	}
 	v := "0"
 	if on {
 		v = "1"

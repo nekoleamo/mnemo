@@ -81,7 +81,7 @@ func rerankTimeout() time.Duration {
 // rerankOn 通道是否可用：地址非空 + 档位是 pro（步骤与向量路同一条铁律：
 // base 档不调任何模型）。
 func (r *Recaller) rerankOn() bool {
-	return rerankURL() != "" && tier.Resolve(r.tier()) == tier.Pro
+	return rerankURL() != "" && tier.UsableIn(r.tier(), "rerank-local")
 }
 
 // rerankLangOK 查询语言闸门（默认只对中文查询生效）。

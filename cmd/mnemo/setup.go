@@ -237,7 +237,7 @@ func setupCmd() *cobra.Command {
 // embedding 目标一个字都没提。默认值确实存在（本机 127.0.0.1:18201 + Qwen3-Embedding-0.6B），
 // 但**默认不等于在跑**：本机没这个服务时召回会静默退化成 base，用户以为自己在用语义能力。
 func setupEmbedNote(db *store.DB, dry bool) string {
-	if tierOf(db) != "pro" {
+	if !capUsable(db, "vector-embed") {
 		return ""
 	}
 	cfg := retrieve.ResolveEmbed(db)

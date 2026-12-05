@@ -308,7 +308,7 @@ func (s *uiServer) benchRunConfirmVM(base string) (uiConfirm, error) {
 		Back:   "/trend",
 		CSRF:   s.token,
 	}
-	if t == tier.Base {
+	if !tier.IsPro(t) {
 		vm.Effect += " 想同时看 pro：另起一个 `mnemo ui --tier pro --addr 127.0.0.1:18401`。"
 	}
 	return vm, nil

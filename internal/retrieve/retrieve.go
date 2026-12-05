@@ -810,7 +810,7 @@ func (r *Recaller) synthHits(ctx context.Context, query, norm, bigram string) (m
 	// ③ **pro 档不接** —— 向量路本身就是跨语言的，且比关键词强得多
 	//    （实测 pro 档：开英文关键词 33/50/58，关掉 44/52/54）。
 	//    所以它是 base 档的跨语言兜底，不是 pro 的增强。
-	if !store.IsEnglishQuery(norm) || isIdentifierQuery(query) || tier.Resolve(r.tier()) == tier.Pro {
+	if !store.IsEnglishQuery(norm) || isIdentifierQuery(query) || tier.UsableIn(r.tier(), "vector-embed") {
 		wEn = 0
 	}
 	// 模板问是用户显式跑 `mnemo synth rules` 才有的：没这行数据就整条路跳过，

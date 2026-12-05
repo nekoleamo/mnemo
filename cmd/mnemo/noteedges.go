@@ -78,7 +78,7 @@ func noteLinksCmd() *cobra.Command {
 			}
 
 			if judge {
-				if err := requireTierFor(db, "note-contradict"); err != nil {
+				if err := requireCap(db, "note-contradict"); err != nil {
 					return err
 				}
 				if importPath != "" {

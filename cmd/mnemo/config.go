@@ -59,7 +59,9 @@ type capView struct {
 	Kind       string   `json:"kind"`
 	Enabled    bool     `json:"enabled"`
 	Available  bool     `json:"available"` // 当前档位下能不能用
-	NeedsModel bool     `json:"needs_model"`
+	NeedsPro   bool     `json:"needs_pro"`
+	Killed     bool     `json:"killed,omitempty"` // 被 MNEMO_CAP_<KEY>=0 关掉   // 这项能力是否只在 pro 档（含不调模型的写路径）
+	NeedsModel bool     `json:"needs_model"`      // 这项能力是否真的要调模型
 	Fields     []string `json:"fields,omitempty"`
 	Missing    []string `json:"missing,omitempty"` // 缺哪些配置才能用
 	Note       string   `json:"note,omitempty"`
@@ -147,8 +149,9 @@ func buildConfigDump(db *store.DB) configDump {
 	for _, mc := range modelcfg.Caps(db) {
 		v := capView{
 			Key: mc.Key, Name: mc.Name, Kind: mc.Kind, Note: mc.Note,
-			Enabled: mc.Enabled, NeedsModel: mc.Kind == "model" || mc.Kind == "model-offline",
-			Available: tier.Allows(t, mc.Key), Fields: mc.Fields,
+			Enabled: mc.Enabled, NeedsPro: true, // Caps() 遍历的就是 tier.ProCaps()
+			NeedsModel: mc.Kind == "model" || mc.Kind == "model-offline",
+			Available:  tier.Allows(t, mc.Key), Killed: tier.Killed(mc.Key), Fields: mc.Fields,
 		}
 		for _, fk := range mc.Fields {
 			if val[fk] == "" {

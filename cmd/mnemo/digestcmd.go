@@ -13,7 +13,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/nekoleamo/mnemo/internal/modelcfg"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -73,7 +72,7 @@ ref 必须存在且在这一窗口里，否则整条丢弃。落库是 kind=fact
 			}
 			defer db.Close()
 			out := cmd.OutOrStdout()
-			if err := requireTierFor(db, "digest"); err != nil {
+			if err := requireCap(db, "digest"); err != nil {
 				return err
 			}
 			sinceMS, err := parseWhen(since)
@@ -96,9 +95,6 @@ ref 必须存在且在这一窗口里，否则整条丢弃。落库是 kind=fact
 			if bundle.empty() {
 				fmt.Fprintln(out, "这一窗口没有新结论（笔记/事实/页都没更新）—— 不用归纳")
 				return nil
-			}
-			if !modelcfg.Enabled(db, "digest") {
-				return fmt.Errorf("digest 开关没开：mnemo model on digest")
 			}
 			f, err := os.Create(exportPath)
 			if err != nil {

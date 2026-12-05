@@ -1,6 +1,7 @@
 package modelcfg
 
 import (
+	"github.com/nekoleamo/mnemo/internal/tier"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -183,5 +184,74 @@ func TestRun(t *testing.T) {
 	// 没有占位符时原样透传（不是报错）
 	if _, args := Run("llm-cli --flag", "a", "b"); len(args) != 1 || args[0] != "--flag" {
 		t.Fatalf("无占位符应原样透传：%v", args)
+	}
+}
+
+// TestEveryProCapHasSpec 表 ↔ 配置表对齐：tier 里登记为 pro 的每项能力都必须有 spec。
+//
+// 守的是 2026-12-04 之前那个形态：配置信息散在 capFields / capSwitchEnv / cmd 的 switch 里，
+// 加一条能力只改了一部分，于是 `model ls` 说 digest「没有开关与配置」，
+// 同一个进程里 `model on digest` 又提示缺 4 项 —— 同一份真相两个说法。
+func TestEveryProCapHasSpec(t *testing.T) {
+	caps := tier.ProCaps()
+	if len(caps) == 0 {
+		t.Fatal("能力表里没有模型能力？")
+	}
+	for _, c := range caps {
+		sp, ok := Spec(c.Key)
+		if !ok {
+			t.Fatalf("%s 只在 pro 档，但 specs 里没有登记（怎么配/怎么开/怎么探）", c.Key)
+		}
+		if !validProbe(sp.Probe) {
+			t.Fatalf("%s 的探活方式没登记或非法：%q", c.Key, sp.Probe)
+		}
+		// 要模型的 LLM 家族必须点名配置项，否则 `model on` 不知道该提示什么。
+		if sp.Probe == string(ProbeLLM) && len(sp.Fields) == 0 {
+			t.Fatalf("%s 走 LLM 通道，但 Fields 为空（model on 就不会提示缺什么）", c.Key)
+		}
+		if (sp.Probe == string(ProbeEmbed)) != (len(sp.Fields) == len(embedFields)) {
+			t.Fatalf("%s：embedding 探活与配置项对不上：probe=%s fields=%v", c.Key, sp.Probe, sp.Fields)
+		}
+	}
+	// 反向：specs 里不许留已经不在 tier 表里的键（能力删了/改名了，这里会烂掉）。
+	known := map[string]bool{}
+	for _, c := range caps {
+		known[c.Key] = true
+	}
+	for k := range specs {
+		if !known[k] {
+			t.Fatalf("specs 里的 %q 已经不在 tier.ProCaps 了，删掉它", k)
+		}
+	}
+}
+
+func validProbe(p string) bool {
+	switch Probe(p) {
+	case ProbeEmbed, ProbeLLM, ProbeRerank, ProbeWritePath:
+		return true
+	}
+	return false
+}
+
+// TestEnvOnlyCapIgnoresMeta 开关就是地址本身的通道（rerank-local）不许被 meta 假开。
+//
+// 为什么钉：`MNEMO_RERANK_URL` 留空时 `retrieve.rerankOn()` 恒为假。
+// 如果 Enabled 还认 meta，`model on rerank-local` 就会写下一条谁也不读的 cap_ 键，
+// 而 `model ls` 乐呵呵地显示「开」—— 本仓最想避免的那种死键。
+func TestEnvOnlyCapIgnoresMeta(t *testing.T) {
+	db := testDB(t)
+	t.Setenv("MNEMO_RERANK_URL", "")
+	if err := db.MetaSet(keyCapPrefix+"rerank-local", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if Enabled(db, "rerank-local") {
+		t.Fatal("没配地址时 rerank-local 不该显示为开")
+	}
+	if err := SetEnabled(db, "rerank-local", true); err == nil {
+		t.Fatal("env-only 能力不该允许写 meta 开关（那是一条死键）")
+	}
+	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:18202/rerank")
+	if !Enabled(db, "rerank-local") {
+		t.Fatal("配了地址就该是开")
 	}
 }
