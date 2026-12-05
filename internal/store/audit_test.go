@@ -1,0 +1,173 @@
+package store
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// 结论层的机械核验：只认账（来源会话在不在、结论里的路径在不在），不猜。
+
+func auditNote(t *testing.T, db *DB, n Note) int64 {
+	t.Helper()
+	n.Kind = "decision"
+	id, err := db.AddNote(n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestAuditNotesFindsOrphan(t *testing.T) {
+	db := declTestDB(t)
+	ok := auditNote(t, db, Note{Project: "/tmp/p", Text: "沙箱脚本用 tools/sandbox.sh"})
+	orphan := auditNote(t, db, Note{Project: "/tmp/p", Text: "某个结论", SourceSession: "01gone-gone-gone-gone"})
+
+	issues, err := db.AuditNotes(100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("只该报 1 条 orphan：%+v", issues)
+	}
+	if issues[0].NoteID != orphan || issues[0].Code != "orphan" {
+		t.Fatalf("报错了：%+v", issues[0])
+	}
+	if issues[0].NoteID == ok {
+		t.Fatal("没有来源会话的笔记不该报 orphan")
+	}
+	if issues[0].Action == "" || issues[0].Detail == "" {
+		t.Fatalf("可疑项必须给详情与下一步：%+v", issues[0])
+	}
+}
+
+func TestAuditNotesSoftDeletedSessionIsOrphan(t *testing.T) {
+	db := declTestDB(t)
+	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','/tmp')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count, deleted_at)
+		VALUES ('s-forgotten','pi','pi','/tmp/p',1,'x',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	auditNote(t, db, Note{Project: "/tmp/p", Text: "结论", SourceSession: "s-forgotten"})
+	issues, err := db.AuditNotes(100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 1 || issues[0].Code != "orphan" {
+		t.Fatalf("软删的会话也该算 orphan（读路径看不见它，结论同样无从核对）：%+v", issues)
+	}
+}
+
+func TestAuditNotesFindsMissingPath(t *testing.T) {
+	db := declTestDB(t)
+	proj := t.TempDir() // 解析根：库里的 project 是归一化短名，不能当根用
+	if err := os.MkdirAll(filepath.Join(proj, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "docs", "在.md"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	projName := filepath.Base(proj) // 库里的 project 是归一化短名，与根目录名对得上才绑定
+	auditNote(t, db, Note{Project: projName, Text: "细节在 docs/在.md 里"})
+	auditNote(t, db, Note{Project: projName, Text: "细节在 docs/没了.md 里"})
+	// 不该误报的：绝对路径、纯数字/端口、没有扩展名的斜杠词
+	auditNote(t, db, Note{Project: projName, Text: "服务在 127.0.0.1:18201，方案 A/B 二选一，见 /tmp/x.md"})
+
+	issues, err := db.AuditNotes(100, proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("只该报 1 条 stale-path：%+v", issues)
+	}
+	if issues[0].Code != "stale-path" || issues[0].Detail == "" {
+		t.Fatalf("报得不对：%+v", issues[0])
+	}
+}
+
+func TestAuditNotesSkipsWhenRootMissing(t *testing.T) {
+	db := declTestDB(t)
+	auditNote(t, db, Note{Project: "p", Text: "见 docs/没了.md"})
+	// 根目录不存在、文档层也没索引过：两条判断路都关着，此时不该报
+	// （否则跨机同步过来的笔记全是假告警）
+	issues, err := db.AuditNotes(100, "/tmp/这台机器上没有这个目录-"+t.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("无从来判断时不该报路径问题：%+v", issues)
+	}
+}
+
+// TestAuditNotesPathViaDocIndex 跨机场景：根目录不在本机，但文档层索引过同一份仓库 ——
+// 按 rel 后缀也算"在"，否则每台机器都会对别人的路径刷一屏 stale-path。
+func TestAuditNotesPathViaDocIndex(t *testing.T) {
+	db := declTestDB(t)
+	for _, rel := range []string{"docs/在.md", "internal/store/notes.go"} {
+		if _, err := db.W().Exec(`INSERT INTO docs(root, rel, lang, bytes, mtime, updated_at) VALUES ('/other/repo',?,'zh',1,1,1)`, rel); err != nil {
+			t.Fatal(err)
+		}
+	}
+	auditNote(t, db, Note{Project: "p", Text: "细节在 docs/在.md；实现见 internal/store/notes.go"})
+	root := t.TempDir() // 根存在但不含这两个文件，靠文档层索引兜底
+	if err := os.MkdirAll(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	issues, err := db.AuditNotes(100, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("文档层索引过这两份文件，不该报 stale-path：%+v", issues)
+	}
+}
+
+func TestAuditNotesSkipsRetiredStates(t *testing.T) {
+	db := declTestDB(t)
+	id := auditNote(t, db, Note{Project: "/tmp/p", Text: "旧结论", SourceSession: "01gone"})
+	if _, err := db.UpdateNote(id, NotePatch{State: "rejected"}); err != nil {
+		t.Fatal(err)
+	}
+	issues, err := db.AuditNotes(100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("rejected/superseded 已经不参与召回，不该进核验清单：%+v", issues)
+	}
+}
+
+func TestMarkPagesStaleBySession(t *testing.T) {
+	db := declTestDB(t)
+	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','/tmp')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, sid := range []string{"s1", "s2"} {
+		if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+			VALUES (?, 'pi','pi','/tmp/p',1,'t',1)`, sid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pid, err := db.AddPage(Page{Project: "p", Question: "怎么起服务", ContentMD: "旧结论", Sessions: []string{"s1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.MarkPagesStaleBySession("s1"); err != nil || n != 1 {
+		t.Fatalf("应标脏 1 页：n=%d err=%v", n, err)
+	}
+	p, err := db.PageByID(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Stale {
+		t.Fatal("页没被标脏")
+	}
+	if n, _ := db.MarkPagesStaleBySession("s2"); n != 0 {
+		t.Fatalf("不相关会话的页不该被动：%d", n)
+	}
+	if n, _ := db.MarkPagesStaleBySession(""); n != 0 {
+		t.Fatalf("空会话 id 应短路：%d", n)
+	}
+}

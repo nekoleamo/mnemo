@@ -550,6 +550,7 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	checkPagesHealth(out, warn, ok, db)
 	checkFactsHealth(out, warn, ok, db)
 	checkCapabilityHealth(out, warn, ok, db)
+	checkMemoryHealth(out, warn, ok, db)
 	checkDeepCacheHealth(out, ok, db)
 	// 英文合成问（§62）：中文模板/doc2query prompt 让英文查询在 base 档没有"预先写好的说法"，
 	// base 英文复述只有 7/14/20（pro 42/50/52 全靠向量路）。有了这条数字，缺口才是可执行的。
@@ -906,6 +907,41 @@ func checkFactsHealth(out io.Writer, warn func(string, ...any), ok func(string, 
 			total, active, sessions)
 	default:
 		ok("事实 %d 条（active %d）· 覆盖 %d 个会话", total, active, sessions)
+	}
+}
+
+// checkMemoryHealth 结论层的机械核验（`mnemo note verify` 的同一份判断）。
+//
+// 为什么放进体检：错误记忆最坏的地方不是写错一次，而是错的结论一直以"真值"参与召回 ——
+// 模型照着它做事，新的错误又写成笔记。写路径已经很保守（pending + 来源 + 人工 accept），
+// 唯独"过期之后谁来发现"这一环以前是空的。这里只报机械可判的两类（来源会话没了、
+// 结论里的路径没了），判不了的交给 `note review` 抽样问人。
+func checkMemoryHealth(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	root, _ := os.Getwd()
+	issues, err := db.AuditNotes(500, root)
+	if err != nil {
+		return // 老库缺列之类的读错误：别在这里加一条噪声（schema 体检另有其人）
+	}
+	if len(issues) == 0 {
+		return
+	}
+	orphan, stale := 0, 0
+	for _, it := range issues {
+		switch it.Code {
+		case "orphan":
+			orphan++
+		case "stale-path":
+			stale++
+		}
+	}
+	warn("结论层有 %d 条对不上现实（来源会话没了 %d · 路径没了 %d）→ mnemo note verify 看清单",
+		len(issues), orphan, stale)
+	for i, it := range issues {
+		if i >= 3 {
+			fmt.Fprintf(out, "  · 还有 %d 条，跑 `mnemo note verify` 自己看\n", len(issues)-3)
+			break
+		}
+		fmt.Fprintf(out, "  #%d [%s] %s\n", it.NoteID, it.Code, oneLine(it.Text, 60))
 	}
 }
 
