@@ -57,3 +57,24 @@ python3 bench/golden/verify_golden.py --help
 - 判的是**证据包里有没有、在第几条**：`证据@1/@3/@8` 与 MRR；同时报"平均证据数"看有没有乱塞。
 - 这类集的作用是**防退化**，不是"证明系统很强"：题是我按当天库里的决策出的，
   只要 `MNEMO_REFLECT_RELAX=0`（退回老闸）就应当明显掉分 —— 不掉说明这个集测不出东西。
+
+## memory：记忆层判据（`mnemo bench memory --set memory.jsonl`）
+
+判的是"结论层"本身：该被召回的召回了吗、**已经作废的还会不会被当成证据递上去**、错的能不能被 `note verify` 挑出来。
+召回集（needles/paraphrase/notes-20）判的是"找不找得到会话"，判不了这三件事。
+
+一行一条：
+
+```json
+{"expect":"hit","q":"沙箱外跑构建怎么办","ref":"note:12","why":"正确结论要能被用上"}
+{"expect":"miss","q":"沙箱外跑构建没关系吗","ref":"note:37","why":"已作废的结论不许再召回"}
+{"expect":"issue","note_id":37,"code":"orphan","why":"来源会话没了，verify 该挑出来"}
+```
+
+- `hit` / `miss` 必须带 `q` 与 `ref=note:<id>`；`issue` 必须带 `note_id` 与 `code`
+  （`orphan` / `stale-path` / `quote-mismatch` / `unverified`）。
+- 指标：`hit@1/@k`（分母 = hit 题数）、**歧视力**（分母 = miss 题数，出现即"错误记忆仍在被使用"）、
+  检出率（分母 = issue 题数）、孤儿率（accept 结论里来源会话已不在的比例，不需要题、直接量库）。
+- `miss` 题是这套集的核心：写一条"题目字面能匹配但结论已被取代"的题，看它会不会冒出来。
+  一个只会"多召回"的系统在这里会全线失败。
+- 与其它集一样**不入库**（含真实会话原文）：自己造一份，`--set` 指过去。

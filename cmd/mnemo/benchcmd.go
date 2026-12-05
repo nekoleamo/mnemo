@@ -70,7 +70,7 @@ func benchCmd() *cobra.Command {
 		Use:   "bench",
 		Short: "离线评测：从历史数据造评测集 + 跑召回",
 	}
-	c.AddCommand(calibrateCmd(), benchVerifyCmd(), contaminateCmd(), benchNeedlesCmd(), benchEvalCmd(),
+	c.AddCommand(calibrateCmd(), benchVerifyCmd(), contaminateCmd(), benchNeedlesCmd(), benchEvalCmd(), benchMemoryCmd(),
 		benchDocCmd(), benchDeepCmd(), benchDistillCmd(), benchTitlefitCmd(), benchScheduleCmd(), benchSweepCmd(),
 		benchInjectCmd(), benchRelSetCmd(), benchLabelCmd(), benchFactlaneCmd(), benchReflectCmd())
 	return c
