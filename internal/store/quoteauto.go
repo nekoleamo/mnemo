@@ -24,7 +24,10 @@ type QuoteSuggestion struct {
 	NoteText  string
 }
 
-// SuggestQuotes 给没有引文的 accepted/provisional 结论找回来源原话。
+// SuggestQuotes 给没有引文的结论找回来源原话（accepted / provisional / pending）。
+//
+// pending 也要（2026-12-04）：人过 pending 时最该看到的就是"这条是从哪句话抽出来的" ——
+// 有原话就能一眼判真假，没原话只能凭感觉签。补引文不改状态，所以对没生效的笔记也安全。
 //
 // min: 覆盖率下限（0.7 = 正文里七成的二字组要出现在那条事件里）。低于它的不给 ——
 // 硬凑一句"看起来相关"的原话，比没有引文更坏（核验会通过，但核的是错的证据）。
@@ -36,7 +39,7 @@ func (d *DB) SuggestQuotes(limit int, min float64) ([]QuoteSuggestion, error) {
 		min = 0.7
 	}
 	notes, err := d.r[0].Query(`SELECT `+noteCols+` FROM notes
-		WHERE state IN ('accepted','provisional') AND (quote IS NULL OR quote = '')
+		WHERE state IN ('accepted','provisional','pending') AND (quote IS NULL OR quote = '')
 		  AND source_session IS NOT NULL AND source_session <> ''
 		ORDER BY id LIMIT ?1`, limit)
 	if err != nil {

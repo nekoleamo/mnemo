@@ -140,3 +140,38 @@ func TestNoteOrphanWeight(t *testing.T) {
 		}
 	}
 }
+
+// 默认 0.5（2026-12-05 定档）：孤儿笔记还在候选里，但分数只有原来的一半。
+// 为什么不设 0：孤儿往往结论对、只是原话找不回来，丢掉是拿"核不了"当"错了"。
+func TestNoteOrphanWeightDefaultHalves(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision", State: "accepted",
+		Text: "沙箱外跑构建会污染宿主，一律走 sandbox-run.sh", SourceSession: "gone-session"}); err != nil {
+		t.Fatal(err)
+	}
+	const q = "沙箱外跑构建怎么办"
+	scoreOf := func() float64 {
+		res, err := New(db).SearchWith(context.Background(), q, ModeContext, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range res.Hits {
+			if noteID(h.SessionID) != 0 {
+				return h.Score
+			}
+		}
+		t.Skip("fixture 里这条笔记本来就不命中，跳过")
+		return 0
+	}
+	byt := scoreOf() // 先按默认（0.5）量一次，确认这张 fixture 真能召回
+	t.Setenv("MNEMO_NOTE_ORPHAN_W", "1")
+	base := scoreOf()
+	t.Setenv("MNEMO_NOTE_ORPHAN_W", "0.5")
+	half := scoreOf()
+	if base == 0 || half == 0 || byt == 0 {
+		t.Fatalf("基准分数为 0，测试不成立：base=%v half=%v", base, half)
+	}
+	if ratio := half / base; ratio < 0.4 || ratio > 0.6 {
+		t.Fatalf("默认 0.5 时孤儿笔记分数应约为基准的一半：%.3f vs %.3f（比 %.2f）", half, base, ratio)
+	}
+}

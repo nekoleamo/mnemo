@@ -20,16 +20,20 @@ import (
 // 核验会通过，但核的是错的证据。
 func noteQuoteCmd() *cobra.Command {
 	var dbPath string
-	var limit int
+	var limit, show int
 	var minCov float64
 	var apply, jsonOut bool
 	c := &cobra.Command{
 		Use:   "quote [--apply] [--min 0.7]",
-		Short: "给没有引文的结论找回来源原话（默认只建议；--apply 才写库）",
+		Short: "给没有引文的结论找回来源原话（含 pending；默认只建议）",
 		Long: `在来源会话的事件的里找与正文最贴近的那条，把它的一段原文记成引文。
+
+覆盖 accepted / provisional / pending：pending 最需要 —— 人过 pending 时看到原话
+就能一眼判真假（mnemo note review 会把引文一并打出来）。
 
   mnemo note quote                  # 只看建议（列出覆盖率与引文片段）
   mnemo note quote --min 0.9        # 更严：只给几乎逐字摘来的
+  mnemo note quote --show 0         # 全部列出来（默认只显示前 40 条）
   mnemo note quote --apply          # 写回 quote（不改正文、不改状态）
   mnemo note verify --recheck       # 写完再核验，通过的标成"已核验"
 
@@ -65,8 +69,8 @@ func noteQuoteCmd() *cobra.Command {
 			}
 			fmt.Fprintf(out, "可补引文 %d 条（扫了 %d 条无引文的结论，下限 %.2f）：\n\n", len(keep), len(sugs), minCov)
 			for i, s := range keep {
-				if i >= 30 {
-					fmt.Fprintf(out, "  …还有 %d 条（加 --limit 或看上一次输出的前几条）\n", len(keep)-30)
+				if show > 0 && i >= show {
+					fmt.Fprintf(out, "  …还有 %d 条（--show 0 全部列出，或加 --apply 一次写完）\n", len(keep)-show)
 					break
 				}
 				fmt.Fprintf(out, "  #%d 覆盖 %.2f · %s\n", s.NoteID, s.Coverage, oneLine(s.NoteText, 70))
@@ -94,6 +98,7 @@ func noteQuoteCmd() *cobra.Command {
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().IntVar(&limit, "limit", 500, "最多扫多少条无引文的结论")
 	c.Flags().Float64Var(&minCov, "min", 0.7, "正文 bigram 覆盖率下限（不够就不给引文）")
+	c.Flags().IntVar(&show, "show", 40, "最多列出几条（0 = 全列）")
 	c.Flags().BoolVar(&apply, "apply", false, "真的写回 quote（默认只建议）")
 	c.Flags().BoolVar(&jsonOut, "json", false, "JSON 输出")
 	return c

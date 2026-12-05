@@ -492,26 +492,16 @@ func noteReviewCmd() *cobra.Command {
 			var accepted, rejected int
 			for i, n := range pend {
 				fmt.Fprintf(out, "\n[%d/%d] #%d [%s] %s\n", i+1, len(pend), n.ID, n.Kind, oneLine(n.Text, 300))
+				src, quote := noteSrcQuote(db, n)
 				if acceptedMode {
 					// 复核时最需要的就是这三个信号：多久没动、来源还在不在、引文核过没有
-					src := "无来源会话"
-					switch {
-					case n.SourceForeign:
-						src = "来源在别的机器"
-					case n.SourceSession != "" && db.HasSession(n.SourceSession):
-						src = "来源会话在"
-					case n.SourceSession != "":
-						src = "**来源会话已不在**"
-					}
-					quote := "无引文"
-					if n.Quote != "" {
-						if hit, _, err := db.NoteQuoteCheck(n.SourceSession, n.Quote); err == nil && hit {
-							quote = "引文核过"
-						} else {
-							quote = "**引文对不上**"
-						}
-					}
 					fmt.Fprintf(out, "      %s · %s · %s\n", agoText(n.UpdatedAt), src, quote)
+				} else {
+					// pending 也打引文：人判"这条结论对不对"靠的就是原话；没原话只能凭感觉签。
+					fmt.Fprintf(out, "      %s · %s\n", src, quote)
+					if n.Quote != "" {
+						fmt.Fprintf(out, "      引文：%s\n", oneLine(n.Quote, 160))
+					}
 				}
 				if n.SourceSession != "" {
 					fmt.Fprintf(out, "      来源 %s\n", shortID(n.SourceSession))
@@ -581,6 +571,30 @@ func noteReviewCmd() *cobra.Command {
 	c.Flags().IntVar(&limit, "limit", 20, "（--accepted）最多抽几条")
 	c.Flags().BoolVar(&dry, "dry", false, "只列候选，不进入交互")
 	return c
+}
+
+// noteSrcQuote 给出“这条结论的来源还在不在 / 引文对得上吗”两个信号，给 note review 打印用。
+//
+// 与 `note verify` 同一口径（source_foreign 不算 orphan、短会话 id 能解析）。
+func noteSrcQuote(db *store.DB, n store.Note) (src, quote string) {
+	src = "无来源会话"
+	switch {
+	case n.SourceForeign:
+		src = "来源在别的机器"
+	case n.SourceSession != "" && db.HasSession(n.SourceSession):
+		src = "来源会话在"
+	case n.SourceSession != "":
+		src = "**来源会话已不在**"
+	}
+	quote = "无引文"
+	if n.Quote != "" {
+		if hit, _, err := db.NoteQuoteCheck(n.SourceSession, n.Quote); err == nil && hit {
+			quote = "引文核过"
+		} else {
+			quote = "**引文对不上**"
+		}
+	}
+	return src, quote
 }
 
 // noteProposeStats 把"候选命中率"记下来：propose 过多少、accept 多少。

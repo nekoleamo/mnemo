@@ -85,3 +85,33 @@ func TestParseSinceAcceptsDurations(t *testing.T) {
 		t.Fatal("看不懂的时间要报错")
 	}
 }
+
+// 过 pending 时要把引文打出来（2026-12-04）：人判"这条结论对不对"靠的就是来源原话，
+// 而 `note quote` 已经能给老笔记补上。补了不显示等于白补。
+func TestNoteReviewPendingShowsQuote(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// 用会话里真的一句当引文，好走"引文核过"这条分支
+	var sid, quote string
+	if err := db.R().QueryRow(`SELECT session_id, text FROM events WHERE length(text) > 20 LIMIT 1`).Scan(&sid, &quote); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision", State: "pending",
+		SourceSession: sid, Quote: quote, Text: "构建一律走 sandbox"}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLIStdin(t, "q\n", "note", "review", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{"引文核过", "引文：", "来源会话在"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("pending 复核该打 %q，实际：\n%s", want, out)
+		}
+	}
+}

@@ -124,10 +124,11 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 	for id, n := range notes {
 		_, cos := noteScore(qtokens, ftsTokens(store.NoteBigram(n.Text)))
 		score := w * cos
-		// 结论可信度（A2，默认 1.0 = 不改现状）：来源会话已经不在的笔记（`note verify` 的 orphan）
-		// 降权。依据是"来源没了 → 这条结论无从核对"，而错误记忆最坏的地方正是它
-		// 以"真值"形态参与召回。默认不降：先得量出它对正确召回有没有损伤（见 bench-tuning）。
-		if ow := envFloat("MNEMO_NOTE_ORPHAN_W", 1); ow != 1 && r.isOrphanNote(id) {
+		// 结论可信度（默认 0.5 = 半数降权，2026-12-04 定档）：来源会话已经不在的笔记（`note verify` 的 orphan）
+		// 信一半。依据是"来源没了 → 这条结论无从核对"，而错误记忆最坏的地方正是它
+		// 以"真值"形态参与召回。为什么不是 0（直接丢）：孤儿往往还有用（结论本身对、只是原话找不回来了），
+		// 掷掉是拿"核不了"当"错了"；而 0.5 只让它不抢第一名。
+		if ow := envFloat("MNEMO_NOTE_ORPHAN_W", 0.5); ow != 1 && r.isOrphanNote(id) {
 			if ow <= 0 {
 				continue // 0 = 完全不要（不是"分数为 0 但还占一个候选位"）
 			}
@@ -458,7 +459,7 @@ func noteTitle(text string) string {
 
 // isOrphanNote 这条笔记的来源会话是不是已经不在（删了/从没索引成功）。
 //
-// 懒加载一次（`MNEMO_NOTE_ORPHAN_W` 默认 1 = 不需要它，所以只在被真正问到的时候才查库）。
+// 懒加载一次（默认 0.5 = 要降权，所以第一次真的退到 orphan 判定时才查库；一个进程只查一次）。
 // 与 `store.AuditNotes` 的 orphan 判据同一个口径：会话不存在或 `deleted_at` 非空。
 func (r *Recaller) isOrphanNote(id int64) bool {
 	r.orphanOnce.Do(func() {

@@ -91,3 +91,24 @@ func TestQuoteInTextBeyondFirst200(t *testing.T) {
 		t.Fatalf("存储侧应截到 %d，实际 %d", NoteQuoteMaxRunes, n)
 	}
 }
+
+// TestSuggestQuotesIncludesPending pending 也要补引文（2026-12-04）：人过 pending 时
+// 最该看到的就是"这条是从哪句话抽出来的"。补引文不改状态，对没生效的笔记安全。
+func TestSuggestQuotesIncludesPending(t *testing.T) {
+	db, sid := quoteFixture(t)
+	id, err := db.AddNote(Note{Project: "p", Kind: "decision", State: "pending", SourceSession: sid,
+		Text: "构建一律走 tools/sandbox.sh，别直跑宿主"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sugs, err := db.SuggestQuotes(50, 0.7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sugs {
+		if s.NoteID == id {
+			return
+		}
+	}
+	t.Fatalf("pending 笔记 #%d 也该拿到引文建议：%+v", id, sugs)
+}
