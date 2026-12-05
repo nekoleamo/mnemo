@@ -131,3 +131,83 @@ func TestUINotesProvisionalActionable(t *testing.T) {
 		t.Fatal("列表没有批量勾选框")
 	}
 }
+
+// 引文核验没过时，界面这一侧**必须报错**，不能报"已接受 N 条"。
+//
+// 为什么要钉：这段代码曾经写成 `r, e := acceptNotes(...)` —— `:=` 在 if 块里新声明了 e，
+// 外层 e 永远是 nil，于是"引文对不上"被界面当成成功（staticcheck SA4006 抓出来的真 bug）。
+func TestUINoteAcceptRejectsBadQuote(t *testing.T) {
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	s := newTestUI(t)
+	dbPath := s.dbPath
+	h := s.routes()
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sid string
+	if err := db.R().QueryRow(`SELECT id FROM sessions LIMIT 1`).Scan(&sid); err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", State: "pending",
+		SourceSession: sid, Quote: "这句话在来源会话里根本不存在", Text: "构建一律走沙箱"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	rec := uiPost(t, h, "/notes/"+strconv.FormatInt(id, 10)+"/accept", s.token, nil, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("引文对不上时该 400，实际 %d（body：%.200s）", rec.Code, rec.Body.String())
+	}
+	// 原因必须是"核验没过"，不是"笔记不存在"—— 后者是 e 被吞掉之后 n==0 兜底的假消息。
+	if body := rec.Body.String(); !strings.Contains(body, "引文") || strings.Contains(body, "不存在") {
+		t.Fatalf("报错原因不对（看起来 e 被 if 块吞了）：%.300s", body)
+	}
+	if got := noteStates(t, dbPath, []int64{id})[id]; got != "pending" {
+		t.Fatalf("没通过核验的笔记不该被接受，实际 state=%s", got)
+	}
+}
+
+// 批量更狠：一条能过、一条过不了时，旧写法（e 被 if 块吞掉）会返回 nil，
+// 界面显示"已接受 1 条"却完全不提被拒的那条 —— 静默半个失败。
+func TestUINotesBatchAcceptSurfacesRejected(t *testing.T) {
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	s := newTestUI(t)
+	dbPath := s.dbPath
+	h := s.routes()
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sid, quote string
+	if err := db.R().QueryRow(`SELECT session_id, text FROM events WHERE length(text) > 20 LIMIT 1`).Scan(&sid, &quote); err != nil {
+		t.Fatal(err)
+	}
+	good, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", State: "pending",
+		SourceSession: sid, Quote: quote, Text: "构建一律走沙箱"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", State: "pending",
+		SourceSession: sid, Quote: "这句原话在来源里不存在", Text: "别直跑宿主"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	form := url.Values{"ids": {strconv.FormatInt(good, 10), strconv.FormatInt(bad, 10)}}
+	rec := uiPost(t, h, "/notes/batch/accept", s.token, form, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("有一条没过核验时该 400，实际 %d（body：%.200s）", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "引文核验") {
+		t.Fatalf("该报出被拒的条数，实际：%.300s", body)
+	}
+	states := noteStates(t, dbPath, []int64{good, bad})
+	if states[good] != "accepted" || states[bad] != "pending" {
+		t.Fatalf("状态不对：good=%s bad=%s", states[good], states[bad])
+	}
+}

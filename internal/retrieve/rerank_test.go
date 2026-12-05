@@ -132,6 +132,9 @@ func TestRerankFailOpen(t *testing.T) {
 	if ok {
 		t.Fatal("超时该放行原顺序")
 	}
+	if out[0].SessionID != "坏1" {
+		t.Fatalf("超时后顺序被动过：%s", out[0].SessionID)
+	}
 
 	// 3) 形状不对（少返回一段）
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

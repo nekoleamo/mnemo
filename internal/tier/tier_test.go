@@ -138,7 +138,7 @@ func TestAllReturnsCopy(t *testing.T) {
 	before := len(All())
 	got := All()
 	got[0].Key = "被篡改"
-	got = append(got, Capability{Key: "伪造能力", Name: "x", Kind: Lexical})
+	_ = append(got, Capability{Key: "伪造能力", Name: "x", Kind: Lexical}) // 结果刻意丢掉：要证的就是"append 不回流"
 	if All()[0].Key == "被篡改" {
 		t.Fatal("改 All() 的返回值影响到了能力表本体")
 	}

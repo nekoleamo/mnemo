@@ -679,12 +679,12 @@ func looksLikeEnumHead(s string) bool {
 	}
 	// 中文数字序号：`二、` / `十二、`
 	cn := "一二三四五六七八九十"
-	if strings.IndexRune(cn, r[0]) >= 0 {
+	if strings.ContainsRune(cn, r[0]) {
 		for i := 1; i < len(r) && i <= 3; i++ {
 			if r[i] == '、' || r[i] == '.' || r[i] == '）' {
 				return true
 			}
-			if strings.IndexRune(cn, r[i]) < 0 {
+			if !strings.ContainsRune(cn, r[i]) {
 				break
 			}
 		}

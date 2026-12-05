@@ -777,7 +777,10 @@ func (s *uiServer) setNoteState(w http.ResponseWriter, r *http.Request, action s
 	err = s.withWriteDB(func(db *store.DB) error {
 		var e error
 		if action == "accept" {
-			r, e := acceptNotes(db, []int64{id}, false)
+			// 注意别写 `r, e := …`：那会在 if 块里**新声明**一个 e，外层 e 永远是 nil ——
+			// 界面于是把"引文核验没过"当成成功（staticcheck SA4006 抓出来的真 bug）。
+			var r acceptResult
+			r, e = acceptNotes(db, []int64{id}, false)
 			n = r.Accepted
 			if e == nil && len(r.Rejected) > 0 {
 				e = fmt.Errorf("%s", r.Rejected[0])
@@ -830,7 +833,8 @@ func (s *uiServer) setNotesStateBatch(w http.ResponseWriter, r *http.Request, ac
 	if err := s.withWriteDB(func(db *store.DB) error {
 		var e error
 		if action == "accept" {
-			r, e := acceptNotes(db, ids, false)
+			var r acceptResult
+			r, e = acceptNotes(db, ids, false)
 			n = r.Accepted
 			if e == nil && len(r.Rejected) > 0 {
 				e = fmt.Errorf("%d 条没通过引文核验（第一条：%s）", len(r.Rejected), r.Rejected[0])
