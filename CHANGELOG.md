@@ -6,6 +6,13 @@
 ## 未发布
 
 ### 用户看得见的变化
+- **新增 `mnemo note conflicts`：判出来的"结论相反"终于有人看见**（2026-12-04）。
+  `note links --judge` 是模型离线判的，judged 边默认不进注入（怕误判），于是判完就没人管，
+  两条相反的结论继续同时参与召回。现在一条命令列出待裁决的对：两边正文、谁更新、谁核验过，
+  并按更新时间给出 `supersede` 的正确方向（写反会取代错的那条）。裁决完自动消失。
+- **`mnemo note ls --at 2026-11`：看那时**当时生效**的结论**。facts 早有双时间轴
+  （`fact ls --at`），笔记层只有"—"；现在按 `created_at` + 取代者的更新时间推。
+  回答"当初我们是怎么定的"不用再去翻会话日志。
 - **笔记带"来源引文"，accept 时核验**（schema v18，`notes.quote` / `notes.verified_at`）。
   `note propose` 抽候选时顺手存下原话；`note accept` 把引文与来源会话的事件**逐字比对** ——
   对不上就拒绝接受（`--force` 才能接受，且记成未核验、在 `mnemo note verify` 里列为 `quote-mismatch`）。

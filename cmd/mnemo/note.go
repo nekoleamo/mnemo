@@ -29,7 +29,7 @@ func noteCmd() *cobra.Command {
 	c.AddCommand(noteAddCmd(), noteLsCmd(), noteRmCmd(), noteEditCmd(), noteReindexCmd(), noteImportCmd(),
 		noteProposeCmd(), noteAcceptCmd(), noteRejectCmd(), noteReviewCmd(), noteRefineCmd(), noteRepoCmd(),
 		noteLinksCmd(), noteDedupeCmd(), noteStateCmd(), noteRelCmd(), noteRelsCmd(),
-		noteVerifyCmd(), noteSupersedeCmd())
+		noteVerifyCmd(), noteSupersedeCmd(), noteConflictsCmd())
 	return c
 }
 
@@ -196,6 +196,7 @@ func noteLsCmd() *cobra.Command {
 		state   string
 		limit   int
 		jsonOut bool
+		at      string
 	)
 	c := &cobra.Command{
 		Use:   "ls",
@@ -208,7 +209,20 @@ func noteLsCmd() *cobra.Command {
 				return err
 			}
 			defer db.Close()
-			notes, err := db.ListNotes(project, kind, state, limit)
+			var notes []store.Note
+			if at != "" && state != "" {
+				return fmt.Errorf("--at 与 --state 是两套口径（当时生效 vs 现在的状态），只能给一个")
+			}
+			if at != "" {
+				// 双时间轴：回答"那时我们是怎么定的"（与 facts 的 --at 同一套口径）。
+				t, perr := parseAtTime(at)
+				if perr != nil {
+					return perr
+				}
+				notes, err = db.ListNotesAt(t, project, kind, limit)
+			} else {
+				notes, err = db.ListNotes(project, kind, state, limit)
+			}
 			if err != nil {
 				return err
 			}
@@ -240,6 +254,7 @@ func noteLsCmd() *cobra.Command {
 	c.Flags().StringVar(&kind, "kind", "", "只看某个类型")
 	c.Flags().StringVar(&state, "state", "", "只看某个状态")
 	c.Flags().IntVar(&limit, "limit", 50, "条数上限")
+	c.Flags().StringVar(&at, "at", "", "看某个时刻**当时生效**的结论（2026-11 / 2026-11-20）；与 --state 互斥")
 	c.Flags().BoolVar(&jsonOut, "json", false, "输出 JSON 数组（[]store.Note）")
 	return c
 }
@@ -583,4 +598,19 @@ func inferNoteKind(text string) string {
 		return "decision"
 	}
 	return "fact"
+}
+
+// parseAtTime 解析 `--at`：支持 `YYYY-MM`（取该月最后一刻）与 `YYYY-MM-DD`。
+//
+// 为什么只这两种：这是给人回答"上个月我们是怎么定的"用的；`7d` 那种相对时间属于
+// `--since` 的语义（一个往前数的窗口），混进来只会让"那时生效"变得含糊。
+func parseAtTime(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if t, err := time.ParseInLocation("2006-01", s, time.Local); err == nil {
+		return t.AddDate(0, 1, 0).Add(-time.Millisecond).UnixMilli(), nil
+	}
+	if t, err := time.ParseInLocation("2006-01-02", s, time.Local); err == nil {
+		return t.Add(24*time.Hour - time.Millisecond).UnixMilli(), nil
+	}
+	return 0, fmt.Errorf("--at 要写成 2026-11 或 2026-11-20（拿到 %q）", s)
 }

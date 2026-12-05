@@ -208,15 +208,65 @@ func (d *DB) UpdateNote(id int64, p NotePatch) (bool, error) {
 	return n > 0, nil
 }
 
+// noteCols notes 表在 Go 侧要读的全部列（顺序 = scanNote 的顺序）。
+// 为什么抽常量：v18 加 quote/verified_at 时有两处 SELECT 各写一遍列清单，
+// 漏改一处的表现是"某条路径读出来永远是空"——抽成一份就不可能漂移。
+const noteCols = `id, project, scope, kind, state, text, COALESCE(tags_json,''), pinned,
+	COALESCE(prev_text,''), COALESCE(source_session,''), created_at, updated_at, COALESCE(superseded_by,0),
+	COALESCE(importance,0), COALESCE(quote,''), COALESCE(verified_at,0)`
+
+// ListNotesAt 某一时刻**当时生效**的笔记（双时间轴：`note ls --at 2026-11`）。
+//
+// 判据：那时已经创建、且没有被"那时之后"的结论取代、且不是"那时之后"才被拒的。
+// 与 facts 的 valid_at/invalid_at 同一套思路 —— 只是笔记的失效时刻记在取代者的 updated_at 上
+// （`superseded_by` 是后加的字段，没有单独的 invalid_at 列）。
+func (d *DB) ListNotesAt(at int64, project, kind string, limit int) ([]Note, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	// 列清单是裸列名，JOIN 时必须带上前缀（否则 id/state 两边都有 → ambiguous），
+	// 所以这里单独维护一份带 n. 前缀的（字段改了就跟着改，测试会抓到漏项）。
+	q := `SELECT n.id, n.project, n.scope, n.kind, n.state, n.text, COALESCE(n.tags_json,''), n.pinned,
+		COALESCE(n.prev_text,''), COALESCE(n.source_session,''), n.created_at, n.updated_at,
+		COALESCE(n.superseded_by,0), COALESCE(n.importance,0), COALESCE(n.quote,''), COALESCE(n.verified_at,0)
+		FROM notes n
+		LEFT JOIN notes s ON s.id = n.superseded_by
+		WHERE n.created_at <= ?1
+		  AND (n.superseded_by IS NULL OR COALESCE(s.updated_at, 0) > ?1)
+		  AND (n.state <> 'rejected' OR n.updated_at > ?1)
+		  AND (?2 = '' OR n.project = ?2) AND (?3 = '' OR n.kind = ?3)
+		ORDER BY n.updated_at DESC, n.id DESC LIMIT ?4`
+	return d.scanNotes(q, at, normProject(project), kind, limit)
+}
+
+// scanNotes 跑一条按 noteCols 取列的查询（参数顺序由调用方决定）。
+func (d *DB) scanNotes(q string, args ...any) ([]Note, error) {
+	rows, err := d.r[0].Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Note
+	for rows.Next() {
+		var n Note
+		var pinned int
+		if err := rows.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
+			&n.PrevText, &n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &n.Importance,
+			&n.Quote, &n.VerifiedAt); err != nil {
+			return nil, err
+		}
+		n.Pinned = pinned == 1
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
 // ListNotes 按项目/类型/状态列出笔记（空串 = 不过滤）。
 func (d *DB) ListNotes(project, kind, state string, limit int) ([]Note, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	q := `SELECT id, project, scope, kind, state, text, COALESCE(tags_json,''), pinned,
-		COALESCE(prev_text,''), COALESCE(source_session,''), created_at, updated_at, COALESCE(superseded_by,0),
-		COALESCE(importance,0), COALESCE(quote,''), COALESCE(verified_at,0)
-		FROM notes WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR kind = ?2) AND (?3 = '' OR state = ?3)
+	q := `SELECT ` + noteCols + ` FROM notes WHERE (?1 = '' OR project = ?1) AND (?2 = '' OR kind = ?2) AND (?3 = '' OR state = ?3)
 		ORDER BY updated_at DESC, id DESC LIMIT ?4`
 	// 过滤参数归一（见 ListFacts 同一处注释）；scope='repo' 的笔记存的是仓库绝对路径，
 	// 用目录名筛选时匹配不到，这是设计使然（仓库记忆按仓库文件走，不按项目名筛）。
@@ -268,10 +318,7 @@ func (d *DB) NotesByIDs(ids []int64) (map[int64]Note, error) {
 	for i, id := range ids {
 		args[i] = id
 	}
-	q := fmt.Sprintf(`SELECT id, project, scope, kind, state, text, COALESCE(tags_json,''), pinned,
-		COALESCE(prev_text,''), COALESCE(source_session,''), created_at, updated_at, COALESCE(superseded_by,0),
-		COALESCE(importance,0), COALESCE(quote,''), COALESCE(verified_at,0)
-		FROM notes WHERE id IN (%s)`, placeholdersN(len(ids)))
+	q := fmt.Sprintf(`SELECT `+noteCols+` FROM notes WHERE id IN (%s)`, placeholdersN(len(ids)))
 	rows, err := d.r[0].Query(q, args...)
 	if err != nil {
 		return nil, err
