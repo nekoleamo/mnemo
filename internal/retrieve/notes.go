@@ -463,10 +463,19 @@ func noteTitle(text string) string {
 func (r *Recaller) isOrphanNote(id int64) bool {
 	r.orphanOnce.Do(func() {
 		r.orphan = map[int64]bool{}
+		// 与 `store.AuditNotes` 的 orphan 判据保持**完全一致**，否则"verify 说有来源、
+		// 召回侧却当它没来源"：两条口径一旦分叉，降权开关就成了随机行为。
+		//
+		// 两个细节都是真踩过的：
+		//   · 会话 id 可能是八位短写（`--session 01a000f`）→ 精确匹配会造出一批假 orphan；
+		//   · 跨机同步来的结论（source_foreign=1）来源在**别的机器**上，那是设计使然，不算 orphan。
 		rows, err := r.db.R().Query(`SELECT n.id FROM notes n
-			LEFT JOIN sessions s ON s.id = n.source_session
 			WHERE n.source_session IS NOT NULL AND n.source_session <> ''
-			  AND (s.id IS NULL OR s.deleted_at IS NOT NULL)`)
+			  AND COALESCE(n.source_foreign,0) = 0
+			  AND NOT EXISTS (
+			    SELECT 1 FROM sessions s
+			    WHERE s.deleted_at IS NULL
+			      AND (s.id = n.source_session OR s.id LIKE n.source_session || '%'))`)
 		if err != nil {
 			return // 查不了就当没有：降权是增强，不该让召回失败
 		}

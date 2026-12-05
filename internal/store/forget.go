@@ -123,13 +123,18 @@ func (d *DB) ForgetSession(id string, hard bool) (ForgetReport, error) {
 	}
 
 	// 3) 派生笔记：非 pinned 删，pinned 保留正文但断源 + 退回 pending
-	if res, err := tx.Exec(`DELETE FROM notes WHERE source_session = ?1 AND pinned = 0`, id); err != nil {
+	// 笔记里的来源会话可能是**八位短写**（`--session 01a000f`）：只按全等删会留下孤儿
+	// ——它记着的会话已经没了，而它自己还以为有出处（`note verify` 会报 orphan，召回侧降权也会误伤）。
+	if res, err := tx.Exec(`DELETE FROM notes WHERE pinned = 0
+		AND (source_session = ?1 OR (length(source_session) >= 8 AND ?1 LIKE source_session || '%'))`, id); err != nil {
 		return rep, err
 	} else if n, _ := res.RowsAffected(); n > 0 {
 		rep.NotesDeleted = n
 	}
+	// pinned 的保留正文，但也要**断源**（短 id 同样要认，否则它继续指着一个已不存在的会话）
 	if res, err := tx.Exec(`UPDATE notes SET source_session = NULL, state = 'pending', updated_at = ?1
-		WHERE source_session = ?2`, NowMS(), id); err != nil {
+		WHERE source_session = ?2 OR (length(source_session) >= 8 AND length(source_session) < length(?2)
+		    AND ?2 LIKE source_session || '%')`, NowMS(), id); err != nil {
 		return rep, err
 	} else if n, _ := res.RowsAffected(); n > 0 {
 		rep.NotesPinned = n

@@ -486,7 +486,10 @@ type scanSession struct {
 func scanSessions(db *store.DB, opt Opt) ([]scanSession, error) {
 	q := `SELECT s.id, COALESCE(s.project,'')
 		FROM sessions s
-		LEFT JOIN notes n ON n.source_session = s.id AND n.state = 'accepted'
+		LEFT JOIN notes n ON n.state = 'accepted' AND (
+		    n.source_session = s.id
+		    OR (length(n.source_session) >= 8 AND length(n.source_session) < length(s.id)
+		        AND s.id LIKE n.source_session || '%'))
 		WHERE s.deleted_at IS NULL`
 	var args []any
 	if opt.Since > 0 {

@@ -156,7 +156,10 @@ func (d *DB) RelCandidates(sid string) ([]RelCandidate, error) {
 	// 卡与笔记：没有 event id，靠"回原文找句子"拿到真证据
 	for _, q := range []string{
 		`SELECT title || ' ' || digest || ' ' || keywords FROM cards WHERE session_id = ?1`,
-		`SELECT text FROM notes WHERE source_session = ?1`,
+		// 会话 id 可能是八位短写（见 forget 同一处注释）：前缀也要认，否则"这个会话的历史结论"
+		// 会静默少一半，候选集跟着变稀。
+		`SELECT text FROM notes WHERE source_session = ?1
+		    OR (length(source_session) >= 8 AND length(source_session) < length(?1) AND ?1 LIKE source_session || '%')`,
 	} {
 		rs, err := d.R().Query(q, sid)
 		if err != nil {
