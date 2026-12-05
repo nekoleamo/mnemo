@@ -1004,14 +1004,24 @@ func TestCoverageRerank(t *testing.T) {
 	if out[0].SessionID != "x1" {
 		t.Fatalf("覆盖高的应先: %+v", out)
 	}
-	// 第一名不 weak（有精确/语义支撑）→ 不动
+	// 2026-12-05 起判据换了：不再看"是不是 weak"，而看**第一名自己的覆盖率**（`TOP1_MAX_COV=0.5`）。
+	// 这里 x2 覆盖 1/4 < 0.5 → 仍然重排（这正是 LoCoMo 五类 @1 从 323→501 的那条路）。
 	hits[0].Weak = false
 	out, err = r.coverageRerank(context.Background(), q, store.Normalize(q), hits)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out[0].SessionID != "x2" {
-		t.Fatalf("强命中不该被重排: %+v", out)
+	if out[0].SessionID != "x1" {
+		t.Fatalf("第一名覆盖不足时仍应重排: %+v", out)
+	}
+	// 第一名覆盖够高（x1 覆盖 3/4 ≥ 0.5）→ 不动：这是 en-80 不被误伤的那条闸。
+	strong := []Hit{{SessionID: "x1", Score: 0.020}, {SessionID: "x2", Score: 0.019}}
+	out, err = r.coverageRerank(context.Background(), q, store.Normalize(q), strong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out[0].SessionID != "x1" {
+		t.Fatalf("覆盖已够高的第一名不该被重排: %+v", out)
 	}
 	// 不带问号 → 不动（本机英文关键词集就靠这条不被误伤）
 	hits[0].Weak = true

@@ -99,17 +99,18 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	// 只在"没把握的地带"重排：第一名是 weak（只有兜底轮支撑）时才动。
 	// 有精确/语义通道支撑的第一名不动 —— 那些是"本来就有把握"的命中，覆盖度掺进来
 	// 反而会把答案不复述问句的会话挤掉（本机 en-80 实测 3 题由对变错、hit@1 37→34）。
-	// 闸门两档：
-	//   WEAK_ONLY=1（默认）—— 只有"仅兜底轮支撑"的第一名才重排；
-	//   `MNEMO_COV_RERANK_GATE=1`（2026-12-05 新增的对照档）—— 改成"第一名没有精确词法支撑"才重排。
-	// 为什么要第二档：多跳题的第一名常常有向量支撑但**没有任何精确词法命中**，按 WEAK_ONLY 它算"有把握"，
-	// 于是覆盖重排根本不会跑（LoCoMo cat1 实测：这档关掉重排能 +25 hit@1）。而 en-80 那种
-	// "关键词查询"的第一名通常带 fts/cjk/trgm 命中，这道闸不会误开。
+	// 两道闸（2026-12-05 定档）：
+	//   `TOP1_MAX_COV=0.5`（默认）—— **第一名自己覆盖 ≥0.5 就不重排**。这是真正的准入闸：
+	//     en-80（英文关键词 × 中文会话）的第一名覆盖率本来就高 → 不重排，躲开"谁重复得多"的伪相关；
+	//     LoCoMo（英文问英文料）的第一名多是向量挑的、只沾部分问句 → 重排。
+	//   `WEAK_ONLY=0`（默认）—— 旧的"只有兜底轮支撑才重排"改为默认关：多跳题的第一名常有向量
+	//     支撑、按旧闸永远不重排，正是那里丢分最多（LoCoMo cat1 hit@1 77→90）。
+	//   `GATE=1` 是另一条对照档（"第一名没有精确词法支撑才重排"），实测不如覆盖率闸，留作 A/B。
 	if envInt("MNEMO_COV_RERANK_GATE", 0) == 1 {
 		if hasExactLane(hits[0]) {
 			return hits, nil
 		}
-	} else if envInt("MNEMO_COV_RERANK_WEAK_ONLY", 1) == 1 && !hits[0].Weak {
+	} else if envInt("MNEMO_COV_RERANK_WEAK_ONLY", 0) == 1 && !hits[0].Weak {
 		return hits, nil
 	}
 	terms := contentTerms(norm)
@@ -134,7 +135,7 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	// 被关键词命中的第一名覆盖率通常已经不低（词就在它里面），此时按覆盖重排等于拿
 	// "谁重复得更多"当相关度 —— 实测 hit@1 43→38。而 LoCoMo cat1 的第一名多半是向量挑的、
 	// 只沾到问句的一部分词，覆盖低，正是该重排的地带。
-	if tc := envFloat("MNEMO_COV_RERANK_TOP1_MAX_COV", 0); tc > 0 {
+	if tc := envFloat("MNEMO_COV_RERANK_TOP1_MAX_COV", 0.5); tc > 0 {
 		if cov[hits[0].SessionID] >= tc {
 			return hits, nil
 		}

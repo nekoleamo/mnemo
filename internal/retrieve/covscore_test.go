@@ -113,8 +113,20 @@ func TestCovRerankNewGatesDefaultOff(t *testing.T) {
 //
 // 单测只钉"默认 0 = 不设闸"这一条：闸门行为依赖真实语料覆盖度，用整集量，
 // 在 fixture 里造覆盖率意义不大（会测到我自己造的分布）。
-func TestCovRerankTop1GateDefaultOff(t *testing.T) {
-	if got := envFloat("MNEMO_COV_RERANK_TOP1_MAX_COV", 0); got != 0 {
-		t.Fatalf("默认应为 0（不设闸），实际 %v", got)
+func TestCovRerankTop1GateDefaultOn(t *testing.T) {
+	// 2026-12-05 定档：0.5。配合 WEAK_ONLY=0（也改成默认）后，本地七套 × 两档 + 四组注入
+	// 一位不动，而 LoCoMo 五类 @1 从 323→501（+14pt）。改这个默认值前请先重跑那批数。
+	// 默认值只有一处事实源（注册表）；调用点字面量由 TestRegistryDefaultsMatchLiterals 钉住。
+	for _, e := range Weights() {
+		switch e.Key {
+		case "MNEMO_COV_RERANK_TOP1_MAX_COV":
+			if e.Default != "0.5" {
+				t.Fatalf("默认应为 0.5，实际 %q", e.Default)
+			}
+		case "MNEMO_COV_RERANK_WEAK_ONLY":
+			if e.Default != "0" {
+				t.Fatalf("WEAK_ONLY 默认应为 0（配合准入闸），实际 %q", e.Default)
+			}
+		}
 	}
 }
