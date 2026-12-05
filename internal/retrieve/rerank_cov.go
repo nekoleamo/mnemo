@@ -15,6 +15,7 @@ package retrieve
 
 import (
 	"context"
+	"math"
 	"strings"
 )
 
@@ -42,9 +43,53 @@ func covRerankOK(query, norm string) bool {
 // sessionCoverage 一批会话各自的「实词覆盖比例」（会话里出现过的查询实词 / 实词总数）。
 // 一次查询取回整段文本，成本与命中条数成正比（只在头部 20 条上跑）。
 func (r *Recaller) sessionCoverage(ctx context.Context, terms []string, sids []string) (map[string]float64, error) {
+	seen, err := r.sessionTermHits(ctx, terms, sids)
+	if err != nil || len(seen) == 0 {
+		return map[string]float64{}, err
+	}
 	out := make(map[string]float64, len(sids))
+	for _, sid := range sids {
+		out[sid] = float64(len(seen[sid])) / float64(len(terms))
+	}
+	return out, nil
+}
+
+// idfCoverage 按"词在头部语料里有多稀有"加权的覆盖率（`MNEMO_COV_RERANK_IDF=1`）。
+//
+// 为什么需要（2026-12-05 查 en-80 掉的 4 条）：被覆盖重排顶上去的不是答案，而是
+// **话很多的通用会话**（"将剩余待办全部开发完成…""跑 docs/VERIFY.md 真机清单"）——
+// 它们把问题里的常用词（命令/测试/清单）全占了，而真正答案只含少数几个词。
+// 所以覆盖度要按"这个词在头部有几条会话提到"折价：谁都能命中的词几乎不贡献分数。
+//
+// df 只在**头部这几十条**里算（不查全库）：多一次全库统计要多几十毫秒，而头部窗口
+// 已经足够区分"泛词 vs 特征词"。
+func idfCoverage(seen map[string]bool, terms []string, df map[string]int, n int) float64 {
+	if len(terms) == 0 || n <= 0 {
+		return 0
+	}
+	var num, den float64
+	for _, t := range terms {
+		// 平滑 idf：ln(1 + n/df)。df 越大越接近 0；只在头部出现一次的词权重最高。
+		d := df[t]
+		if d < 1 {
+			d = 1
+		}
+		w := math.Log(1 + float64(n)/float64(d))
+		den += w
+		if seen[t] {
+			num += w
+		}
+	}
+	if den == 0 {
+		return 0
+	}
+	return num / den
+}
+
+// sessionTermHits 逐词命中矩阵：session → 命中的词集合。sessionCoverage 与 idfCoverage 共用。
+func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []string) (map[string]map[string]bool, error) {
 	if len(terms) == 0 || len(sids) == 0 {
-		return out, nil
+		return nil, nil
 	}
 	args := make([]any, 0, len(sids))
 	for _, sid := range sids {
@@ -68,6 +113,22 @@ func (r *Recaller) sessionCoverage(ctx context.Context, terms []string, sids []s
 			set = map[string]bool{}
 			seen[sid] = set
 		}
+		// 单条事件内的命中数：事件级覆盖用它（`MNEMO_COV_RERANK_EVENT=1`）。
+		// 为什么需要：会话级 union 会让**超大会话**占尽便宜 —— 实测 en-80 被顶到第 1 名的
+		// 都是 840~1777 条事件 / 0.5~1.1 MB 的巨型会话（真值只有 59~139 条），
+		// 它们"含所有词"是必然的，跟相关度没关系。
+		inEv := 0
+		for _, t := range terms {
+			if strings.Contains(text, t) {
+				inEv++
+			}
+		}
+		if f := float64(inEv) / float64(len(terms)); f > r.evCovMax[sid] {
+			if r.evCovMax == nil {
+				r.evCovMax = map[string]float64{}
+			}
+			r.evCovMax[sid] = f
+		}
 		// text_norm 已经是 store.Normalize（unicode 小写）的产物，再 ToLower 一次纯是浪费：
 		// 实测头部 40 条时这一行占整个覆盖查询 11 ms 里的 9 ms（2.7 MB 文本各复制一份）。
 		// 匹配行为一位不变：contentTerms 也把词转小写，两边同一套口径。
@@ -80,10 +141,7 @@ func (r *Recaller) sessionCoverage(ctx context.Context, terms []string, sids []s
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for _, sid := range sids {
-		out[sid] = float64(len(seen[sid])) / float64(len(terms))
-	}
-	return out, nil
+	return seen, nil
 }
 
 // coverageRerank 头部按覆盖度稳定重排：覆盖高的靠前，同覆盖保持原名次。
@@ -121,12 +179,34 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 		}
 		sids = append(sids, h.SessionID)
 	}
-	cov, err := r.sessionCoverage(ctx, terms, sids)
+	seen, err := r.sessionTermHits(ctx, terms, sids)
 	if err != nil {
 		return nil, err
 	}
-	if len(cov) == 0 {
+	if len(seen) == 0 {
 		return hits, nil
+	}
+	cov := make(map[string]float64, len(sids))
+	evLevel := envInt("MNEMO_COV_RERANK_EVENT", 0) == 1
+	for _, sid := range sids {
+		if evLevel {
+			cov[sid] = r.evCovMax[sid] // 单条事件内的最大覆盖（大会话不再占便宜）
+			continue
+		}
+		cov[sid] = float64(len(seen[sid])) / float64(len(terms))
+	}
+	// 稀有度加权（`MNEMO_COV_RERANK_IDF=1`）：泛词（人人都含）几乎不贡献分数，
+	// 专治"话很多的通用会话把常用词全占住"（2026-12-05 查 en-80 掉的那 4 条的根因）。
+	if envInt("MNEMO_COV_RERANK_IDF", 0) == 1 {
+		df := map[string]int{}
+		for _, sid := range sids {
+			for t := range seen[sid] {
+				df[t]++
+			}
+		}
+		for _, sid := range sids {
+			cov[sid] = idfCoverage(seen[sid], terms, df, len(sids))
+		}
 	}
 	// 第一名覆盖闸（`MNEMO_COV_RERANK_TOP1_MAX_COV`，默认 0 = 不设闸）：**只有当第一名自己
 	// 覆盖不够**时才重排。

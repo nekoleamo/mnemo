@@ -136,6 +136,9 @@ type Recaller struct {
 
 	// 本次查询里向量路给出的**余弦**（sessionID → cos）。只在算 Confidence 时用：
 	// 向量路的 bonus 是 名次分（w/(k+rank)），余弦被丢掉了 —— 而"有多像"恰恰只在余弦里。
+	// evCovMax 本次查询里「单条事件最多覆盖几个实词」的会话级最大值（事件级覆盖口径）。
+	evCovMax map[string]float64
+
 	vecSims map[string]float64
 
 	// orphan 笔记（来源会话已不在）：结论可信度降权用，懒加载一次
