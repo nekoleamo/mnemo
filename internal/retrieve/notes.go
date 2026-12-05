@@ -124,6 +124,15 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 	for id, n := range notes {
 		_, cos := noteScore(qtokens, ftsTokens(store.NoteBigram(n.Text)))
 		score := w * cos
+		// 结论可信度（A2，默认 1.0 = 不改现状）：来源会话已经不在的笔记（`note verify` 的 orphan）
+		// 降权。依据是"来源没了 → 这条结论无从核对"，而错误记忆最坏的地方正是它
+		// 以"真值"形态参与召回。默认不降：先得量出它对正确召回有没有损伤（见 bench-tuning）。
+		if ow := envFloat("MNEMO_NOTE_ORPHAN_W", 1); ow != 1 && r.isOrphanNote(id) {
+			if ow <= 0 {
+				continue // 0 = 完全不要（不是"分数为 0 但还占一个候选位"）
+			}
+			score *= ow
+		}
 		if n.State == "provisional" {
 			score *= noteProvisionalW
 		}
@@ -445,4 +454,29 @@ func noteTitle(text string) string {
 		return text[:i]
 	}
 	return text
+}
+
+// isOrphanNote 这条笔记的来源会话是不是已经不在（删了/从没索引成功）。
+//
+// 懒加载一次（`MNEMO_NOTE_ORPHAN_W` 默认 1 = 不需要它，所以只在被真正问到的时候才查库）。
+// 与 `store.AuditNotes` 的 orphan 判据同一个口径：会话不存在或 `deleted_at` 非空。
+func (r *Recaller) isOrphanNote(id int64) bool {
+	r.orphanOnce.Do(func() {
+		r.orphan = map[int64]bool{}
+		rows, err := r.db.R().Query(`SELECT n.id FROM notes n
+			LEFT JOIN sessions s ON s.id = n.source_session
+			WHERE n.source_session IS NOT NULL AND n.source_session <> ''
+			  AND (s.id IS NULL OR s.deleted_at IS NOT NULL)`)
+		if err != nil {
+			return // 查不了就当没有：降权是增强，不该让召回失败
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var nid int64
+			if err := rows.Scan(&nid); err == nil {
+				r.orphan[nid] = true
+			}
+		}
+	})
+	return r.orphan[id]
 }

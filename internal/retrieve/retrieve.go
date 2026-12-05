@@ -125,6 +125,10 @@ type Stats struct {
 type Recaller struct {
 	db *store.DB
 
+	// orphan 笔记（来源会话已不在）：结论可信度降权用，懒加载一次
+	orphanOnce sync.Once
+	orphan     map[int64]bool
+
 	// 库里有没有规则合成问（没有就整条路不查：省 2 次 FTS，也让默认值可以开着）
 	tmplOnce sync.Once
 	tmplHas  bool

@@ -100,3 +100,43 @@ func TestKillSwitchSilencesNoteLane(t *testing.T) {
 		}
 	}
 }
+
+// TestNoteOrphanWeight 来源会话已不在的笔记：默认照旧召回；`MNEMO_NOTE_ORPHAN_W=0` 时不再进候选。
+//
+// 为什么默认关（2026-12-04 实测）：这条降权对 8 套召回集**零损伤**（notes-20 9/10/10、
+// paraphrase-60 5/12/16、needles-950 629/634/636 一字不变），在记忆集上却能把
+// "该淘汰的 orphan 结论"从 3/3 命中打到 0/3 —— 效果是对的，但**跨机同步来的笔记
+// 在本机看起来同样是 orphan**（source_session 指向对面那台机器的会话），
+// 默认开等于把对端记忆静默降权。所以留开关、默认 1.0，等 sync 搬来源之后再改默认。
+func TestNoteOrphanWeight(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision", State: "accepted",
+		Text: "沙箱外跑构建会污染宿主，一律走 sandbox-run.sh", SourceSession: "gone-session"}); err != nil {
+		t.Fatal(err)
+	}
+	const q = "沙箱外跑构建怎么办"
+	base, err := New(db).SearchWith(context.Background(), q, ModeContext, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen bool
+	for _, h := range base.Hits {
+		if noteID(h.SessionID) != 0 {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Skip("fixture 里这条笔记本来就不命中，跳过")
+	}
+
+	t.Setenv("MNEMO_NOTE_ORPHAN_W", "0")
+	res, err := New(db).SearchWith(context.Background(), q, ModeContext, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range res.Hits {
+		if noteID(h.SessionID) != 0 {
+			t.Fatalf("MNEMO_NOTE_ORPHAN_W=0 之后不该再召回 orphan 笔记：%s", h.SessionID)
+		}
+	}
+}
