@@ -143,6 +143,8 @@ type Recaller struct {
 	evCount  map[string]int
 
 	vecSims map[string]float64
+	// （vecSims 也是逐查询重置的：在 Recall 入口清零。以前只写不清零，第二句查询会继承
+	// 第一句的余弦 —— 与 evCovMax 同一个 bug 形状，2026-12-05 修）
 
 	// orphan 笔记（来源会话已不在）：结论可信度降权用，懒加载一次
 	orphanOnce sync.Once
@@ -198,6 +200,11 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		opt.Snippet = DefaultOptions().Snippet
 	}
 	st := Stats{Cands: map[string]int{}}
+	// 逐查询清零向量余弦：与 evCovMax 是同一个 bug 形状（`if s.Score > r.vecSims[id]` 只写不清零），
+	// 而 Recaller 在 MCP 进程里是长命的 —— 不清就会把上一条查询的余弦当成这一次的，
+	// 让 fillConfidence 系统性偏高（默认 MNEMO_CONF_MIN=0 所以线上不过滤，但任何用
+	// Confidence 做的分析都被污染，含弃答/注入块自检那批）。
+	r.vecSims = map[string]float64{}
 
 	norm := store.Normalize(query)
 	bigram := store.Bigrams(norm)

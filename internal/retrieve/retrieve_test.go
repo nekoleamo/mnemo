@@ -1107,3 +1107,61 @@ func TestSynthEligibleMixed(t *testing.T) {
 		}
 	}
 }
+
+// stepEmbedder 每次调用依次返回 vecs 里的下一个向量（用一条 Recaller 连问两句的场景）。
+type stepEmbedder struct {
+	vecs  [][]float32
+	calls int
+}
+
+func (e *stepEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	v := e.vecs[len(e.vecs)-1]
+	if e.calls < len(e.vecs) {
+		v = e.vecs[e.calls]
+	}
+	e.calls++
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = v
+	}
+	return out, nil
+}
+
+// TestVecSimsNoCrossQueryBleed 向量余弦要逐查询清零：Recaller 在 MCP 进程里是长命的，
+// `if s.Score > r.vecSims[id]` 只写不清零就会把**上一句**的余弦留到这一句，
+// 让 fillConfidence 算出偏高的 Confidence（与 2026-12-05 修掉的 evCovMax 是同一个 bug 形状）。
+//
+// 断言直接看字段而不是 Confidence：Confidence 还会被词法覆盖顶上来（取两路最大值），
+// 那样第二句"看起来正常"也可能是因为词法那一路，掩盖了向量那一路的串味。
+func TestVecSimsNoCrossQueryBleed(t *testing.T) {
+	db := newDB(t)
+	seedVectors(t, db) // s2 → [1,0]，s3 → [0,1]
+	t.Setenv("MNEMO_EMBED_MODEL", "test-model")
+	if _, err := db.W().Exec(`INSERT INTO meta(key,value) VALUES('tier','pro')
+		ON CONFLICT(key) DO UPDATE SET value='pro'`); err != nil {
+		t.Fatal(err)
+	}
+
+	emb := &stepEmbedder{vecs: [][]float32{{1, 0}, {0.6, 0.8}}}
+	r := New(db)
+	r.SetEmbedder(emb)
+	q := "上次那个构建脚本是怎么在沙箱里跑起来的"
+	opt := Options{Limit: 8, Snippet: 80, Mode: "recall"}
+	if _, _, err := r.Recall(context.Background(), q, opt); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.vecSims["s2"]; got < 0.99 {
+		t.Fatalf("第一句的余弦应记成 1.0，实际 %.3f（向量路没跑？）", got)
+	}
+
+	// 第二句：s2 的余弦降到 0.6，不许继承上一句的 1.0
+	if _, _, err := r.Recall(context.Background(), q, opt); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.vecSims["s2"]; got > 0.61 {
+		t.Fatalf("第二句继承了上一句的余弦：%.3f（应 ≈0.6）", got)
+	}
+	if got := r.vecSims["s3"]; got < 0.79 {
+		t.Fatalf("第二句该看到 s3 的 0.8，实际 %.3f", got)
+	}
+}
