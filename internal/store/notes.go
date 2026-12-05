@@ -122,6 +122,13 @@ func (d *DB) AddNote(n Note) (int64, error) {
 	if n.State == "" {
 		n.State = "accepted"
 	}
+	// 来源会话归一成完整 id：`--session 01a000f` 这种短写法在库里是主流之一（手敲得动），
+	// 而核验侧（`note verify` / 引文比对）按完整 id 查 —— 不归一就是一批假 orphan。
+	if n.SourceSession != "" {
+		if full, ok := d.ResolveSessionID(n.SourceSession); ok {
+			n.SourceSession = full
+		}
+	}
 	now := NowMS()
 	res, err := d.w.Exec(`INSERT INTO notes(project, scope, kind, state, text, text_bigram, tags_json,
 		pinned, source_session, quote, verified_at, source_foreign, created_at, updated_at)
@@ -529,6 +536,9 @@ func QuoteInText(quote, text string) bool {
 func (d *DB) NoteQuoteCheck(sessionID, quote string) (bool, int64, error) {
 	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(quote) == "" {
 		return false, 0, nil
+	}
+	if full, ok := d.ResolveSessionID(sessionID); ok {
+		sessionID = full // 短 id 也要能核（老笔记里有一批）
 	}
 	rows, err := d.r[0].Query(`SELECT id, COALESCE(text,'') FROM events WHERE session_id = ?1`, sessionID)
 	if err != nil {

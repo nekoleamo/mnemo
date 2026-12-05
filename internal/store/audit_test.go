@@ -254,3 +254,48 @@ func TestRecheckQuotes(t *testing.T) {
 		t.Fatal("核验失败不改状态（作废是人的决定）")
 	}
 }
+
+// TestAuditResolvesShortSessionID 八位短会话 id 不算 orphan（这是 `note verify` 第一次真跑就踩的坑）。
+//
+// 真库实测（2026-12-04）：10 条笔记的 `source_session` 是 `01a000f` 这种手敲得动的短写法，
+// 而 `sessions.id` 是完整 UUID —— 精确匹配把它们全报成 orphan。假 orphan 比漏报更坏：
+// 一张清单只要有一条假的，剩下的就没人看了。
+func TestAuditResolvesShortSessionID(t *testing.T) {
+	db, sid := quoteFixture(t) // sid = "s1"（短，但这里造一个长 id 更贴近真实形态）
+	fullID := "01a000f-4f29-7283-af69-75b2cca3a30f"
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES (?, 'pi','pi','/tmp/p',1,'长 id',1)`, fullID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]EventRow{{SessionID: fullID, TurnIdx: 1, TS: 1, Role: "assistant",
+		Kind: "turn", Text: "结论在这句话里：构建一律走 sandbox.sh"}}); err != nil {
+		t.Fatal(err)
+	}
+	// 写短 id：AddNote 会把它归一成完整 id
+	id, err := db.AddNote(Note{Project: "p", Kind: "decision", Text: "构建走 sandbox.sh",
+		SourceSession: "01a000f", Quote: "构建一律走 sandbox.sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := db.NoteByID(id)
+	if n.SourceSession != fullID {
+		t.Fatalf("写路径应把短 id 归一成完整 id：%s", n.SourceSession)
+	}
+	// 直接塞一条没归一的历史数据，核验也要认（前缀解析）
+	if _, err := db.W().Exec(`UPDATE notes SET source_session = '01a000f' WHERE id = ?1`, id); err != nil {
+		t.Fatal(err)
+	}
+	issues, err := db.AuditNotes(100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range issues {
+		if it.Code == "orphan" {
+			t.Fatalf("短 id 不该报 orphan：%+v", it)
+		}
+		if it.Code == "quote-mismatch" {
+			t.Fatalf("短 id 也要能核引文：%+v", it)
+		}
+	}
+	_ = sid
+}

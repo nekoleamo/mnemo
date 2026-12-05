@@ -186,9 +186,45 @@ func (d *DB) HasSession(id string) bool {
 	if strings.TrimSpace(id) == "" {
 		return false
 	}
-	var n int
-	if err := d.r[0].QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ?1 AND deleted_at IS NULL`, id).Scan(&n); err != nil {
-		return false
+	_, ok := d.ResolveSessionID(id) // 前缀也认：笔记里可能写的是八位短 id
+	return ok
+}
+
+// ResolveSessionID 把"可能写短的会话 id"补全成完整 id。
+//
+// 为什么需要：`--session 01a000f` 是**手敲得动**的形式（八位前缀），历史上有 10 条笔记
+// 就是这么写的；而 `sessions.id` 是完整 UUID。`note verify` 用精确匹配查它们，
+// 于是把这 10 条报成"来源会话不存在"—— 假 orphan 比漏报更坏：它会让整张清单失去可信度
+// （2026-12-04 实测，正好是这条功能自己的第一次真跑）。
+//
+// 规则：先精确匹配；否则按前缀找，**唯一**才算数（多义前缀宁可不认——认错就把结论挂到别人的会话上）。
+func (d *DB) ResolveSessionID(maybeShort string) (string, bool) {
+	s := strings.TrimSpace(maybeShort)
+	if s == "" {
+		return "", false
 	}
-	return n > 0
+	var exact int
+	if err := d.r[0].QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ?1 AND deleted_at IS NULL`, s).Scan(&exact); err == nil && exact > 0 {
+		return s, true
+	}
+	// 前缀匹配：长 id 才补全（太短的前缀会撞上一堆）
+	if len(s) < 8 {
+		return "", false
+	}
+	rows, err := d.r[0].Query(`SELECT id FROM sessions WHERE id LIKE ?1 || '%' AND deleted_at IS NULL LIMIT 3`, s)
+	if err != nil {
+		return "", false
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 1 {
+		return ids[0], true
+	}
+	return "", false
 }

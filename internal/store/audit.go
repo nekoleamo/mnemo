@@ -98,11 +98,12 @@ func (d *DB) AuditNotes(limit int, root string) ([]NoteIssue, error) {
 		// 跨机同步来的结论（source_foreign=1）跳过这一项：来源在**别的机器**上是设计使然
 		// （sync 只搬结论层），把它报成 orphan 等于让对端记忆每次体检都上一张黑名单。
 		if r.session != "" && r.foreign == 0 {
-			var n int
-			if err := d.r[0].QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ?1 AND deleted_at IS NULL`, r.session).Scan(&n); err != nil {
-				return nil, err
+			// 会话 id 可能是八位短写（`--session 01a000f`）：按前缀补齐再判，否则一批假 orphan
+			full, found := d.ResolveSessionID(r.session)
+			if found {
+				r.session = full
 			}
-			if n == 0 {
+			if !found {
 				add("orphan", "来源会话 "+shortSID(r.session)+" 不存在（忘了或从未索引）",
 					"mnemo note state "+itoa64(r.id)+" rejected  # 结论无从核对；确实要留就把来源补上")
 			} else if r.quote == "" {
