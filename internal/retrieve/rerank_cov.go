@@ -16,6 +16,7 @@ package retrieve
 import (
 	"context"
 	"math"
+	"sort"
 	"strings"
 )
 
@@ -103,11 +104,16 @@ func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []s
 	}
 	defer rows.Close()
 	seen := map[string]map[string]bool{}
+	// 逐查询清零：这两个 map 是「本次查询」的口径，Recaller 在 MCP 进程里是长命的 ——
+	// 不清就会把上一次查询（另一套 terms）的覆盖率当成这一次的，静默串味。
+	r.evCovMax = map[string]float64{}
+	evN := map[string]int{}
 	for rows.Next() {
 		var sid, text string
 		if err := rows.Scan(&sid, &text); err != nil {
 			return nil, err
 		}
+		evN[sid]++
 		set := seen[sid]
 		if set == nil {
 			set = map[string]bool{}
@@ -123,10 +129,8 @@ func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []s
 				inEv++
 			}
 		}
+		// 上面每轮查询已经初始化过 map，这里不必再判空
 		if f := float64(inEv) / float64(len(terms)); f > r.evCovMax[sid] {
-			if r.evCovMax == nil {
-				r.evCovMax = map[string]float64{}
-			}
 			r.evCovMax[sid] = f
 		}
 		// text_norm 已经是 store.Normalize（unicode 小写）的产物，再 ToLower 一次纯是浪费：
@@ -141,6 +145,7 @@ func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []s
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	r.evCount = evN
 	return seen, nil
 }
 
@@ -163,7 +168,12 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	//     LoCoMo（英文问英文料）的第一名多是向量挑的、只沾部分问句 → 重排。
 	//   `WEAK_ONLY=0`（默认）—— 旧的"只有兜底轮支撑才重排"改为默认关：多跳题的第一名常有向量
 	//     支撑、按旧闸永远不重排，正是那里丢分最多（LoCoMo cat1 hit@1 77→90）。
-	//   `GATE=1` 是另一条对照档（"第一名没有精确词法支撑才重排"），实测不如覆盖率闸，留作 A/B。
+	//   `GATE=1` 是另一条对照档（"第一名没有精确词法支撑才重排"）实测不如覆盖率闸，留作 A/B。
+	//
+	// ⚠ 上面与下面出现的 "en-80 43→38 / 43→39" 都是在 **evCovMax 跨查询串味**的实现上量的
+	// （2026-12-05 晚修）：一个进程跑完整个集时，前一条问题的覆盖率会串到后一条。修掉之后同一份
+	// 快照复测是 **43→42**（只掉 1 条，@8 仍 54、假阳性 0）—— 方向不变，幅度大部分是那个 bug 的。
+	// 修它的收益不止 en-80：`bench eval` 与线上 MCP 都是长命进程，串味一直在悄悄换排序。
 	if envInt("MNEMO_COV_RERANK_GATE", 0) == 1 {
 		if hasExactLane(hits[0]) {
 			return hits, nil
@@ -194,6 +204,28 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 			continue
 		}
 		cov[sid] = float64(len(seen[sid])) / float64(len(terms))
+	}
+	// 会话长度归一（`MNEMO_COV_RERANK_SIZE_P`，默认 0 = 关）。
+	//
+	// 为什么需要（2026-12-05 解剖 en-80 掉的那 4 条）：事件级覆盖取的是「n 条事件里最大的那条」，
+	// 而**事件越多，最大值天然越高** —— 这是纯统计偏差，不是相关度。实测被顶到第一名的是
+	// 1549 / 1301 / 376 条事件（0.9 / 0.65 / 0.19 MB）的巨型会话，真值是 168 / 315 / 210 条。
+	// 归一口径：`cov *= (头部窗口中位数事件数 / 该会话事件数)^p` ——
+	// 以**本次头部窗口**为参照（不查全库），比窗口内median大就降权，幂次 p 控制强度。
+	if p := envFloat("MNEMO_COV_RERANK_SIZE_P", 0); p > 0 && evLevel {
+		counts := make([]int, 0, len(sids))
+		for _, sid := range sids {
+			if n := r.evCount[sid]; n > 0 {
+				counts = append(counts, n)
+			}
+		}
+		if med := medianInt(counts); med > 0 {
+			for _, sid := range sids {
+				if n := r.evCount[sid]; n > 0 {
+					cov[sid] *= math.Pow(float64(med)/float64(n), p)
+				}
+			}
+		}
 	}
 	// 稀有度加权（`MNEMO_COV_RERANK_IDF=1`）：泛词（人人都含）几乎不贡献分数，
 	// 专治"话很多的通用会话把常用词全占住"（2026-12-05 查 en-80 掉的那 4 条的根因）。
@@ -304,4 +336,14 @@ func hasExactLane(h Hit) bool {
 		}
 	}
 	return false
+}
+
+// medianInt 中位数（空切片返回 0）。只在头部窗口上算，不做全库统计。
+func medianInt(xs []int) int {
+	if len(xs) == 0 {
+		return 0
+	}
+	cp := append([]int(nil), xs...)
+	sort.Ints(cp)
+	return cp[len(cp)/2]
 }

@@ -1034,6 +1034,52 @@ func TestCoverageRerank(t *testing.T) {
 	}
 }
 
+// TestCoverageRerankNoLeakAcrossQueries 覆盖率必须**逐查询**算，不许串到下一次查询。
+//
+// 为什么（2026-12-05 抓到的真缺陷）：`evCovMax` 是 Recaller 上的字段，而 Recaller 在 MCP 进程里
+// 长命 —— 老实现只在「更大才覆盖」时写，从不清零。同一进程里连着召回两条不同问题时，第二次
+// 会拿第一次（另一套 terms）的覆盖率当自己的用。表现很隐蔽：单条命令跑一次是对的，
+// 但 `bench eval`（一个进程跑完整个集）与线上 MCP 会静默换一套排序 ——
+// en-80 那笔"默认要吃 4 条第一名"的账，实测有一大半是这个串味造成的（修完 43→39 变 43→42）。
+func TestCoverageRerankNoLeakAcrossQueries(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count) VALUES
+		('a1','pi','pi','/tmp/p',30,'会话a1',1),
+		('b1','pi','pi','/tmp/p',31,'会话b1',1),
+		('b2','pi','pi','/tmp/p',32,'会话b2',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]store.EventRow{
+		// a1 是问句一的完美答案（覆盖 4/4），与问句二毫无关系
+		{SessionID: "a1", TurnIdx: 1, TS: 30, Role: "assistant", Kind: "turn", Text: "sandbox build script permission denied"},
+		// b1 只沾问句二的一个词；b2 是问句二的候选（覆盖 2/3）
+		{SessionID: "b1", TurnIdx: 1, TS: 31, Role: "assistant", Kind: "turn", Text: "unrelated note"},
+		{SessionID: "b2", TurnIdx: 1, TS: 32, Role: "assistant", Kind: "turn", Text: "postgres replica lag"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(db)
+	q1 := "Which sandbox build script did I hit?"
+	h1 := []Hit{{SessionID: "a1", Score: 0.02}, {SessionID: "b1", Score: 0.01}}
+	if _, err := r.coverageRerank(context.Background(), q1, store.Normalize(q1), h1); err != nil {
+		t.Fatal(err)
+	}
+	// 同一进程紧接着问第二句：a1 在问句一里的覆盖率（4/4）绝不能被当成问句二的覆盖率。
+	q2 := "How did the postgres replica lag get fixed?"
+	h2 := []Hit{{SessionID: "b1", Score: 0.02}, {SessionID: "b2", Score: 0.01}, {SessionID: "a1", Score: 0.005}}
+	out, err := r.coverageRerank(context.Background(), q2, store.Normalize(q2), h2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out[0].SessionID != "b2" {
+		t.Fatalf("问句二该按它自己的覆盖重排（b2 最贴题），实际第 1 名是 %s —— 覆盖率串味了: %+v",
+			out[0].SessionID, out)
+	}
+	if cov := r.evCovMax["a1"]; cov != 0 {
+		t.Fatalf("a1 在问句二里一个词都没命中，覆盖率应为 0，实际 %v", cov)
+	}
+}
+
 // TestSynthEligibleMixed 语言闸认"中英混排短问句"，但不认随机串（2026-12-01）。
 //
 // 老判据只数汉字：`为什么 legacyctx 退役`（5 汉字 + 1 英文词）被判定"不像人话"，

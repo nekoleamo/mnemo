@@ -137,7 +137,10 @@ type Recaller struct {
 	// 本次查询里向量路给出的**余弦**（sessionID → cos）。只在算 Confidence 时用：
 	// 向量路的 bonus 是 名次分（w/(k+rank)），余弦被丢掉了 —— 而"有多像"恰恰只在余弦里。
 	// evCovMax 本次查询里「单条事件最多覆盖几个实词」的会话级最大值（事件级覆盖口径）。
+	// evCount 这些会话各有多少条事件（长度归一用，见 coverageRerank）。
+	// 两者都是**逐查询重置**的：在 MCP 进程里 Recaller 是长命的，不清就串味。
 	evCovMax map[string]float64
+	evCount  map[string]int
 
 	vecSims map[string]float64
 
