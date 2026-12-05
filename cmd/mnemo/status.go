@@ -707,6 +707,19 @@ func checkRerankLayer(warn func(string, ...any), ok func(string, ...any), db *st
 		warn("配了 MNEMO_RERANK_URL（%s）但档位是 base：重排通道不生效（pro 档才允许调模型）", url)
 		return
 	}
+	// 外发闸：非本机地址默认被拦（一个包都不发）。这里必须报 —— 否则用户会以为"重排开着、
+	// 只是没涨"，而实际是根本没发请求（与"服务不可用"是两件事，处置完全不同）。
+	if !retrieve.RerankRemoteAllowed(url) {
+		warn("重排地址是**远端**（%s）且未显式开启外发：请求一个都不发，重排静默放行原顺序。\n"+
+			"    请求体是用户原句 + 会话标题 + 命中片段（≤20 段 × 240 B）—— 确认要发就设 MNEMO_RERANK_REMOTE=1",
+			url)
+		return
+	}
+	if remote := !retrieve.RerankIsLocal(url); remote {
+		// 开了就明确说"在往机器外发"，并且每次 doctor 都提醒（这条不能只在第一次说）。
+		warn("重排**在往机器外发**（%s · MNEMO_RERANK_REMOTE=1）：每次非精确查询发出用户原句 + ≤20 段 × 240 B 标题/片段",
+			url)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(url, "/rerank")+"/health", nil)

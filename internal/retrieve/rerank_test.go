@@ -247,3 +247,76 @@ func TestRerankDegradedCounted(t *testing.T) {
 		t.Fatalf("重新计数失败：%d", n)
 	}
 }
+
+// TestRerankIsLocal 只有 localhost 与回环 IP 算"不离机"，其余一律按远端。
+//
+// 为什么这条要单测：它是"外发闸"的唯一真值。判宽了 = 静默外发（标题里全是个人路径），
+// 判死了 = 自托管在局域网 GPU 盒上的人每次都得开开关。所以规则要窄且写死：
+// DNS 能把任何名字指到任何地方，所以**主机名一律不算本机**（`localhost` 除外）。
+func TestRerankIsLocal(t *testing.T) {
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{"http://127.0.0.1:18202/rerank", true},
+		{"http://localhost:18202/rerank", true},
+		{"http://localhost/rerank", true},
+		{"http://[::1]:18202/rerank", true},
+		{"http://127.0.0.2:18202/rerank", true}, // 整个 127/8 都是回环
+		{"https://api.example.com/rerank", false},
+		{"http://192.168.1.9:18202/rerank", false}, // 局域网也是"出机器"
+		{"http://gpu-box.local/rerank", false},
+		{"http://10.0.0.1/rerank", false},
+		{"", false},
+		{"::garbage::", false},
+	}
+	for _, c := range cases {
+		if got := RerankIsLocal(c.url); got != c.want {
+			t.Errorf("RerankIsLocal(%q) = %v，期望 %v", c.url, got, c.want)
+		}
+	}
+}
+
+// TestRerankRemoteBlockedByDefault 远端地址在没显式开启外发时，**一个包都不发**。
+//
+// 判据写法：默认（REMOTE 未设）必须返回 errRerankRemoteBlocked 且计数 +1；
+// 开了（REMOTE=1）则必须换一种失败（连接错误）—— 这条区分很关键：
+// 两者在"召回结果"上完全一样（都放行原顺序），只有计数/doctor 能告诉人"是没发还是发不出去"。
+func TestRerankRemoteBlockedByDefault(t *testing.T) {
+	db := newDB(t)
+	r := New(db)
+	ctx := context.Background()
+	docs := []string{"a", "b"}
+	remote := "http://203.0.113.7:9/rerank" // TEST-NET-3：保证不可路由，且不是回环
+
+	// 空地址（没配 MNEMO_RERANK_URL）也算远端：宁严不松
+	if _, err := r.postRerank(ctx, "q", docs); err == nil || !strings.Contains(err.Error(), "远端地址被拦") {
+		t.Fatalf("空地址应被拦，实际 err=%v", err)
+	}
+	t.Setenv("MNEMO_RERANK_URL", remote)
+	ResetRerankRemoteBlocked()
+	start := time.Now()
+	_, err := r.postRerank(ctx, "q", docs)
+	if err == nil || !strings.Contains(err.Error(), "远端地址被拦") {
+		t.Fatalf("远端地址默认应被拦，实际 err=%v", err)
+	}
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Fatalf("被拦时不该有任何网络等待（%v）—— 说明真的发出去了", took)
+	}
+	if got := RerankRemoteBlocked(); got != 1 {
+		t.Fatalf("被拦计数应为 1，实际 %d", got)
+	}
+
+	t.Setenv("MNEMO_RERANK_REMOTE", "1")
+	ResetRerankRemoteBlocked()
+	_, err = r.postRerank(ctx, "q", docs)
+	if err == nil {
+		t.Fatal("不可路由的地址应该出错（这不是放行，只是失败）")
+	}
+	if strings.Contains(err.Error(), "远端地址被拦") {
+		t.Fatalf("REMOTE=1 时不该再被拦，实际 %v", err)
+	}
+	if got := RerankRemoteBlocked(); got != 0 {
+		t.Fatalf("REMOTE=1 时不应累计被拦计数，实际 %d", got)
+	}
+}

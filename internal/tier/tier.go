@@ -197,7 +197,9 @@ var all = []Capability{
 			"MNEMO_RERANK_DOC_BYTES", "MNEMO_RERANK_TEXT", "MNEMO_RERANK_GATE", "MNEMO_RERANK_LANG"},
 		Note: "默认关（MNEMO_RERANK_URL 留空即完全回滚）；开时头部 20 候选重排，" +
 			"20 段 p50 215 ms / p95 290 ms（M3，-ngl 99 -t 8），服务挂了/超时一律放行原顺序。" +
-			"paraphrase-60 hit@1 实测见 docs/embedding-选型.md §6.6"},
+			"paraphrase-60 hit@1 实测见 docs/embedding-选型.md §6.6。" +
+			"**外发边界**：地址指向非本机时只有 MNEMO_RERANK_REMOTE=1 才发（否则代码里拦死、一个包都不发），" +
+			"发的是查询原句 + ≤20 段 × 240 B 标题/片段（docs/环境变量.md §八·补3）"},
 	{Key: "doc-vector", Name: "文档段向量（doc find 内部两路 RRF）", Kind: Model, Default: true,
 		Note: "**默认开**（2026-12-05 从 false 改 true，理由见 defaultOnModelCaps）：这条路历史上就一直随 pro 档跑，" +
 			"开关是 2026-12-05 才真正接上的（那之前 `model off` 对它无效）。嫌 +75 ms 现在真能关掉。" +
@@ -311,6 +313,7 @@ var unownedPrefixes = []struct{ Prefix, Why string }{
 	{"MNEMO_CARD_", "会话卡通道：卡片由 card build 产出，没有独立能力 key（默认关）"},
 	{"MNEMO_PRIOR_CARD", "会话卡的召回权重（同上：没有独立能力 key，默认 0）"},
 	{"MNEMO_EMBED_", "embedding 目标（地址/模型/key）：这是配置项，开关是 MNEMO_VECTOR / MNEMO_DOC_VECTOR"},
+	{"MNEMO_RERANK_REMOTE", "外发闸（不是 kill switch）：置 0 不关重排 —— 本机地址照常重排，它只决定\"请求能不能出机器\"。真正的开关是 MNEMO_RERANK_URL（留空即关）"},
 }
 
 // UnownedReason 这个旋钮为什么没有能力归属（空串 = 它必须被某条能力拥有）。

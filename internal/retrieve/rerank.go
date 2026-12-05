@@ -21,7 +21,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -52,6 +54,50 @@ func ResetRerankDegraded() { rerankDegraded.Store(0) }
 // RerankURL 重排服务地址（空 = 通道关闭）。llama.cpp 的 `--rerank` 端点形状：
 // 请求 {"query":…, "documents":[…]}，回 {"results":[{"index":0,"relevance_score":…},…]}。
 func rerankURL() string { return strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL")) }
+
+// rerankRemoteBlocked 本次进程里"重排地址是远端、但没显式开启外发"被拦下的次数。
+//
+// 为什么要有这个拦截（2026-12-05）：重排请求体里是**用户原句 + 会话标题 + 命中片段**——
+// 那等于把工作日志发出去。而地址只是一个环境变量：脚本、CI、别人的 dotenv 都可能随手带过来。
+// 光在文档里写"别指向远端"挡不住真实故障模式，所以代码里拦：默认只允许本机地址。
+var rerankRemoteBlocked atomic.Int64
+
+// RerankRemoteBlocked 本次进程里因"远端未开启外发"被拦的次数（doctor / bench 用它说清口径）。
+func RerankRemoteBlocked() int64 { return rerankRemoteBlocked.Load() }
+
+// ResetRerankRemoteBlocked 每轮评测开始前清零。
+func ResetRerankRemoteBlocked() { rerankRemoteBlocked.Store(0) }
+
+// errRerankRemoteBlocked 远端地址且 `MNEMO_RERANK_REMOTE` 没开：不发请求、放行原顺序。
+var errRerankRemoteBlocked = errors.New("rerank: 远端地址被拦（要外发请显式设 MNEMO_RERANK_REMOTE=1）")
+
+// RerankIsLocal 重排地址是不是"不离机"的地址。
+//
+// 宽松与严格的分界：只有 `localhost` 与**回环 IP**（127.0.0.0/8、::1）算本机。
+// 其他一切（域名、*.local、局域网 IP、解析不出来的串）一律按远端 —— 宁严不松：
+// DNS 可以把任何名字指到任何地方，误判成"本机"就是静默外发。
+func RerankIsLocal(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// RerankRemoteAllowed 现在这个地址能不能发请求（本机永远可以；远端要显式开关）。
+func RerankRemoteAllowed(rawURL string) bool {
+	if RerankIsLocal(rawURL) {
+		return true
+	}
+	return envInt("MNEMO_RERANK_REMOTE", 0) == 1
+}
 
 // rerankTopN 只重排前 N 名（默认 20）。为什么是"头部"：全量重排的延迟与收益不成比例，
 // 而 hit@8 只看前 8 —— 前 20 名足够覆盖"池里有、名次不对"那一类。
@@ -252,6 +298,12 @@ func (r *Recaller) rerankHeadN(ctx context.Context, query string, hits []Hit, to
 
 // postRerank 发一次重排请求，返回每段的分数（按传入顺序）。
 func (r *Recaller) postRerank(ctx context.Context, query string, docs []string) ([]float64, error) {
+	// 外发闸：请求体里是用户原句 + 会话标题 + 命中片段，等于把工作日志送出去。
+	// 地址只是环境变量，脚本/CI/dotenv 都可能带错 —— 所以闸在代码里，不在文档里。
+	if !RerankRemoteAllowed(rerankURL()) {
+		rerankRemoteBlocked.Add(1)
+		return nil, errRerankRemoteBlocked
+	}
 	body, err := json.Marshal(map[string]any{"query": query, "documents": docs})
 	if err != nil {
 		return nil, err

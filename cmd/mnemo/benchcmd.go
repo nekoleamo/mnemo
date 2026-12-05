@@ -437,7 +437,8 @@ func benchEvalCmd() *cobra.Command {
 			// 于是"哪个会话提到这句查询"的第一名永远是它们。排除表与 verify 同一份口径。
 			excl := evalExcludes(evalExclFile)
 			rc := retrieve.New(db)
-			retrieve.ResetRerankDegraded() // 每集从 0 数：跨集累计没法判断"这组数字可不可信"
+			retrieve.ResetRerankDegraded()      // 每集从 0 数：跨集累计没法判断"这组数字可不可信"
+			retrieve.ResetRerankRemoteBlocked() // 同上（外发闸被拦的次数也要逐集归零）
 
 			type agg struct {
 				n, h1, h3, h8, fp int
@@ -580,6 +581,12 @@ func benchEvalCmd() *cobra.Command {
 			}
 			if labelIssue > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "跳过 %d 条已标注 label_issue 的条目（真值本身有问题，不进分母）\n", labelIssue)
+			}
+			// 重排被"外发闸"拦下 = 本组数字同样等于"关重排"，但原因不同（地址指向远端且没开外发）。
+			// 与"服务超时"分开报：一个改地址/开开关，一个去看服务。
+			if b := retrieve.RerankRemoteBlocked(); b > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(),
+					"⚠ 重排被拦 %d 次（MNEMO_RERANK_URL 指向非本机，且 MNEMO_RERANK_REMOTE≠1 → 一个包都没发）：本组数字等于“关重排”\n", b)
 			}
 			// 重排降级 = 这组数字是"关掉重排"的数，不是"重排没帮上忙"（纪律 #2 的量化版）。
 			if d := retrieve.RerankDegraded(); d > 0 {
