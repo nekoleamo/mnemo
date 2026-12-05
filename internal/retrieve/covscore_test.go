@@ -120,8 +120,12 @@ func TestCovRerankTop1GateDefaultOn(t *testing.T) {
 	for _, e := range Weights() {
 		switch e.Key {
 		case "MNEMO_COV_RERANK_TOP1_MAX_COV":
-			if e.Default != "0.5" {
-				t.Fatalf("默认应为 0.5，实际 %q", e.Default)
+			if e.Default != "0.65" {
+				t.Fatalf("默认应为 0.65，实际 %q", e.Default)
+			}
+		case "MNEMO_COV_RERANK_EVENT":
+			if e.Default != "1" {
+				t.Fatalf("事件级覆盖应为默认（1），实际 %q", e.Default)
 			}
 		case "MNEMO_COV_RERANK_WEAK_ONLY":
 			if e.Default != "0" {

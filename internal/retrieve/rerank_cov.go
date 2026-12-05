@@ -187,7 +187,7 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 		return hits, nil
 	}
 	cov := make(map[string]float64, len(sids))
-	evLevel := envInt("MNEMO_COV_RERANK_EVENT", 0) == 1
+	evLevel := envInt("MNEMO_COV_RERANK_EVENT", 1) == 1
 	for _, sid := range sids {
 		if evLevel {
 			cov[sid] = r.evCovMax[sid] // 单条事件内的最大覆盖（大会话不再占便宜）
@@ -215,7 +215,7 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	// 被关键词命中的第一名覆盖率通常已经不低（词就在它里面），此时按覆盖重排等于拿
 	// "谁重复得更多"当相关度 —— 实测 hit@1 43→38。而 LoCoMo cat1 的第一名多半是向量挑的、
 	// 只沾到问句的一部分词，覆盖低，正是该重排的地带。
-	if tc := envFloat("MNEMO_COV_RERANK_TOP1_MAX_COV", 0.5); tc > 0 {
+	if tc := envFloat("MNEMO_COV_RERANK_TOP1_MAX_COV", 0.65); tc > 0 {
 		if cov[hits[0].SessionID] >= tc {
 			return hits, nil
 		}
