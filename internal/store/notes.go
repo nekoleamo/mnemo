@@ -570,3 +570,17 @@ func NoteIDStr(id int64) string {
 	}
 	return string(buf[i:])
 }
+
+// NotesForReview 抽样复核用的候选：`updated_at <= cutoff` 的 accepted 结论，**最旧的在前**。
+//
+// 为什么单独一条查询：`ListNotes` 按更新时间倒序（那是"最近发生了什么"的口径），
+// 而复核要的是"最久没动过的先看" —— 顺序反了，抽样就永远在看最新的那批。
+func (d *DB) NotesForReview(cutoff int64, limit int) ([]Note, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	q := `SELECT ` + noteCols + ` FROM notes
+		WHERE state = 'accepted' AND updated_at <= ?1
+		ORDER BY updated_at ASC, id ASC LIMIT ?2`
+	return d.scanNotes(q, cutoff, limit)
+}

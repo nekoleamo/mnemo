@@ -1162,7 +1162,13 @@ func parseSince(s string) (int64, error) {
 			return t.UnixMilli(), nil
 		}
 	}
-	return 0, fmt.Errorf("看不懂的时间 %q（用 2006-01-02 或 RFC3339）", s)
+	// 相对时间（`7d` / `24h` / `2w`）：帮助里从很早以前就写着支持，实现一直只认绝对时间戳 ——
+	// 六个命令（sync / recall / sessions / bench / note propose / note review）的 `--since`
+	// 都从这里走，所以补在这一处（`parseWhen` 已有同一套逻辑，事项见 fact.go）。
+	if t, err := parseWhen(s); err == nil {
+		return t, nil
+	}
+	return 0, fmt.Errorf("看不懂的时间 %q（用 2006-01-02、RFC3339，或 7d / 24h / 2w）", s)
 }
 
 // effectiveTierOf 这次运行**实际**用的档位：MNEMO_TIER 优先于库里的 meta.tier。

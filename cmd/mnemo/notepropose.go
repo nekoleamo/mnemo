@@ -436,29 +436,83 @@ func noteRejectCmd() *cobra.Command {
 // 批处理接口（accept/reject）已经够用，但"过一遍"才是这个功能的真实使用方式：
 // 一条条看、顺手改一个字再接受。所以给一个最小的交互壳，不引入 TUI 依赖。
 func noteReviewCmd() *cobra.Command {
-	var dbPath string
+	var dbPath, olderThan string
+	var acceptedMode, dry bool
+	var limit int
 	c := &cobra.Command{
-		Use:   "review",
-		Short: "逐条过 pending 笔记（y 接受 / n 拒绝 / s 跳过 / q 退出）",
+		Use:   "review [--accepted] [--older-than 90d]",
+		Short: "逐条过笔记：pending 默认；--accepted 抽样复核已生效的结论",
+		Long: `默认过一遍 pending（y 接受 / n 拒绝 / s 跳过 / q 退出）。
+
+` + "`--accepted`" + ` 换成**抽样复核已生效的结论**（A3）：按"最久没动过"排序，只看
+` + "`--older-than`" + `（默认 90d）之前的。这是"这个决定还成立吗"唯一可行的入口 —— 它不可机械判，
+但可以抽样问人：
+
+  y = 还是对的（不改库）；n = 作废（state=rejected）；s = 跳过；q = 退出
+  --dry 只列候选不交互
+
+为什么 y 不改库：库里还没有"复核过"这一列（` + "`verified_at`" + ` 的语义是"引文核验通过"）。
+想让某条不再被抽到，就顺手改写一遍（` + "`note edit`" + `）—— 改写本身就是一次复核。`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			db, err := store.Open(dbPath)
 			if err != nil {
 				return err
 			}
 			defer db.Close()
-			pend, err := db.ListNotes("", "", "pending", 200)
+			out := cmd.OutOrStdout()
+			var pend []store.Note
+			if acceptedMode {
+				cut, cerr := parseSince(olderThan)
+				if cerr != nil {
+					return fmt.Errorf("--older-than 要写成 90d / 24h / 2026-01-01（拿到 %q）", olderThan)
+				}
+				pend, err = db.NotesForReview(cut, limit)
+			} else {
+				pend, err = db.ListNotes("", "", "pending", 200)
+			}
 			if err != nil {
 				return err
 			}
-			out := cmd.OutOrStdout()
 			if len(pend) == 0 {
-				fmt.Fprintln(out, "没有 pending 笔记")
+				if acceptedMode {
+					fmt.Fprintf(out, "没有 %s 之前没动过的 accepted 结论\n", olderThan)
+				} else {
+					fmt.Fprintln(out, "没有 pending 笔记")
+				}
+				return nil
+			}
+			if dry {
+				for i, n := range pend {
+					fmt.Fprintf(out, "[%d/%d] #%d [%s] %s · %s\n", i+1, len(pend), n.ID, n.Kind,
+						n.Project, oneLine(n.Text, 140))
+				}
 				return nil
 			}
 			sc := bufio.NewScanner(cmd.InOrStdin())
 			var accepted, rejected int
 			for i, n := range pend {
 				fmt.Fprintf(out, "\n[%d/%d] #%d [%s] %s\n", i+1, len(pend), n.ID, n.Kind, oneLine(n.Text, 300))
+				if acceptedMode {
+					// 复核时最需要的就是这三个信号：多久没动、来源还在不在、引文核过没有
+					src := "无来源会话"
+					switch {
+					case n.SourceForeign:
+						src = "来源在别的机器"
+					case n.SourceSession != "" && db.HasSession(n.SourceSession):
+						src = "来源会话在"
+					case n.SourceSession != "":
+						src = "**来源会话已不在**"
+					}
+					quote := "无引文"
+					if n.Quote != "" {
+						if hit, _, err := db.NoteQuoteCheck(n.SourceSession, n.Quote); err == nil && hit {
+							quote = "引文核过"
+						} else {
+							quote = "**引文对不上**"
+						}
+					}
+					fmt.Fprintf(out, "      %s · %s · %s\n", agoText(n.UpdatedAt), src, quote)
+				}
 				if n.SourceSession != "" {
 					fmt.Fprintf(out, "      来源 %s\n", shortID(n.SourceSession))
 				}
@@ -481,12 +535,20 @@ func noteReviewCmd() *cobra.Command {
 							strings.Join(parts, " "), n.ID)
 					}
 				}
-				fmt.Fprint(out, "  y=接受 n=拒绝 s=跳过 q=退出 > ")
+				if acceptedMode {
+					fmt.Fprint(out, "  y=还是对的（不改库） n=作废 s=跳过 q=退出 > ")
+				} else {
+					fmt.Fprint(out, "  y=接受 n=拒绝 s=跳过 q=退出 > ")
+				}
 				if !sc.Scan() {
 					break
 				}
 				switch strings.ToLower(strings.TrimSpace(sc.Text())) {
 				case "y", "yes":
+					if acceptedMode {
+						accepted++ // 复核通过：不改库（见命令帮助里"为什么 y 不改库"）
+						continue
+					}
 					if _, err := db.UpdateNote(n.ID, store.NotePatch{State: "accepted"}); err != nil {
 						return err
 					}
@@ -497,15 +559,27 @@ func noteReviewCmd() *cobra.Command {
 					}
 					rejected++
 				case "q", "quit", "":
+					if acceptedMode {
+						fmt.Fprintf(out, "\n确认仍成立 %d、作废 %d、其余未看\n", accepted, rejected)
+						return nil
+					}
 					fmt.Fprintf(out, "\n接受 %d、拒绝 %d、其余保持 pending\n", accepted, rejected)
 					return nil
 				}
+			}
+			if acceptedMode {
+				fmt.Fprintf(out, "\n确认仍成立 %d、作废 %d\n", accepted, rejected)
+				return nil
 			}
 			fmt.Fprintf(out, "\n接受 %d、拒绝 %d\n", accepted, rejected)
 			return nil
 		},
 	}
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().BoolVar(&acceptedMode, "accepted", false, "抽样复核已生效的结论（按最久没动过排）")
+	c.Flags().StringVar(&olderThan, "older-than", "90d", "（--accepted）只看这么久没动过的")
+	c.Flags().IntVar(&limit, "limit", 20, "（--accepted）最多抽几条")
+	c.Flags().BoolVar(&dry, "dry", false, "只列候选，不进入交互")
 	return c
 }
 
