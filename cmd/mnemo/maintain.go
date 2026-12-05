@@ -705,7 +705,8 @@ func noteProposeLimit(backlog int) noteProposeQuota {
 // 与 incrementalVectors（会话向量）分开：两者判据不同（会话按"有没有新事件"，
 // 文档按 docs.mtime+bytes 水位），失败互不牵连 —— 文档向量挂了不该拖住会话侧。
 func incrementalDocVectors(ctx context.Context, db *store.DB, limit int) (int, error) {
-	if !tier.Usable(db, "doc-vector") {
+	// 开关关着就别建向量：用户说"这条不要"的最直接含义就是别再花 embedding 调用
+	if !docVectorOn(db) {
 		return 0, nil
 	}
 	cfg := retrieve.ResolveEmbed(db)

@@ -186,6 +186,26 @@ func Enabled(db *store.DB, capKey string) bool {
 	return ok && c.Default
 }
 
+// ExplicitOn 这个能力是**用户显式打开**的（meta `cap_<key>=1` 或专属环境变量），
+// 而不是"吃默认值"。
+//
+// 为什么需要区分（2026-12-05）：`doc-vector` 的默认值改成 true 之后，base 档的库每天都会收到
+// "能力 doc-vector 开着，但当前档位下它一次都不会跑" —— 那不是用户搞错了，是"默认值"与"档位"
+// 两个事实撞在一起。那条告警该指向的是"你以为你开了它"这类误解，而误解只发生在显式打开时。
+func ExplicitOn(db *store.DB, capKey string) bool {
+	sp := specs[capKey].Switch
+	if sp.Env != "" {
+		if v := strings.TrimSpace(os.Getenv(sp.Env)); v != "" {
+			return v != "0" && !strings.EqualFold(v, "off") && !strings.EqualFold(v, "false")
+		}
+	}
+	if sp.EnvOnly {
+		return false
+	}
+	v, err := db.MetaGet(keyCapPrefix + capKey)
+	return err == nil && v != "" && v != "0"
+}
+
 // SetEnabled 写开关（meta）。
 //
 // EnvOnly 的能力没有 meta 开关：返回错误而不是静默写一个死键。

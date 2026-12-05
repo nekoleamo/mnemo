@@ -24,11 +24,18 @@ func TestModelConfigAndSwitches(t *testing.T) {
 	}
 	defer db.Close()
 
-	// 默认：需要模型的能力一律关
+	// 默认：需要模型的能力一律关 —— 例外由 tier 的 defaultOnModelCaps 登记理由（今天只有 doc-vector）
 	for _, c := range modelcfg.Caps(db) {
-		if c.Enabled {
-			t.Fatalf("%s 应默认关，实际是开", c.Key)
+		if !c.Enabled {
+			continue
 		}
+		if c.Key == "doc-vector" {
+			if err := modelcfg.SetEnabled(db, c.Key, false); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		t.Fatalf("%s 应默认关，实际是开", c.Key)
 	}
 
 	// 配 llm_cmd 与 embed 三项

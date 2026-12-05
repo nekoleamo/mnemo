@@ -69,7 +69,10 @@ func TestProOnlyCapIsNotModel(t *testing.T) {
 func TestModelCapsAreOptIn(t *testing.T) {
 	for _, c := range ModelCaps() {
 		if c.Default {
-			t.Fatalf("%s 是需要模型的能力，不能默认启用（调用要显式）", c.Key)
+			// 例外必须登记理由（defaultOnModelCaps）；没登记的默认开 = 偷偷花钱
+			if why, ok := defaultOnModelCaps[c.Key]; !ok || why == "" {
+				t.Fatalf("%s 是需要模型的能力，默认启用要登记理由（defaultOnModelCaps）", c.Key)
+			}
 		}
 		if Allows(Base, c.Key) {
 			t.Fatalf("%s 需要模型，base 档不该允许", c.Key)

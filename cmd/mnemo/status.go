@@ -844,7 +844,7 @@ func checkDocLayer(out io.Writer, warn func(string, ...any), ok func(string, ...
 	//
 	// 为什么值得一行（2026-11-29）：这条路的失败形态是"跨语言问查不到"，
 	// 用户会把它归因成"向量没用"，而不是"pro 开了但没建向量"。0% 必须是可见的。
-	if tier.Usable(db, "doc-vector") {
+	if docVectorOn(db) {
 		with, total, err := db.DocVectorCoverage("")
 		if err != nil || total == 0 {
 			return
@@ -1015,9 +1015,13 @@ func checkCapabilityHealth(out io.Writer, warn func(string, ...any), ok func(str
 	for _, c := range caps {
 		usable := tier.Allows(t, c.Key)
 		switch {
-		case c.Enabled && !usable:
-			warn("能力 %s 开着，但当前档位（%s）下它一次都不会跑 → 要么 mnemo model off %s，要么 mnemo init --tier pro",
-				c.Key, t, c.Key)
+		case !usable:
+			// 只报"用户以为开了它"这一种：显式打开 + 档位不允许。
+			// 默认值就是 true 的能力（doc-vector）在 base 档下不算误解，报了等于每天一条噪音。
+			if c.Enabled && modelcfg.ExplicitOn(db, c.Key) {
+				warn("能力 %s 开着，但当前档位（%s）下它一次都不会跑 → 要么 mnemo model off %s，要么 mnemo init --tier pro",
+					c.Key, t, c.Key)
+			}
 			continue
 		case !c.Enabled:
 			if n, unit := probeData(data, c.Key); n > 0 && usable {

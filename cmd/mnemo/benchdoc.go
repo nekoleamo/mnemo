@@ -14,7 +14,6 @@ import (
 
 	"github.com/nekoleamo/mnemo/internal/docs"
 	"github.com/nekoleamo/mnemo/internal/store"
-	"github.com/nekoleamo/mnemo/internal/tier"
 )
 
 // docCase 文档评测集的一条：真值 = 目标文件（`docs.rel` 逐字一致）+ 一条校验短语。
@@ -137,7 +136,7 @@ func benchDocCmd() *cobra.Command {
 			if w < 0 {
 				w = envFloatDefault("MNEMO_DOC_VECTOR_W", 2.0)
 			}
-			if envIntOr("MNEMO_DOC_VECTOR", 1) == 0 || !tier.Usable(db, "doc-vector") {
+			if envIntOr("MNEMO_DOC_VECTOR", 1) == 0 || !docVectorOn(db) {
 				w = 0
 			}
 			stats, misses, err := docEval(cases, func(q string, limit int) ([]docs.Hit, error) {

@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nekoleamo/mnemo/internal/docs"
+	"github.com/nekoleamo/mnemo/internal/modelcfg"
 	"github.com/nekoleamo/mnemo/internal/store"
 	"github.com/nekoleamo/mnemo/internal/tier"
 )
@@ -20,6 +21,16 @@ import (
 // 默认关的具体含义：召回侧权重 `MNEMO_PRIOR_DOC` 默认 0，注入了也不读 doc 层 ——
 // 没打开就一个字节不进提示、一分钱不花。教训很具体：常驻/默认开的功能装了没人用，
 // 却每轮都花预算 —— 所以这里的默认值只能是"关"。
+// docVectorOn 文档段向量这条路**真的会跑**吗：档位允许 **且** 开关打开。
+//
+// 为什么两件事都要判（2026-12-05）：这里原来只查 `tier.Usable`（= pro 档允许不允许），
+// 于是 `mnemo model off doc-vector` 对 doc find / bench doc / 增量建向量**全都不生效** ——
+// 正是这个项目明令讨厌的"显示有、行为无"的假开关（`internal/tokenize` 的先例已经删过一次）。
+// 接上之后默认改成开（`tier.doc-vector: Default true`），因为默认行为要与历史完全一致。
+func docVectorOn(db *store.DB) bool {
+	return tier.Usable(db, "doc-vector") && modelcfg.Enabled(db, "doc-vector")
+}
+
 func docCmd() *cobra.Command {
 	c := &cobra.Command{
 		Use:   "doc",
@@ -232,9 +243,15 @@ pro 档下默认再走一条向量路（跨语言/释义问靠它），两路加
 				w = 0
 			}
 			info := docs.VecInfo{State: "skipped", Why: "off"}
-			if w > 0 && !tier.Usable(db, "doc-vector") {
-				w = 0
-				info.Why = "tier"
+			if w > 0 {
+				// 两个闸都判（2026-12-05 修）：档位允许 **且** 开关打开。
+				// 以前只查 tier.Usable，于是 `mnemo model off doc-vector` 对这条路完全不生效。
+				switch {
+				case !tier.Usable(db, "doc-vector"):
+					w, info.Why = 0, "tier"
+				case !modelcfg.Enabled(db, "doc-vector"):
+					w, info.Why = 0, "off"
+				}
 			}
 			if vecTimeout <= 0 {
 				vecTimeout = time.Duration(envIntOr("MNEMO_DOC_VECTOR_TIMEOUT_MS", 300)) * time.Millisecond

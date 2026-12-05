@@ -133,6 +133,16 @@ type Evidence struct {
 //
 // 它是私有的：能力表是"唯一事实源"，允许任何包 append/replace 就等于允许别人改真相
 // （测试里最容易发生：一次 append 让后面的用例看到多出来的能力）。要读就用 All()。
+// defaultOnModelCaps 允许"默认开着"的模型能力，以及**为什么允许**。
+//
+// 铁律是"需要模型的能力一律 opt-in"（装了没用不该悄悄产生费用）。例外必须在这里登记理由，
+// 否则 `TestModelCapsAreOptIn` 会拦住 —— 例外没有登记就等于偷偷花钱。
+var defaultOnModelCaps = map[string]string{
+	"doc-vector": "默认通道是本机 embedding（0 元），而且这条历史上一直在 pro 档自动跑：" +
+		"开关 2026-12-05 才接上，把默认改成关等于静默掉分（doc-30 9/15/18 → 11/20/26）。" +
+		"换远端 embedding 想省额度就 `mnemo model off doc-vector`（现在真关得掉）",
+}
+
 var all = []Capability{
 	// ---- base：零模型 ----
 	{Key: "fts", Name: "词法召回（FTS + bigram + trigram）", Kind: Lexical, Default: true,
@@ -183,10 +193,12 @@ var all = []Capability{
 		Note: "默认关（MNEMO_RERANK_URL 留空即完全回滚）；开时头部 20 候选重排，" +
 			"20 段 p50 215 ms / p95 290 ms（M3，-ngl 99 -t 8），服务挂了/超时一律放行原顺序。" +
 			"paraphrase-60 hit@1 实测见 docs/embedding-选型.md §6.6"},
-	{Key: "doc-vector", Name: "文档段向量（doc find 内部两路 RRF）", Kind: Model, Default: false,
-		Note: "离线一次 `vector build --kind doc`（5810 段 / 1.5~3 分钟，int8 只占 5.9 MB）；" +
-			"查：pro 档下 doc find 自动融合，跨语言问是它唯一的战场；超时/服务不在线静默退回纯 FTS；" +
-			"**不进会话召回、不进注入尾部**（主链路预算不动）"},
+	{Key: "doc-vector", Name: "文档段向量（doc find 内部两路 RRF）", Kind: Model, Default: true,
+		Note: "**默认开**（2026-12-05 从 false 改 true，理由见 defaultOnModelCaps）：这条路历史上就一直随 pro 档跑，" +
+			"开关是 2026-12-05 才真正接上的（那之前 `model off` 对它无效）。嫌 +75 ms 现在真能关掉。" +
+			"离线建一次 `vector build --kind doc`（5810 段 / 1.5~3 分钟，int8 5.9 MB）；" +
+			"超时/服务不在线静默退回纯 FTS；**不进会话召回、不进注入尾部**（主链路预算不动）",
+		Evidence: Evidence{Set: "doc-30", Date: "2026-12-05", N: 30, Base: "9/15/18", Pro: "11/20/26"}},
 	{Key: "synth-generate", Name: "离线生成合成问（走模型）", Kind: ModelOffline, Default: false,
 		Note: "mnemo 本身不调模型：export → 外部批处理 → import，所以这条是 pro 的'流程'而不是运行时"},
 	{Key: "note-refine", Name: "笔记改写（零模型找候选 + LLM 补全自包含）", Kind: ModelOffline, Default: false,
