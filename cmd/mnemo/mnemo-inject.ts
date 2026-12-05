@@ -2,7 +2,7 @@
 //
 // ⚠ 这个文件是 **mnemo setup 的内嵌模板**（`go test ./cmd/mnemo` 会校验它存在）；
 // 装到 `~/.pi/agent/extensions/mnemo-inject.ts`。改这里 = 改所有新装机器。
-// 版本标记（doctor 用它判断"装了但可能是手工旧版"）：mnemo-hook-version: 4
+// 版本标记（doctor 用它判断"装了但可能是手工旧版"）：mnemo-hook-version: 5
 // 三道闸（缺一条都会让这层变成负担）：
 //   1. MNEMO_INJECT=0 全局关（默认开，预算 1200 B ≈ 300 token）
 //   2. prompt 少于 6 个字符不注入（"继续"、"ok" 这类追问查不出东西）

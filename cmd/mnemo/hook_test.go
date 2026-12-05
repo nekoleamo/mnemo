@@ -166,3 +166,47 @@ func TestInjectBudgetInSync(t *testing.T) {
 			DefaultInjectBudget, want)
 	}
 }
+
+// 模板内容改了就必须能传下去（2026-12-05 踩过）。
+//
+// v4 那次把 `pi.context.sessionManager` 改成正确的 `ctx.sessionManager`，但版本号没升 →
+// setup 永远判"已是最新"，旧副本留在用户机器上 → 注入日志 441 条里只有 1 条带 session，
+// "注入采纳率"（D1）因此没法测。这里钉两件事：① 模板必须带当前标记；
+// ② 标记对但内容不同也要报"不一致"（不能只信标记）。
+func TestInstallInjectHookDetectsContentDrift(t *testing.T) {
+	if !strings.Contains(hookTemplate, hookVersion) {
+		t.Fatalf("模板里必须带当前版本标记 %q（改了模板就升号）", hookVersion)
+	}
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent", "extensions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 标记对、内容被改过（模拟"模板更新了但没升版本"留下的旧副本）
+	stale := strings.Replace(hookTemplate, "ctx.sessionManager", "pi.context.sessionManager", 1)
+	if stale == hookTemplate {
+		t.Fatal("模板里应包含 ctx.sessionManager（版本 v5 的修法）")
+	}
+	if err := os.WriteFile(hookPath(home), []byte(stale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	if err := installInjectHook(&buf, home, false, false); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "内容与随包版本不同") {
+		t.Fatalf("标记对但内容不同时必须报出来（否则旧副本永远留着）：\n%s", out)
+	}
+	if !strings.Contains(out, "--force-hook") {
+		t.Fatalf("要给出可执行的下一步：\n%s", out)
+	}
+	// --force-hook 之后才真的覆盖
+	buf.Reset()
+	if err := installInjectHook(&buf, home, false, true); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(hookPath(home))
+	if string(got) != hookTemplate {
+		t.Fatal("--force-hook 应写回随包模板")
+	}
+}

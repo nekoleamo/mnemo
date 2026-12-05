@@ -21,7 +21,13 @@ import (
 var hookTemplate string
 
 // hookVersion 模板里的版本标记（doctor 用它判断"装的是不是旧手工版"）。
-const hookVersion = "mnemo-hook-version: 4"
+//
+// ⚠ 改模板内容就要升这个号（2026-12-05 踩过）：v4 那次把 `pi.context.sessionManager`
+// 改成正确的 `ctx.sessionManager`，但**忘了升版本**，于是 `setup` 一直判"已是最新"，
+// 旧副本永远留在用户机器上 —— 后果是注入日志 441 条里只有 1 条带 session，
+// "注入采纳率"（D1）因此根本没法测。内容变了而版本没变，等于给自己造第二个假开关。
+// 除了升号，installInjectHook 还会比对**内容**（见下），两道一起兜。
+const hookVersion = "mnemo-hook-version: 5"
 
 // hookPath pi 的扩展目录（不存在 = 这台机器没装 pi）。
 func hookPath(home string) string {
@@ -45,8 +51,15 @@ func installInjectHook(out io.Writer, home string, dry, force bool) error {
 	cur, err := os.ReadFile(target)
 	switch {
 	case err == nil && !force:
-		if strings.Contains(string(cur), hookVersion) {
+		// 两道判据：标记对 **且** 内容与随包模板一致。
+		// 只认标记的那一版出过事故（见 hookVersion 注释）：模板改了没升号 → 永远判"最新"。
+		if strings.TrimSpace(string(cur)) == strings.TrimSpace(hookTemplate) {
 			fmt.Fprintf(out, "注入钩子：%s 已是最新（%s）\n", target, hookVersion)
+			return nil
+		}
+		if strings.Contains(string(cur), hookVersion) {
+			fmt.Fprintf(out, "⚠ 注入钩子 %s 的版本标记是 %s，但**内容与随包版本不同**（模板改过？）→ 用 mnemo setup --force-hook 同步\n",
+				target, hookVersion)
 			return nil
 		}
 		fmt.Fprintf(out, "⚠ 注入钩子 %s 是**手工旧版**（没有 %s）→ 用 mnemo setup --force-hook 换成随二进制发布的版本\n",
