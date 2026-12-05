@@ -99,7 +99,17 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	// 只在"没把握的地带"重排：第一名是 weak（只有兜底轮支撑）时才动。
 	// 有精确/语义通道支撑的第一名不动 —— 那些是"本来就有把握"的命中，覆盖度掺进来
 	// 反而会把答案不复述问句的会话挤掉（本机 en-80 实测 3 题由对变错、hit@1 37→34）。
-	if envInt("MNEMO_COV_RERANK_WEAK_ONLY", 1) == 1 && !hits[0].Weak {
+	// 闸门两档：
+	//   WEAK_ONLY=1（默认）—— 只有"仅兜底轮支撑"的第一名才重排；
+	//   `MNEMO_COV_RERANK_GATE=1`（2026-12-05 新增的对照档）—— 改成"第一名没有精确词法支撑"才重排。
+	// 为什么要第二档：多跳题的第一名常常有向量支撑但**没有任何精确词法命中**，按 WEAK_ONLY 它算"有把握"，
+	// 于是覆盖重排根本不会跑（LoCoMo cat1 实测：这档关掉重排能 +25 hit@1）。而 en-80 那种
+	// "关键词查询"的第一名通常带 fts/cjk/trgm 命中，这道闸不会误开。
+	if envInt("MNEMO_COV_RERANK_GATE", 0) == 1 {
+		if hasExactLane(hits[0]) {
+			return hits, nil
+		}
+	} else if envInt("MNEMO_COV_RERANK_WEAK_ONLY", 1) == 1 && !hits[0].Weak {
 		return hits, nil
 	}
 	terms := contentTerms(norm)
@@ -116,6 +126,39 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	}
 	if len(cov) == 0 {
 		return hits, nil
+	}
+	// 覆盖信号闸（`MNEMO_COV_RERANK_MIN_COV`，默认 0 = 不设闸）：头部最大覆盖都低到
+	// 没有区分度时不重排。用来区分"真的读过问句里的词"（LoCoMo cat1，英文问英文料）与
+	// "词根本没出现在语料里、全靠语义/合成问连上"（en-80：英文关键词 × 中文会话）——
+	// 后者的覆盖度全是噪声，按它重排就是在掷骰子（实测 hit@1 43→38）。
+	if mc := envFloat("MNEMO_COV_RERANK_MIN_COV", 0); mc > 0 {
+		best := 0.0
+		for _, sid := range sids {
+			if cov[sid] > best {
+				best = cov[sid]
+			}
+		}
+		if best < mc {
+			return hits, nil
+		}
+	}
+	// 覆盖增益闸（`MNEMO_COV_RERANK_MIN_GAIN`，默认 0 = 不设闸）。
+	//
+	// 为什么需要（2026-12-05）：把 WEAK_ONLY 关掉能让 LoCoMo cat1（282 题多跳）hit@1 77→**102**，
+	// 但本地 en-80 掉 5 条（43→38）—— 那边是"重复了问句的词、但并不是答案"的会话被顶上来了。
+	// 两者的区别不在"有没有更高的覆盖"，而在**增益有多大**：多跳题的真值覆盖明显高于第一名，
+	// 而 en-80 的竞争只是噪声级差异。所以只在"头部最佳覆盖比当前第一名高出 ≥ 这个量"时才重排。
+	if gain := envFloat("MNEMO_COV_RERANK_MIN_GAIN", 0); gain > 0 {
+		c0 := cov[hits[0].SessionID]
+		best := c0
+		for _, sid := range sids {
+			if cov[sid] > best {
+				best = cov[sid]
+			}
+		}
+		if best-c0 < gain {
+			return hits, nil
+		}
 	}
 	head := make([]Hit, top)
 	copy(head, hits[:top])
@@ -153,4 +196,19 @@ func ContentTerms(norm string) []string { return contentTerms(norm) }
 // 说明不是"词面不匹配"，而是被某道闸门/候选深度丢了 —— 这两种漏召的修法完全不同。
 func (r *Recaller) Coverage(ctx context.Context, norm string, sids []string) (map[string]float64, error) {
 	return r.sessionCoverage(ctx, contentTerms(norm), sids)
+}
+
+// hasExactLane 这条命中是否有精确词法支撑（fts / cjk / trgm / 事件级精确串）。
+//
+// 用作覆盖重排的闸门：有精确支撑 = "这句话里真的出现了这些词"，此时按覆盖度重排
+// 会把"答案不复述问句"的会话挤掉（en-80 的老结论）；没有精确支撑 = 只是在语义上相关，
+// 那正是覆盖度该说话的地带。
+func hasExactLane(h Hit) bool {
+	for _, l := range h.Lanes {
+		switch l {
+		case "fts", "cjk", "trgm":
+			return true
+		}
+	}
+	return false
 }

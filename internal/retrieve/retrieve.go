@@ -94,6 +94,15 @@ type Hit struct {
 	// Tail 表示这是"附在末尾的参考"（目前只有外部文档命中）：它**不占排名名额**，
 	// 只在渲染时跟在真实命中之后。见 retrieve/docs.go 的 docMode。
 	Tail bool `json:"tail,omitempty"`
+	// Confidence 这条命中"有多像"的**内容**置信度（0~1，2026-12-05 新增）。
+	//
+	// 为什么要它：`Score` 是名次融合分（RRF），不携带"有多像" —— 实测 LongMemEval-S 的
+	// 每题小库上，正确命中的 top1 与"应弃答"题的 top1 分数**完全相同（都是 0.0666）**，
+	// 所以拿 Score 当阈值做弃答闸门是不可能的。Confidence 取两路内容信号的较大值：
+	//   · 词法覆盖率 = 查询实词在该会话（笔记则是正文）里出现的比例；
+	//   · 向量余弦 = 该会话与查询的余弦（向量路没跑或没命中则为 0）。
+	// 默认只暴露、不做任何过滤；`MNEMO_CONF_MIN` > 0 时才按它丢弃低置信命中（= 弃答）。
+	Confidence float64 `json:"confidence,omitempty"`
 	// Weak 表示这条命中的**唯一来源是 OR 兜底轮**（逐词 OR + 覆盖闸门），没有任何精确路/
 	// 语义路/笔记/页/卡/文档支撑。语义 =「相关但没把握」，不是「不相关」。
 	// 用途：自动注入类 mode（context/inject/fix/orient）默认跳过它 —— 兜底轮能把英文长问的
@@ -124,6 +133,10 @@ type Stats struct {
 // Recaller 持有读连接。
 type Recaller struct {
 	db *store.DB
+
+	// 本次查询里向量路给出的**余弦**（sessionID → cos）。只在算 Confidence 时用：
+	// 向量路的 bonus 是 名次分（w/(k+rank)），余弦被丢掉了 —— 而"有多像"恰恰只在余弦里。
+	vecSims map[string]float64
 
 	// orphan 笔记（来源会话已不在）：结论可信度降权用，懒加载一次
 	orphanOnce sync.Once
@@ -714,9 +727,69 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 			st.Cands["doc_tail"] = len(tail)
 		}
 	}
+	// 置信度（见 Hit.Confidence）：只给真正会返回的那几条算，成本与条数成正比。
+	if len(hits) > 0 {
+		r.fillConfidence(ctx, norm, hits)
+		// 弃答闸门（`MNEMO_CONF_MIN`，默认 0 = 关）：低于阈值的不返回。
+		// 语义是"宁可空着，也不拿像但不沾边的东西当证据" —— 与注入的 --min-score 同一意图，
+		// 但判据换成内容置信度（Score 是名次分，分不开）。
+		if minConf := envFloat("MNEMO_CONF_MIN", 0); minConf > 0 {
+			kept := hits[:0]
+			for _, h := range hits {
+				if h.Tail || h.Confidence >= minConf {
+					kept = append(kept, h)
+				}
+			}
+			st.Cands["abstain_dropped"] = len(hits) - len(kept)
+			hits = kept
+		}
+	}
 	st.Returned = len(hits)
 	st.LatencyMS = int(time.Since(start).Milliseconds())
 	return hits, st, nil
+}
+
+// fillConfidence 给每条命中算内容置信度（词法覆盖 vs 向量余弦取大）。
+//
+// 笔记命中没有 events 行，覆盖度直接按命中正文（Event.Text）算 —— 它就是结论本身。
+func (r *Recaller) fillConfidence(ctx context.Context, norm string, hits []Hit) {
+	// 词法覆盖用 `queryTokens`（CJK 走 bigram、英文走词），而不是 contentTerms ——
+	// 后者只认英文实词，中文查询会得到空列表，置信度就只剩向量余弦了（2026-12-05 踩过）。
+	terms := queryTokens(norm)
+	var sids []string
+	for _, h := range hits {
+		if !strings.HasPrefix(h.SessionID, "note:") && !h.Tail {
+			sids = append(sids, h.SessionID)
+		}
+	}
+	cover := map[string]float64{}
+	if len(terms) > 0 && len(sids) > 0 {
+		if m, err := r.sessionCoverage(ctx, terms, sids); err == nil {
+			cover = m
+		}
+	}
+	for i := range hits {
+		h := &hits[i]
+		c := 0.0
+		if strings.HasPrefix(h.SessionID, "note:") {
+			if len(terms) > 0 {
+				low := strings.ToLower(h.Event.Text)
+				n := 0
+				for _, t := range terms {
+					if strings.Contains(low, t) {
+						n++
+					}
+				}
+				c = float64(n) / float64(len(terms))
+			}
+		} else {
+			c = cover[h.SessionID]
+		}
+		if v := r.vecSims[h.SessionID]; v > c {
+			c = v
+		}
+		h.Confidence = math.Round(c*1000) / 1000
+	}
 }
 
 // sessionAgg 会话级聚合中间态。

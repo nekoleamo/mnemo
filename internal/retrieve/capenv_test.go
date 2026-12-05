@@ -233,3 +233,60 @@ func TestNoteAgeWeight(t *testing.T) {
 	}
 	t.Fatalf("两年前的结论开了 age 降权还排在前面：old=%d new=%d", ro1, rn1)
 }
+
+// 置信度（2026-12-05）：`Score` 是名次融合分、不携带"有多像"，
+// 所以弃答闸门要看 Confidence（词法覆盖 vs 向量余弦取大）。
+//
+// 这里钉两件事：① 命中都带 0~1 的置信度；② 无关查询的置信度明显低于相关查询
+// （否则它又是个分不开的指标 —— 那正是 Score 的问题）。
+func TestHitConfidenceSeparates(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision", State: "accepted",
+		Text: "沙箱里跑构建必须走 sandbox-run.sh，别直跑宿主"}); err != nil {
+		t.Fatal(err)
+	}
+	conf := func(q string) float64 {
+		res, err := New(db).SearchWith(context.Background(), q, ModeContext, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Hits) == 0 {
+			return 0
+		}
+		return res.Hits[0].Confidence
+	}
+	hit := conf("沙箱里跑构建走什么")
+	if hit <= 0 || hit > 1 {
+		t.Fatalf("相关查询的置信度应在 (0,1]：%.3f", hit)
+	}
+	miss := conf("完全无关的话题 zzq 颜色 天气")
+	if miss >= hit {
+		t.Fatalf("无关查询的置信度该更低：hit=%.3f miss=%.3f", hit, miss)
+	}
+}
+
+// 弃答闸门（`MNEMO_CONF_MIN`）：低于阈值的命中不返回；阈值默认 0 = 关。
+func TestConfidenceGateDropsWeakHits(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.AddNote(store.Note{Project: "mnemo", Kind: "decision", State: "accepted",
+		Text: "沙箱里跑构建必须走 sandbox-run.sh，别直跑宿主"}); err != nil {
+		t.Fatal(err)
+	}
+	all, err := New(db).SearchWith(context.Background(), "沙箱里跑构建", ModeContext, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Hits) == 0 {
+		t.Skip("fixture 没有命中，跳过")
+	}
+	t.Setenv("MNEMO_CONF_MIN", "0.99")
+	res, err := New(db).SearchWith(context.Background(), "沙箱里跑构建", ModeContext, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range res.Hits {
+		if h.Confidence < 0.99 && !h.Tail {
+			t.Fatalf("闸门没生效：#%s conf=%.3f", h.SessionID, h.Confidence)
+		}
+	}
+}

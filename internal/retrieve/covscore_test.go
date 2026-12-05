@@ -2,6 +2,7 @@ package retrieve
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/nekoleamo/mnemo/internal/store"
@@ -77,5 +78,28 @@ func TestCovScoreFactors(t *testing.T) {
 	}
 	if fs, err := r.covScoreFactors(context.Background(), "a b?", store.Normalize("a b?"), head); err != nil || fs != nil {
 		t.Fatalf("闸门不过应短路: %v %v", fs, err)
+	}
+}
+
+// 覆盖重排的两道新闸（2026-12-05）：增益闸与覆盖信号闸，默认都是 0（现状不变）。
+//
+// 背景：把 WEAK_ONLY 关掉能让 LoCoMo cat1（多跳 282 题）hit@1 77→102，但本机 en-80 掉 5 条。
+// 这两个闸是"只吃大增益、避开噪声级差异"的尝试 —— 它们必须默认关，否则就是偷偷改现状。
+func TestCovRerankNewGatesDefaultOff(t *testing.T) {
+	for _, k := range []string{"MNEMO_COV_RERANK_MIN_GAIN", "MNEMO_COV_RERANK_MIN_COV", "MNEMO_COV_RERANK_GATE"} {
+		t.Setenv(k, "")
+	}
+	got := map[string]string{}
+	for _, e := range Weights() {
+		if strings.HasPrefix(e.Key, "MNEMO_COV_RERANK_") {
+			got[e.Key] = e.Default
+		}
+	}
+	for _, k := range []string{"MNEMO_COV_RERANK_MIN_GAIN", "MNEMO_COV_RERANK_MIN_COV", "MNEMO_COV_RERANK_GATE"} {
+		if v, ok := got[k]; !ok {
+			t.Fatalf("%s 没进注册表", k)
+		} else if v != "0" {
+			t.Fatalf("%s 默认值应为 0（现状不变），实际 %q", k, v)
+		}
 	}
 }

@@ -302,7 +302,14 @@ func (r *Recaller) vectorHitsPrefetched(ctx context.Context, query string, opt O
 	if len(scored) > 0 {
 		simTop = scored[0].Score
 	}
+	// 余弦留一份给 Confidence（只用于"这条到底有多像"，不参与排序）
+	if r.vecSims == nil {
+		r.vecSims = make(map[string]float64, len(scored))
+	}
 	for rank, s := range scored {
+		if s.Score > r.vecSims[s.ID] {
+			r.vecSims[s.ID] = s.Score
+		}
 		bonus := w / (k + float64(rank+1))
 		switch simMode {
 		case 1:
