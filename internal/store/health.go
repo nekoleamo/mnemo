@@ -177,3 +177,18 @@ func (d *DB) TruncatedEvents(inlineMax int) (int64, error) {
 		floor).Scan(&n)
 	return n, err
 }
+
+// HasSession 这个会话在本机存在（且没被软删）。
+//
+// 同步导入要用它区分"来源在别的机器"（正常）与"来源被忘了"（该淘汰）——
+// 两者在库里的形状一样，只有问一句才知道。
+func (d *DB) HasSession(id string) bool {
+	if strings.TrimSpace(id) == "" {
+		return false
+	}
+	var n int
+	if err := d.r[0].QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ?1 AND deleted_at IS NULL`, id).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}

@@ -45,7 +45,7 @@ import (
 //
 // v17（2026-12-01）：bench_results 加 project —— 记下这次评测用的是哪个 project 口径
 // （线上 CLI/MCP/inject 用 cwd 的目录名，旧 bench 用空串；实测 notes-20 hit@1 差 2 条）。
-const SchemaVersion = 18
+const SchemaVersion = 19
 
 // schemaSQL 建库脚本（唯一完整基线；空库直接应用它，存量库靠 ensureColumns 对齐）。
 //
@@ -241,6 +241,8 @@ func columnSteps() []columnStep {
 		// v18
 		{"notes", "quote", `ALTER TABLE notes ADD COLUMN quote TEXT NOT NULL DEFAULT ''`},
 		{"notes", "verified_at", `ALTER TABLE notes ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0`},
+		// v19
+		{"notes", "source_foreign", `ALTER TABLE notes ADD COLUMN source_foreign INTEGER NOT NULL DEFAULT 0`},
 	}
 }
 

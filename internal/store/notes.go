@@ -38,6 +38,13 @@ type Note struct {
 	Quote string `json:"quote,omitempty"`
 	// VerifiedAt 上次核验通过的时间（0 = 未核验）。召回侧将来要靠它判"这条结论多久没核对过"。
 	VerifiedAt int64 `json:"verified_at,omitempty"`
+	// SourceForeign 来源会话在**别的机器**上（跨机同步来的结论）。
+	//
+	// 为什么必须是显式位而不是"会话查不到就当没来源"：`sync` 只搬结论层、不搬 transcript，
+	// 于是对面那条笔记在本机看起来跟"被人 forget 掉的结论"一模一样 —— 前者该照常参与召回，
+	// 后者该被淘汰。分不清这两件事，`note verify` 会把对端记忆全报成 orphan，
+	// 而 orphan 降权一旦开（MNEMO_NOTE_ORPHAN_W=0）会把整批对端记忆静默打死。
+	SourceForeign bool `json:"source_foreign,omitempty"`
 	// Importance 0~1（v12，零模型规则算：kind 权重 + 人工编辑加成）。
 	// 只当**同分时的次序**用，不改变主分数 —— 它没有经过评测，不该有排序话语权。
 	Importance float64 `json:"importance,omitempty"`
@@ -117,10 +124,10 @@ func (d *DB) AddNote(n Note) (int64, error) {
 	}
 	now := NowMS()
 	res, err := d.w.Exec(`INSERT INTO notes(project, scope, kind, state, text, text_bigram, tags_json,
-		pinned, source_session, quote, verified_at, created_at, updated_at)
-		VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7,''), ?8, NULLIF(?9,''), ?10, ?11, ?12, ?12)`,
+		pinned, source_session, quote, verified_at, source_foreign, created_at, updated_at)
+		VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7,''), ?8, NULLIF(?9,''), ?10, ?11, ?12, ?13, ?13)`,
 		n.Project, n.Scope, n.Kind, n.State, text, NoteBigram(text), n.Tags, boolInt(n.Pinned), n.SourceSession,
-		QuoteTrim(n.Quote), n.VerifiedAt, now)
+		QuoteTrim(n.Quote), n.VerifiedAt, boolInt(n.SourceForeign), now)
 	if err != nil {
 		return 0, err
 	}
@@ -213,7 +220,7 @@ func (d *DB) UpdateNote(id int64, p NotePatch) (bool, error) {
 // 漏改一处的表现是"某条路径读出来永远是空"——抽成一份就不可能漂移。
 const noteCols = `id, project, scope, kind, state, text, COALESCE(tags_json,''), pinned,
 	COALESCE(prev_text,''), COALESCE(source_session,''), created_at, updated_at, COALESCE(superseded_by,0),
-	COALESCE(importance,0), COALESCE(quote,''), COALESCE(verified_at,0)`
+	COALESCE(importance,0), COALESCE(quote,''), COALESCE(verified_at,0), COALESCE(source_foreign,0)`
 
 // ListNotesAt 某一时刻**当时生效**的笔记（双时间轴：`note ls --at 2026-11`）。
 //
@@ -228,7 +235,8 @@ func (d *DB) ListNotesAt(at int64, project, kind string, limit int) ([]Note, err
 	// 所以这里单独维护一份带 n. 前缀的（字段改了就跟着改，测试会抓到漏项）。
 	q := `SELECT n.id, n.project, n.scope, n.kind, n.state, n.text, COALESCE(n.tags_json,''), n.pinned,
 		COALESCE(n.prev_text,''), COALESCE(n.source_session,''), n.created_at, n.updated_at,
-		COALESCE(n.superseded_by,0), COALESCE(n.importance,0), COALESCE(n.quote,''), COALESCE(n.verified_at,0)
+		COALESCE(n.superseded_by,0), COALESCE(n.importance,0), COALESCE(n.quote,''), COALESCE(n.verified_at,0),
+		COALESCE(n.source_foreign,0)
 		FROM notes n
 		LEFT JOIN notes s ON s.id = n.superseded_by
 		WHERE n.created_at <= ?1
@@ -249,13 +257,14 @@ func (d *DB) scanNotes(q string, args ...any) ([]Note, error) {
 	var out []Note
 	for rows.Next() {
 		var n Note
-		var pinned int
+		var pinned, sf int
 		if err := rows.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
 			&n.PrevText, &n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &n.Importance,
-			&n.Quote, &n.VerifiedAt); err != nil {
+			&n.Quote, &n.VerifiedAt, &sf); err != nil {
 			return nil, err
 		}
 		n.Pinned = pinned == 1
+		n.SourceForeign = sf == 1
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -278,13 +287,14 @@ func (d *DB) ListNotes(project, kind, state string, limit int) ([]Note, error) {
 	var out []Note
 	for rows.Next() {
 		var n Note
-		var pinned int
+		var pinned, sf int
 		if err := rows.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
 			&n.PrevText, &n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &n.Importance,
-			&n.Quote, &n.VerifiedAt); err != nil {
+			&n.Quote, &n.VerifiedAt, &sf); err != nil {
 			return nil, err
 		}
 		n.Pinned = pinned == 1
+		n.SourceForeign = sf == 1
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -326,13 +336,14 @@ func (d *DB) NotesByIDs(ids []int64) (map[int64]Note, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var n Note
-		var pinned int
+		var pinned, sf int
 		if err := rows.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
 			&n.PrevText, &n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &n.Importance,
-			&n.Quote, &n.VerifiedAt); err != nil {
+			&n.Quote, &n.VerifiedAt, &sf); err != nil {
 			return nil, err
 		}
 		n.Pinned = pinned == 1
+		n.SourceForeign = sf == 1
 		out[n.ID] = n
 	}
 	return out, rows.Err()

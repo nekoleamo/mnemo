@@ -170,7 +170,9 @@ CREATE TABLE notes (
   importance     REAL NOT NULL DEFAULT 0.5, -- v12：0~1，零模型算；只在同分时决定注入先后
   project_raw    TEXT,                      -- v14（B0）：归一化前的 project 原值（NULL = 未回填）
   quote          TEXT NOT NULL DEFAULT '',  -- v18：来源引文（逐字，≤200 rune）—— accept 时核验它出自来源会话
-  verified_at    INTEGER NOT NULL DEFAULT 0 -- v18：上次核验通过的时间（0 = 未核验）
+  verified_at    INTEGER NOT NULL DEFAULT 0, -- v18：上次核验通过的时间（0 = 未核验）
+  source_foreign INTEGER NOT NULL DEFAULT 0  -- v19：来源会话在**别的机器**上（跨机同步来的结论）。
+                                             -- 它不算 orphan：来源不在本机是设计使然（sync 只搬结论层）
 );
 CREATE INDEX ix_notes_project_state ON notes(project, state, updated_at DESC);
 
@@ -643,9 +645,9 @@ CREATE TABLE IF NOT EXISTS relations (
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
 -- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
-PRAGMA user_version = 18;
+PRAGMA user_version = 19;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '18'),
+  ('schema_version', '19'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

@@ -20,6 +20,15 @@ import (
 // 每次改 schema 要做的两件事之一：把 testdata/schema_v16_release.sql 换成"改动前的
 // schema.sql"（另一件是改 ensureColumns）。忘了加列，这里就是红灯。
 
+// releasedV18Schema 是上一个内部版本（SchemaVersion = 18）的建库脚本原文。
+//
+// v19 加 notes.source_foreign：区分"来源在别的机器"（跨机同步来的结论，照常召回）
+// 与"来源被忘了"（该淘汰）—— 两者在库里长得一样，不记这一位就分不开。
+const releasedV18Schema = "testdata/schema_v18_release.sql"
+
+// releasedV18 是 fixture 的版本号。
+const releasedV18 = 18
+
 // releasedV17Schema 是上一个内部版本（SchemaVersion = 17）的建库脚本原文。
 //
 // v18 加了 notes.quote / notes.verified_at：结论层要能核验"这句结论是不是从那句话抽歪的"，
@@ -87,6 +96,11 @@ func upgradeFromRelease(t *testing.T, fixPath string, version int) (dbPath strin
 //     而 pro 档英文召回完全依赖它 —— 那时是迁移链只升级已有对象、schema.sql 新增的对象没人补）。
 func TestUpgradeFromReleasedV14(t *testing.T) {
 	assertUpgradeOK(t, upgradeFromRelease(t, releasedV16Schema, releasedV16))
+}
+
+// TestUpgradeFromReleasedV18 上一版（v18）→ 当前版：老笔记补上 source_foreign=0（= 本地来源）。
+func TestUpgradeFromReleasedV18(t *testing.T) {
+	assertUpgradeOK(t, upgradeFromRelease(t, releasedV18Schema, releasedV18))
 }
 
 // TestUpgradeFromReleasedV17 上一版（v17）→ 当前版：老笔记补上空引文与新列，其余一模一样。

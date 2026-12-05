@@ -98,7 +98,7 @@ func syncExportCmd() *cobra.Command {
 			defer bw.Flush()
 			enc := json.NewEncoder(bw)
 			origin := db.SyncOrigin()
-			var nNote, nFact, nPage, nQuery int
+			var nNote, nFact, nPage, nQuery, nRel int
 			emit := func(it store.SyncItem) error {
 				it.Origin, it.Version = origin, 1
 				return enc.Encode(it)
@@ -117,6 +117,18 @@ func syncExportCmd() *cobra.Command {
 						return err
 					}
 					nNote++
+				}
+				// 声明边跟着笔记一起搬（没有笔记，边就无从认领）
+				rels, err := db.NoteRelsForSync()
+				if err != nil {
+					return err
+				}
+				for i := range rels {
+					r := rels[i]
+					if err := emit(store.SyncItem{Kind: "note_rel", Rel: &r}); err != nil {
+						return err
+					}
+					nRel++
 				}
 			}
 			if want["fact"] {
@@ -157,7 +169,8 @@ func syncExportCmd() *cobra.Command {
 					nQuery++
 				}
 			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "导出：笔记 %d、事实 %d、页 %d、合成问 %d（origin=%s）\n", nNote, nFact, nPage, nQuery, origin)
+			fmt.Fprintf(cmd.ErrOrStderr(), "导出：笔记 %d、声明边 %d、事实 %d、页 %d、合成问 %d（origin=%s）\n",
+				nNote, nRel, nFact, nPage, nQuery, origin)
 			if outPath != "" && outPath != "-" {
 				if st, err := os.Stat(outPath); err == nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "→ %s（%.1f KB）\n", outPath, float64(st.Size())/1024)
@@ -207,6 +220,7 @@ func syncImportCmd() *cobra.Command {
 			var nFactNew, nFactDup, nFactUpd, nFactConflict, nFactDangling int
 			var nPageNew, nPageUpd, nPageSame int
 			var nQueryNew, nQueryDup, nQueryNoSession int
+			var nRelNew, nRelSame, nRelNoNote int
 			origins := map[string]int{}
 			sc := bufio.NewScanner(in)
 			sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
@@ -267,10 +281,50 @@ func syncImportCmd() *cobra.Command {
 					n.ID = 0
 					n.Pinned = false // 别人的"钉住"不该钉住我的库
 					n.Kind = kind
+					// 来源会话不在本机 → 记成"来源在别的机器"（source_foreign）。
+					// sync 只搬结论层，不搬 transcript，所以这是**正常形态**而不是 orphan：
+					// 不记这一位，`note verify` 会把对端记忆全报成孤儿，orphan 降权一开就打死它们。
+					if n.SourceSession != "" && !db.HasSession(n.SourceSession) {
+						n.SourceForeign = true
+					}
 					if _, err := db.AddNote(n); err != nil {
 						return fmt.Errorf("第 %d 行导入笔记失败：%w", line, err)
 					}
 					nNoteNew++
+				case "note_rel":
+					if it.Rel == nil || strings.TrimSpace(it.Rel.Kind) == "" {
+						continue
+					}
+					src, err := db.NoteByTextKind(it.Rel.Src.Project, it.Rel.Src.Kind, it.Rel.Src.Text)
+					if err != nil {
+						return err
+					}
+					dst, err := db.NoteByTextKind(it.Rel.Dst.Project, it.Rel.Dst.Kind, it.Rel.Dst.Text)
+					if err != nil {
+						return err
+					}
+					if src == nil || dst == nil {
+						// 两端没都在本机：边写不了（note_links 没有外键，写悬空边只会让显示侧崩）。
+						// 这不是错误 —— 导出是按笔记导的，边可能比笔记先到。
+						nRelNoNote++
+						continue
+					}
+					if dry {
+						nRelNew++
+						continue
+					}
+					created, err := db.DeclareNoteRel(store.NoteRel{
+						Src: src.ID, Dst: dst.ID, Kind: it.Rel.Kind,
+						Evidence: it.Rel.Evidence, Why: it.Rel.Why,
+					})
+					if err != nil {
+						return fmt.Errorf("第 %d 行导入声明边失败：%w", line, err)
+					}
+					if created {
+						nRelNew++
+					} else {
+						nRelSame++
+					}
 				case "fact":
 					if it.Fact == nil {
 						continue
@@ -415,6 +469,7 @@ func syncImportCmd() *cobra.Command {
 				nFactNew, nFactDangling, nFactUpd, nFactDup, nFactConflict)
 			fmt.Fprintf(w, "  页：新增 %d、更新 %d、无需更新 %d\n", nPageNew, nPageUpd, nPageSame)
 			fmt.Fprintf(w, "  合成问：新增 %d、已存在 %d、会话不在本地 %d\n", nQueryNew, nQueryDup, nQueryNoSession)
+			fmt.Fprintf(w, "  声明边：新增 %d、已存在 %d、两端没都在本机 %d\n", nRelNew, nRelSame, nRelNoNote)
 			if len(origins) > 0 {
 				var parts []string
 				for k, v := range origins {

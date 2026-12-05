@@ -352,3 +352,81 @@ func TestSyncPositionalPath(t *testing.T) {
 		t.Fatal("位置参数与 --out 冲突时应报错")
 	}
 }
+
+// TestSyncCarriesNoteRels 声明边必须跟着笔记一起搬（v19 前的最大缺口）。
+//
+// 为什么钉：以前 sync 只搬笔记正文与状态，**边不搬** —— 一台机器上 supersede 了一条旧结论，
+// 另一台仍把旧结论当有效结论召回，两边各自维护一套 supersedes 链。记忆分裂比单条错更糟。
+// 同时守 source_foreign：对面的来源会话在本机不存在，那是**正常形态**（sync 只搬结论层），
+// 不许把它记成 orphan。
+func TestSyncCarriesNoteRels(t *testing.T) {
+	src, _ := fixtureDB(t)
+	dst, _ := fixtureDB(t)
+	sdb, err := store.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID, err := sdb.AddNote(store.Note{Project: "demo", Kind: "decision", Text: "默认用 0.6B 模型",
+		SourceSession: "session-only-on-src"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, err := sdb.AddNote(store.Note{Project: "demo", Kind: "decision", Text: "默认改用 4B 模型"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sdb.DeclareNoteRel(store.NoteRel{Src: newID, Dst: oldID, Kind: "supersedes",
+		Evidence: "换模型了，0.6B 不够"}); err != nil {
+		t.Fatal(err)
+	}
+	sdb.Close()
+
+	out := filepath.Join(t.TempDir(), "sync.jsonl")
+	if o, err := runCLI(t, "sync", "export", "--db", src, "--out", out); err != nil {
+		t.Fatalf("export: %v\n%s", err, o)
+	}
+	if o, err := runCLI(t, "sync", "import", "--db", dst, "--in", out); err != nil {
+		t.Fatalf("import: %v\n%s", err, o)
+	} else if !strings.Contains(o, "声明边") {
+		t.Fatalf("导入摘要要报声明边条数：\n%s", o)
+	}
+
+	ddb, err := store.Open(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ddb.Close()
+	// 旧结论在对面也必须退出召回（边搬过来了 → supersedes 生效）
+	notes, err := ddb.ListNotes("demo", "", "accepted", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range notes {
+		if n.Text == "默认用 0.6B 模型" {
+			t.Fatalf("旧结论应对端也是 superseded，却在 accepted 里：%+v", n)
+		}
+	}
+	// 来源会话在本机不存在 → source_foreign=1，且不报成 orphan
+	all, err := ddb.ListNotes("demo", "", "", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawForeign bool
+	for _, n := range all {
+		if n.Text == "默认用 0.6B 模型" && n.SourceForeign {
+			sawForeign = true
+		}
+	}
+	if !sawForeign {
+		t.Fatalf("来源在对面机器的结论应标 source_foreign：%+v", all)
+	}
+	issues, err := ddb.AuditNotes(100, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range issues {
+		if it.Code == "orphan" {
+			t.Fatalf("跨机同步来的结论不该报 orphan：%+v", it)
+		}
+	}
+}

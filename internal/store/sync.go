@@ -24,13 +24,66 @@ import (
 
 // SyncItem 一条待同步的记录（NDJSON 一行）。
 type SyncItem struct {
-	Kind    string     `json:"kind"` // note | fact | page | query
-	Note    *Note      `json:"note,omitempty"`
-	Fact    *Fact      `json:"fact,omitempty"`
-	Page    *Page      `json:"page,omitempty"`
-	Query   *SyncQuery `json:"query,omitempty"`
-	Origin  string     `json:"origin,omitempty"` // 导出方机器名
-	Version int        `json:"v,omitempty"`      // 导出格式版本（当前 1）
+	Kind    string       `json:"kind"` // note | note_rel | fact | page | query
+	Note    *Note        `json:"note,omitempty"`
+	Fact    *Fact        `json:"fact,omitempty"`
+	Page    *Page        `json:"page,omitempty"`
+	Query   *SyncQuery   `json:"query,omitempty"`
+	Rel     *SyncNoteRel `json:"rel,omitempty"`
+	Origin  string       `json:"origin,omitempty"` // 导出方机器名
+	Version int          `json:"v,omitempty"`      // 导出格式版本（当前 1）
+}
+
+// NodeRef/SyncNoteRel 声明边的跨机表示。
+//
+// 为什么不用 id：note id 是本机自增的，跨机毫无意义（同一个数字在对面是另一条记录）。
+// 认领键沿用笔记导入用的那一个 —— `(project, kind, 正文)`，三端一致且人可读。
+type NoteRef struct {
+	Project string `json:"project"`
+	Kind    string `json:"kind"`
+	Text    string `json:"text"`
+}
+
+type SyncNoteRel struct {
+	Src      NoteRef `json:"src"`
+	Dst      NoteRef `json:"dst"`
+	Kind     string  `json:"kind"`
+	Evidence string  `json:"evidence"`
+	Why      string  `json:"why,omitempty"`
+}
+
+// NoteRelsForSync 导出**人声明过**的边（declared）。
+//
+// 为什么只导 declared：lexical 是零模型算出来的、对面重跑就有；judged 是模型判的，
+// 对面要复现得再花一次钱且可能判得不一样 —— 只有"人看过证据写下的"才是不可再生的资产。
+// 不导出 stale 边：那是"两端之一已经作废"的痕迹，对面按自己的状态重算即可。
+//
+// 为什么这件事必须有（2026-12-04）：以前 sync 只搬笔记正文与状态，**边不搬** ——
+// 一台机器上 `supersede` 了一条旧结论，另一台仍然把旧结论当有效结论召回，
+// 而且两边各自维护一套 supersedes 链。记忆分裂比单条错更糟。
+func (d *DB) NoteRelsForSync() ([]SyncNoteRel, error) {
+	rows, err := d.r[0].Query(`SELECT
+		a.project, a.kind, a.text, b.project, b.kind, b.text,
+		l.kind, COALESCE(l.evidence,''), COALESCE(l.why,'')
+		FROM note_links l
+		JOIN notes a ON a.id = l.src
+		JOIN notes b ON b.id = l.dst
+		WHERE l.origin = 'declared' AND l.stale = 0
+		ORDER BY l.built_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SyncNoteRel
+	for rows.Next() {
+		var r SyncNoteRel
+		if err := rows.Scan(&r.Src.Project, &r.Src.Kind, &r.Src.Text,
+			&r.Dst.Project, &r.Dst.Kind, &r.Dst.Text, &r.Kind, &r.Evidence, &r.Why); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // SyncQuery 合成问（跨机器搬过去就不用再生成一次）。
@@ -46,7 +99,8 @@ type SyncQuery struct {
 // NotesForSync 导出笔记（since>0 时只导更新时间晚于它的）。
 func (d *DB) NotesForSync(since int64) ([]Note, error) {
 	q := `SELECT id, project, scope, kind, state, text, COALESCE(tags_json,''), pinned,
-		COALESCE(source_session,''), created_at, updated_at, COALESCE(superseded_by,0)
+		COALESCE(source_session,''), created_at, updated_at, COALESCE(superseded_by,0),
+		COALESCE(quote,''), COALESCE(verified_at,0), COALESCE(source_foreign,0)
 		FROM notes WHERE 1=1`
 	var args []any
 	if since > 0 {
@@ -63,11 +117,14 @@ func (d *DB) NotesForSync(since int64) ([]Note, error) {
 	for rows.Next() {
 		var n Note
 		var pinned int
+		var sf int
 		if err := rows.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
-			&n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy); err != nil {
+			&n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy,
+			&n.Quote, &n.VerifiedAt, &sf); err != nil {
 			return nil, err
 		}
 		n.Pinned = pinned == 1
+		n.SourceForeign = sf == 1
 		out = append(out, n)
 	}
 	return out, rows.Err()

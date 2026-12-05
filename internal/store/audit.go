@@ -53,7 +53,7 @@ func (d *DB) AuditNotes(limit int, root string) ([]NoteIssue, error) {
 		limit = 200
 	}
 	rows, err := d.r[0].Query(`SELECT id, project, kind, state, COALESCE(text,''), COALESCE(source_session,''),
-		COALESCE(quote,''), COALESCE(verified_at,0)
+		COALESCE(quote,''), COALESCE(verified_at,0), COALESCE(source_foreign,0)
 		FROM notes WHERE state IN ('accepted','provisional')
 		ORDER BY COALESCE(updated_at,0) DESC LIMIT ?1`, limit)
 	if err != nil {
@@ -68,11 +68,13 @@ func (d *DB) AuditNotes(limit int, root string) ([]NoteIssue, error) {
 		session    string
 		quote      string
 		verifiedAt int64
+		foreign    int
 	}
 	var all []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.project, &r.kind, &r.state, &r.text, &r.session, &r.quote, &r.verifiedAt); err != nil {
+		if err := rows.Scan(&r.id, &r.project, &r.kind, &r.state, &r.text, &r.session, &r.quote,
+			&r.verifiedAt, &r.foreign); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -92,7 +94,10 @@ func (d *DB) AuditNotes(limit int, root string) ([]NoteIssue, error) {
 			})
 		}
 		// ① 来源会话还在吗
-		if r.session != "" {
+		//
+		// 跨机同步来的结论（source_foreign=1）跳过这一项：来源在**别的机器**上是设计使然
+		// （sync 只搬结论层），把它报成 orphan 等于让对端记忆每次体检都上一张黑名单。
+		if r.session != "" && r.foreign == 0 {
 			var n int
 			if err := d.r[0].QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ?1 AND deleted_at IS NULL`, r.session).Scan(&n); err != nil {
 				return nil, err
