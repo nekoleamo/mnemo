@@ -624,7 +624,7 @@ func jsonField(raw, field string) string {
 // injectItemJSON 注入块里的一条来源（会话或笔记）。
 //
 // 为什么要有 `--json`（2026-12-06）：所有下游探针想要"注入了哪几个会话"，
-// 只能从渲染后的文本里**正则抠短 id**（`· 01a000a：`）—— 线上已经存在两套抠法
+// 只能从渲染后的文本里**正则抠短 id**（`· 01abcdef：`）—— 线上已经存在两套抠法
 // （`mnemo-inj-selfcheck.py` 与 `mnemo-inject-cand-probe.py`），渲染格式一改就静默失效。
 // 把身份直接给出来，探针不必再解析人看的格式。
 type injectItemJSON struct {

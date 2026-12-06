@@ -467,7 +467,7 @@ func TestBenchInjectMatchesCLI(t *testing.T) {
 // TestInjectJSONMatchesText  `inject --json` 与文本路径必须是**同一批** kept。
 //
 // 为什么要有这条（2026-12-06）：所有下游探针（自检、候选池上限实验）以前只能从渲染后的
-// 文本里正则抠短 id（`· 01a000a：`）—— 渲染格式一改就静默失效，而那种失效表现为
+// 文本里正则抠短 id（`· 01abcdef：`）—— 渲染格式一改就静默失效，而那种失效表现为
 // "探针报告 0 命中"，看不出是格式问题。这条用例把"两条路的身份必须一致"钉住。
 func TestInjectJSONMatchesText(t *testing.T) {
 	dbPath, _ := fixtureDB(t)
