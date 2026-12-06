@@ -63,7 +63,7 @@ func TestInjectPickChoosesAnswerEvent(t *testing.T) {
 			sub string
 			vec []float32
 		}{
-			{"回滚", []float32{1, 0}},   // 答案句
+			{"回滚", []float32{1, 0}},    // 答案句
 			{"先跑了一遍", []float32{0, 1}}, // 噪声句
 		},
 		def: []float32{0, 1},
