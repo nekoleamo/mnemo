@@ -124,10 +124,6 @@ var weights = []WeightSpec{
 	{"MNEMO_RERANK_GATE", "融合", "lex", "重排闸门：lex = 首名有任何词法路命中就不重排（默认，零回归）；trgm = 只有子串命中才跳过（paraphrase @1 +7，但 xling −1、p95 360ms）", "string"},
 	{"MNEMO_RERANK_LANG", "融合", "zh", "重排只对中文查询生效（英文查询在中文语料上 cross-encoder 会伤害名次：en-holdout −11）；any = 全语言", "string"},
 	{"MNEMO_WEAK_INJECT", "注入", "0", "允许 weak 命中（只有 OR 兜底轮支撑）进自动注入类 mode；默认关，开了弃答注入率回到 88%", "int"},
-	{"MNEMO_INJECT_PICK", "注入", "0", "取段（P0-2）：块里除了卡摘要，再从**同会话**里挑一条最贴问题的散文事件摘句（`  依据：…`）。一次本地 embedding 批量请求、零模型；默认关：**试过不划算**（78 段上依据句单独可回答 6/19、整块净 +1/−2，+0.23 s/查询，见 bench-tuning §147.2）", "int"},
-	{"MNEMO_INJECT_PICK_TOP", "注入", "1", "取段只给头部几条会话补（默认 1：注入块里真正有预算的只有第一条）", "int"},
-	{"MNEMO_INJECT_PICK_CAND", "注入", "4", "取段的候选条数上限（embedding 的付费项：条数翻倍延迟翻倍，实测 8 条 ×400 字 ≈0.93 s、4 条 ×160 字 ≈0.2 s；实测 12 条反而更差 3/19）", "int"},
-	{"MNEMO_INJECT_PICK_MIN", "注入", "0.45", "取段的余弦闸（低于它就不补：说明这条会话里没有一条事件真的贴着问题，硬塞就是噪声）", "float"},
 	{"MNEMO_OR_W", "融合", "0.3", "OR 兜底轮的权重（等权时 200 条兜底候选会挤掉唯一一条精确命中：en-80 hit@1 40→2）", "float"},
 
 	// ---- 先验 ----

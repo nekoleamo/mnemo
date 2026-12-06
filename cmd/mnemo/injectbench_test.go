@@ -344,7 +344,7 @@ func TestRenderInjectBudget(t *testing.T) {
 		"aaaaaaaa-1": long, "bbbbbbbb-2": long, "cccccccc-3": long,
 	}
 	for _, budget := range []int{800, 1200} {
-		out := renderInject(hits, injectPrefixEN, cards, nil, nil, budget)
+		out := renderInject(hits, injectPrefixEN, cards, nil, budget)
 		if n := len(out); n > budget {
 			t.Fatalf("预算 %d B 越界：%d B", budget, n)
 		}

@@ -300,7 +300,6 @@ var unownedPrefixes = []struct{ Prefix, Why string }{
 	{"MNEMO_OR_", "OR 兜底路（主链路补召回）"},
 	{"MNEMO_COV_", "覆盖度旁路（只在候选不足时启用）"},
 	{"MNEMO_WEAK_INJECT", "弱命中注入阈值（注入条数的闸，不是一条能力）"},
-	{"MNEMO_INJECT_PICK", "注入取段（P0-2）：头部会话内挑一条最贴问题的事件摘句。它是个**展示选项**而不是能力（关掉 = 回到只给卡摘要的旧形状，召回/排序一位不变）"},
 	{"MNEMO_PRIOR_TITLE", "标题先验：作用于**全部**查询的排序，关掉不是\"关一条能力\"而是整体降级"},
 	{"MNEMO_PRIOR_PATH", "路径先验：同上（全局排序项）"},
 	{"MNEMO_PRIOR_TURN", "轮次先验：同上"},
