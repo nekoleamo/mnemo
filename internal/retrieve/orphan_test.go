@@ -13,13 +13,13 @@ import (
 
 func TestOrphanDetectorMatchesVerify(t *testing.T) {
 	db := newDB(t)
-	const full = "01a000f-4f29-7283-af69-75b2cca3a30f"
+	const full = "01a0004f-0000-0000-0000-000000000000"
 	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
 		VALUES (?1,'pi','pi','/tmp/p',1,'t',1)`, full); err != nil {
 		t.Fatal(err)
 	}
 	// ① 短 id（真存在）— 不算 orphan
-	short, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "短 id 结论", SourceSession: "01a000f"})
+	short, err := db.AddNote(store.Note{Project: "p", Kind: "decision", Text: "短 id 结论", SourceSession: "01a0004f"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -141,7 +141,7 @@ func hasKey(keys []string, want string) bool {
 
 // TestVersionKind 版本号：认得住真版本，挡得住 IP / 尺寸 / 两段裸数字（B2 的前置，§111.8）。
 //
-// 为什么这条重要：`version` 是 `replaced_by` 的主力实体（"myapp 从 0.9.1 升到 0.10.0"）。
+// 为什么这条重要：`version` 是 `replaced_by` 的主力实体（"webapp 从 0.9.1 升到 0.10.0"）。
 // 放宽松就会把 `127.0.0`（IP 前缀）、`3.2G`（磁盘占用）当成版本，而那两类在语料里比版本号还多。
 func TestVersionKind(t *testing.T) {
 	text := "升级到 v0.8.7 了；旧的是 0.9.1，新的是 0.10.0；IP 127.0.0.1；磁盘 3.2G 降到 2.02G；模型 GLM-4.7-Flash"

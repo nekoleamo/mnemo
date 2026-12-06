@@ -163,8 +163,8 @@ mnemo model ls                                                         # 现在�
 
 | 方式 | 命令 | 状态 |
 |---|---|---|
-| curl（macOS / Linux） | `curl -fsSL https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh \| sh` | ✅ 可用 |
-| iwr（Windows） | `iwr -useb https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.ps1 \| iex` | ✅ 可用 |
+| curl（macOS / Linux） | `curl -fsSL https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh \| sh` | 🚧 仓库公开后可用（现为 private，匿名下载 404） |
+| iwr（Windows） | `iwr -useb https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.ps1 \| iex` | 🚧 仓库公开后可用（同上） |
 | Homebrew / Scoop | `brew install nekoleamo/tap/mnemo` · `scoop install mnemo` | 🚧 渠道准备中 |
 | 手动（离线） | 下 `mnemo_<版本>_<os>_<arch>.tar.gz`，`shasum -a 256 -c SHA256SUMS` 后取里面的二进制 | ✅ 可用 |
 | 源码 | `go build -trimpath -tags nofips -ldflags="-s -w" -o ./bin/mnemo ./cmd/mnemo` | ✅ 可用 |

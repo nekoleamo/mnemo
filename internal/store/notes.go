@@ -122,7 +122,7 @@ func (d *DB) AddNote(n Note) (int64, error) {
 	if n.State == "" {
 		n.State = "accepted"
 	}
-	// 来源会话归一成完整 id：`--session 01a000f` 这种短写法在库里是主流之一（手敲得动），
+	// 来源会话归一成完整 id：`--session 01a0004f` 这种短写法在库里是主流之一（手敲得动），
 	// 而核验侧（`note verify` / 引文比对）按完整 id 查 —— 不归一就是一批假 orphan。
 	if n.SourceSession != "" {
 		if full, ok := d.ResolveSessionID(n.SourceSession); ok {

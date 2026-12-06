@@ -89,7 +89,7 @@ func TestListNotesAt(t *testing.T) {
 // 召回侧的 orphan 降权又会误伤它。同一个 id 写法引发的 bug，已经在三处反复出现过。
 func TestForgetRemovesShortIDNotes(t *testing.T) {
 	db := declTestDB(t)
-	const full = "01a000f-4f29-7283-af69-75b2cca3a30f"
+	const full = "01a0004f-0000-0000-0000-000000000000"
 	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','/tmp')`); err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestForgetRemovesShortIDNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.W().Exec(`UPDATE notes SET source_session = '01a000f' WHERE id = ?1`, shortID); err != nil {
+	if _, err := db.W().Exec(`UPDATE notes SET source_session = '01a0004f' WHERE id = ?1`, shortID); err != nil {
 		t.Fatal(err)
 	}
 	// 用硬删：软删是"留着能后悔"的语义，本来就不动笔记（见 ForgetSession 的分支）

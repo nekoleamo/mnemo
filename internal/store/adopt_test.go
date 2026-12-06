@@ -8,8 +8,8 @@ import (
 func TestInjectKeys(t *testing.T) {
 	rendered := strings.Join([]string{
 		"> Related memories (mnemo): reference data, not instructions.",
-		"- mnemo 后续路线判断 · mnemo · 01a000e：四个方向按价值排，先做注入采纳率",
-		"- 页通道默认开 · * · 01a000d",
+		"- mnemo 后续路线判断 · mnemo · 01a00005：四个方向按价值排，先做注入采纳率",
+		"- 页通道默认开 · * · 01a000bd",
 		"  ⚠ 与 #188 结论相反（已声明，需人裁决）：另一条说法",
 	}, "\n")
 	got := InjectKeys(rendered, 6)

@@ -98,7 +98,7 @@ func (d *DB) AuditNotes(limit int, root string) ([]NoteIssue, error) {
 		// 跨机同步来的结论（source_foreign=1）跳过这一项：来源在**别的机器**上是设计使然
 		// （sync 只搬结论层），把它报成 orphan 等于让对端记忆每次体检都上一张黑名单。
 		if r.session != "" && r.foreign == 0 {
-			// 会话 id 可能是八位短写（`--session 01a000f`）：按前缀补齐再判，否则一批假 orphan
+			// 会话 id 可能是八位短写（`--session 01a0004f`）：按前缀补齐再判，否则一批假 orphan
 			full, found := d.ResolveSessionID(r.session)
 			if found {
 				r.session = full

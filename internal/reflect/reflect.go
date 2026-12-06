@@ -81,7 +81,7 @@ func Build(ctx context.Context, db *store.DB, query string, opt Opt) (*Result, e
 	opts.Mode = "orient" // orient 就是"翻故纸堆"，候选比 recall 多一些
 	opts.Limit = opt.K * 3
 	// 放宽笔记路的语言闸：reflect 问的是"当初为什么这么定"，答案天然落在**笔记**上。
-	// 实测（2026-12-01）`为什么 legacyctx 退役`（5 汉字 + 1 英文词）被老闸判成"不像人话"，
+	// 实测（2026-12-01）`为什么 contextdb 退役`（5 汉字 + 1 英文词）被老闸判成"不像人话"，
 	// 一条笔记都进不来，只剩一条 fact；放宽后 note:12 / note:124 正常出现在证据里。
 	// 召回/注入的口径不动（那边开会让 multi-pages hit@1 掉 1）。
 	// 回滚旋钮：`MNEMO_REFLECT_RELAX=0` 退回"只认汉字/英文词计数"的老闸。
@@ -216,7 +216,7 @@ func Build(ctx context.Context, db *store.DB, query string, opt Opt) (*Result, e
 
 	// 结论层去噪 + 重排（2026-12-02）。
 	//
-	// 起因：`reflect "为什么 legacyctx 退役"` 原本 1 条证据（只有一条 fact），
+	// 起因：`reflect "为什么 contextdb 退役"` 原本 1 条证据（只有一条 fact），
 	// 放宽语言闸后变成 6 条，但混进了两条**与问题毫无共同词**的笔记（note:14/16，
 	// 讲的是文档章节删除）—— 它们是笔记路 FTS 的弱命中，靠"备份/需要"这类泛词上来的。
 	// 排在正确的结论旁边，人读起来就是"系统在瞎猜"。

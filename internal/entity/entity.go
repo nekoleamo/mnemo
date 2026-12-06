@@ -41,7 +41,7 @@ const (
 	// v2 的三类（见包注释：B2 判定门逼出来的）
 	KindVersion   = "version"   // 版本号：v0.8.7 / 0.9.1→0.10.0（这类是 replaced_by 的主力）
 	KindConfig    = "config"    // 配置键/常量：EXCLUDED_DIRS、TEI_HTTP_TIMEOUT（不是环境变量本身）
-	KindComponent = "component" // 组件/项目名：来自本库的 project 词表（fooproj / acme / myapp）
+	KindComponent = "component" // 组件/项目名：来自本库的 project 词表（webapp / contextdb / agent-harness）
 )
 
 // Kinds 全部种类（稳定顺序，CLI 与 stats 按它输出）。

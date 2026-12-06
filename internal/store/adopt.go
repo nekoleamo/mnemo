@@ -187,7 +187,7 @@ func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int) (AdoptStats, error)
 			}
 		}
 		// 注入后该会话的 assistant 事件（只读文本，不上模型）。
-		// 会话 id 兼容短 id：`mnemo inject --session 01a000e` 这种前缀也能对上完整 uuid
+		// 会话 id 兼容短 id：`mnemo inject --session 01a00005` 这种前缀也能对上完整 uuid
 		// （pi 扩展传的是完整 id；手动调用时人只会敲前 8 位）。
 		evs, err := d.R().Query(`SELECT text_norm FROM events
 			WHERE (session_id = ?1 OR session_id LIKE ?1 || '-%') AND ts > ?2 AND role='assistant'

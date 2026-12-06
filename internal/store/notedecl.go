@@ -307,7 +307,7 @@ type NoteConflict struct {
 // NoteConflicts 批量取“与这些笔记结论相反”的声明对端（一次召回一条 SQL）。
 //
 // 只认 `origin='declared'`：模型判的 contradicts（judged）**不进注入** ——
-// 库里真实存在的 judged 对里已经有一对是误判（legacymem 那两条其实不矛盾），
+// 库里真实存在的 judged 对里已经有一对是误判（旧语义库里那两条其实不矛盾），
 // 而“结论相反”出现在注入里会直接读成“库自己相矛盾”，代价比漏报大得多。
 // 声明边是人看过证据才写的，才有资格出现在这里。
 //

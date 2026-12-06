@@ -1082,7 +1082,7 @@ func TestCoverageRerankNoLeakAcrossQueries(t *testing.T) {
 
 // TestSynthEligibleMixed 语言闸认"中英混排短问句"，但不认随机串（2026-12-01）。
 //
-// 老判据只数汉字：`为什么 legacyctx 退役`（5 汉字 + 1 英文词）被判定"不像人话"，
+// 老判据只数汉字：`为什么 contextdb 退役`（5 汉字 + 1 英文词）被判定"不像人话"，
 // 整条笔记路被挡在门外 —— 实测同一个问题 `MNEMO_NOTE_GATE=0` 时 note:12/131/452 都进候选，
 // 开着时一条都没有。而随机串（`zzq4d65822107fcfd52不存在的词`）必须继续被挡住：
 // 那是当初加这道闸的原因（曾把 950 集的假阳性从 0 顶到 50）。
@@ -1091,7 +1091,7 @@ func TestSynthEligibleMixed(t *testing.T) {
 		in   string
 		want bool
 	}{
-		{"为什么 legacyctx 退役", true},
+		{"为什么 contextdb 退役", true},
 		{"为什么最后定成 go 单二进制", true},
 		{"zzq4d65822107fcfd52不存在的词", false},
 		{"zzq123不存在的词", false},

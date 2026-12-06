@@ -55,7 +55,7 @@ type Options struct {
 	// 注意它**放宽 limit**：先按 len(Exclude) 多取，剔完再截到 Limit。
 	Exclude []string
 	// RelaxedNoteGate 放宽笔记路的"语言闸"：额外认**中英混排的短问句**
-	// （`为什么 legacyctx 退役` = 5 汉字 + 1 英文词）。
+	// （`为什么 contextdb 退役` = 5 汉字 + 1 英文词）。
 	//
 	// 为什么做成显式开关而不是改默认：实测默认开会让 multi-pages **hit@1 14→13、hit@3 18→17**
 	// （一条「上下文库已退役」的笔记把三条真值会话挤出前 3 —— 笔记语义上没错，但那个评测集
@@ -1051,7 +1051,7 @@ func synthEligibleMixed(norm string) bool {
 
 // synthEligible 纯函数版本（测试与包内无 Recaller 的调用点用）。
 //
-// 2026-12-01 起多认一种形状：**中英混排的短问句**（`为什么 legacyctx 退役` = 5 汉字 + 1 英文词）。
+// 2026-12-01 起多认一种形状：**中英混排的短问句**（`为什么 contextdb 退役` = 5 汉字 + 1 英文词）。
 // 老判据只数汉字，于是这类"显然是人话"的查询被整条笔记路挡在门外 —— 实测同一个问题：
 // `MNEMO_NOTE_GATE=0` 时 note:12 / note:131 / note:452 都进候选，开着时**一条都没有**。
 // 新判据要求"像词的英文 token"（全字母、≥3 字符、不含数字），所以随机串
@@ -1084,7 +1084,7 @@ func synthEligible(norm string, minCJK, minWords int) bool {
 	if cjk >= minCJK || words >= minWords {
 		return true
 	}
-	// 中英混排短问句：至少 2 个汉字 + 1 个英文词（`为什么 legacyctx 退役`）。
+	// 中英混排短问句：至少 2 个汉字 + 1 个英文词（`为什么 contextdb 退役`）。
 	// 为什么要求 ≥2 汉字：单个汉字（`看 a.go`）说明不了"这是自然语言提问"。
 	return false
 }
