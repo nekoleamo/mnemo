@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/nekoleamo/mnemo/internal/retrieve"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -26,7 +28,8 @@ import (
 func feedbackGapsCmd(dbPath *string) *cobra.Command {
 	var days, top, minTimes, accept int
 	var project string
-	var asJSON bool
+	var asJSON, includePrompts, replay bool
+	var entrance string
 	c := &cobra.Command{
 		Use:   "gaps",
 		Short: "零命中查询 → 待补清单（区分“该补语料”和“该换说法”，可一键落成待办）",
@@ -47,9 +50,16 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 				return err
 			}
 			defer db.Close()
-			items, err := zeroHitGaps(db, days, top, minTimes, project)
+			items, skippedPrompts, otherEntrance, err := zeroHitGaps(db, days, top, minTimes, project, includePrompts, entrance)
 			if err != nil {
 				return err
+			}
+			if replay {
+				for i := range items {
+					if err := replayGap(db, &items[i]); err != nil {
+						return err
+					}
+				}
 			}
 			out := cmd.OutOrStdout()
 			if asJSON {
@@ -58,7 +68,10 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 				return enc.Encode(items)
 			}
 			if len(items) == 0 {
-				fmt.Fprintf(out, "近 %d 天没有零命中查询（`mnemo feedback --drain` 先把日志落库？）\n", days)
+				fmt.Fprintf(out, "近 %d 天%s没有零命中（`mnemo feedback --drain` 先把日志落库？）\n", days, entranceText(entrance))
+				if otherEntrance > 0 {
+					fmt.Fprintf(out, "  但另一侧有 %d 次零命中 —— 换 `--entrance` 再看\n", otherEntrance)
+				}
 				return nil
 			}
 			if accept > 0 {
@@ -75,10 +88,35 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 					fresh++
 				}
 			}
-			fmt.Fprintf(out, "近 %d 天零命中 %d 条（该换说法 %d · 该补语料 %d）\n\n", days, len(items), lex, fresh)
+			fmt.Fprintf(out, "近 %d 天%s零命中 %d 条（该换说法 %d · 该补语料 %d）\n", days, entranceText(entrance), len(items), lex, fresh)
+			if otherEntrance > 0 {
+				fmt.Fprintf(out, "  另一侧另有 %d 行零命中未列出（`--entrance all` 一起看）\n", otherEntrance)
+			}
+			if skippedPrompts > 0 {
+				fmt.Fprintf(out, "  另有 %d 条是机器灌进来的指令体（长文本/JSON/`Task:`），已排除 —— `--include-prompts` 带上\n", skippedPrompts)
+			}
+			if replay {
+				cnt := map[string]int{}
+				for _, it := range items {
+					cnt[it.Verdict]++
+				}
+				fmt.Fprintf(out, "  重放（带时间截断）：ok-now %d · mode %d · **gate %d**（当时库里有、注入没给）· grew %d（当时真没有）· rephrase %d · missing %d\n",
+					cnt["ok-now"], cnt["mode"], cnt["gate"], cnt["grew"], cnt["rephrase"], cnt["missing"])
+			}
+			fmt.Fprintln(out)
 			for i, it := range items {
+				tail := ""
+				if it.Shape == store.ShapePrompt {
+					tail = " · 指令体"
+				}
+				if replay {
+					tail += fmt.Sprintf(" · 重放 mode %d / 当时 %d / 今天 %d → %s", it.ModeN, it.ThenN, it.NowN, it.Verdict)
+					if it.Mode == "inject" {
+						tail = strings.Replace(tail, "今天", "今天注入 kept", 1)
+					}
+				}
 				fmt.Fprintf(out, "%2d. [%s] %s\n", i+1, it.Class, oneLine(it.Query, 70))
-				fmt.Fprintf(out, "     %d 次 · 项目 %s · %s\n", it.Times, it.Project, it.When)
+				fmt.Fprintf(out, "     %d 次 · 项目 %s · %s%s\n", it.Times, it.Project, it.When, tail)
 				if it.Nearest != "" {
 					hint := ""
 					if it.Class == "new" {
@@ -98,6 +136,9 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 	c.Flags().StringVar(&project, "project", "", "只看这个项目（默认全部）")
 	c.Flags().BoolVar(&asJSON, "json", false, "JSON 输出")
 	c.Flags().IntVar(&accept, "accept", 0, "把第 N 条落成 pending 待办笔记（1 起）")
+	c.Flags().BoolVar(&includePrompts, "include-prompts", false, "连机器灌进来的指令体（长文本/JSON）一起列")
+	c.Flags().BoolVar(&replay, "replay", false, "用当前实现重跑每条，区分“闸门吃掉”与“说法太偏”（不写反馈日志）")
+	c.Flags().StringVar(&entrance, "entrance", "active", "看哪一侧：active（主动查询，默认）/ inject（注入空块）/ all")
 	return c
 }
 
@@ -113,49 +154,83 @@ type GapItem struct {
 	NearestHits  int    `json:"nearest_events,omitempty"` // 最接近会话里踩到几个实词
 	TermsHit     int    `json:"terms_hit"`
 	TermsTotal   int    `json:"terms_total"`
+	// LastTS 这条查询最近一次出现的时间（replay 用它做时间截断）。
+	LastTS int64 `json:"-"`
+	// Shape 人问的一句（query）还是机器灌进来的指令体（prompt）。
+	// 指令体永远零命中（2044 字的 diff 指令不可能是库里的一个会话），必须与“人问的零命中”分开报。
+	Shape string `json:"shape"`
+	// Mode 这条查询当时走的 mode（query_log.mode 的取值，如 recall/context）。
+	Mode string `json:"mode,omitempty"`
+	// --replay 才有：两种重放各拿到几条 + 判定。
+	//   ModeN = 用**当时的 mode**（同一个 SearchWith 路径）重放
+	//   NowN  = 不带 mode 的纯 Recall（最宽松，代表“库里到底有没有”）
+	ModeN int `json:"mode_n,omitempty"`
+	// ThenN = 带**时间截断**（只算查询当时已存在的会话）的纯召回条数 —— 这才是"当时库里有没有"。
+	ThenN int `json:"then_n,omitempty"`
+	// NowN = 今天不截断的纯召回条数（含之后长出来的数据）。
+	NowN    int    `json:"now_n,omitempty"`
+	Verdict string `json:"verdict,omitempty"` // ok-now | mode | gate | grew | rephrase | missing
 }
 
 // zeroHitGaps 汇总零命中查询并逐条判定 lex/new。
 //
 // 判定只用"实词在正文里出现过几次"这一条（零模型、可解释）：
 // 任一词命中 ⇒ lex（词在，是组合/词序问题）；全不命中 ⇒ new（库是空白）。
-func zeroHitGaps(db *store.DB, days, top, minTimes int, project string) ([]GapItem, error) {
+func zeroHitGaps(db *store.DB, days, top, minTimes int, project string, includePrompts bool, entrance string) ([]GapItem, int, int, error) {
 	since := store.NowMS() - int64(days)*86400000
-	q := `SELECT COALESCE(q,''), COUNT(*), COALESCE(MAX(project),''), MAX(ts)
-		FROM query_log WHERE result_n = 0 AND ts >= ?1 AND COALESCE(q,'') <> ''`
+	// 入口过滤：`feedback` 的召回口径本来就把 inject/doc/ent 排除在外（见 store.FeedbackSummary），
+	// 而 gaps 以前**一个口径都没加** —— 于是"零命中清单"整张都是注入侧的空块（真库实测：
+	// 近 14 天 109 行零命中 100% 是 mode=inject，主动查询零命中是 0/64）。
+	// 两件事都要看，但必须分开问：「用户问了却什么都没有」≠「这一轮注入没找到相关会话」。
+	where, other := `1 = 1`, `0 = 1`
+	switch store.NormalizeEntrance(entrance) {
+	case store.EntranceInject:
+		where, other = `mode = 'inject'`, `mode NOT IN ('inject','doc','ent')`
+	case store.EntranceActive:
+		where, other = `mode NOT IN ('inject','doc','ent')`, `mode = 'inject'`
+	}
+	q := `SELECT COALESCE(q,''), COUNT(*), COALESCE(MAX(project),''), MAX(ts), COALESCE(MAX(mode),'')
+		FROM query_log WHERE result_n = 0 AND ts >= ?1 AND COALESCE(q,'') <> '' AND ` + where
 	args := []any{since}
 	if project != "" {
 		q += ` AND project = ?2`
 		args = append(args, project)
 	}
-	q += ` GROUP BY q HAVING COUNT(*) >= ` + fmt.Sprint(minTimes) + ` ORDER BY COUNT(*) DESC, MAX(ts) DESC LIMIT ` + fmt.Sprint(top)
+	q += ` GROUP BY q HAVING COUNT(*) >= ` + fmt.Sprint(minTimes) + ` ORDER BY COUNT(*) DESC, MAX(ts) DESC LIMIT ` + fmt.Sprint(top*4)
 	rows, err := db.R().Query(q, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	type raw struct {
 		q       string
 		times   int
 		project string
 		lastTS  int64
+		mode    string
 	}
 	var raws []raw
 	for rows.Next() {
 		var r raw
-		if err := rows.Scan(&r.q, &r.times, &r.project, &r.lastTS); err != nil {
+		if err := rows.Scan(&r.q, &r.times, &r.project, &r.lastTS, &r.mode); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, 0, 0, err
 		}
 		raws = append(raws, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	out := make([]GapItem, 0, len(raws))
+	skipped := 0
 	for _, r := range raws {
+		shape := store.QueryShape(r.q)
+		if shape == store.ShapePrompt && !includePrompts {
+			skipped++ // 机器灌进来的指令体不算“人问的零命中”（总数另报）
+			continue
+		}
 		it := GapItem{Query: strings.TrimSpace(r.q), Times: r.times, Project: r.project, Class: "new",
-			When: agoShort(r.lastTS)}
+			Shape: shape, Mode: r.mode, LastTS: r.lastTS, When: agoShort(r.lastTS)}
 		sid, title, events, hit, total, err := nearestSession(db, it.Query)
 		it.TermsHit, it.TermsTotal = hit, total
 		if err == nil && hit > 0 {
@@ -167,8 +242,17 @@ func zeroHitGaps(db *store.DB, days, top, minTimes int, project string) ([]GapIt
 			it.Class = "lex"
 		}
 		out = append(out, it)
+		if len(out) >= top {
+			break
+		}
 	}
-	return out, nil
+	// 另一侧的行数（提示用）：口径不对是这张清单以前最容易犯的错，所以把它显式报出来。
+	var otherN int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM query_log WHERE result_n = 0 AND ts >= ?1
+		AND COALESCE(q,'') <> '' AND `+other, since).Scan(&otherN); err != nil {
+		return nil, 0, 0, err
+	}
+	return out, skipped, otherN, nil
 }
 
 // nearestSession 库里"最接近"的会话：查询的实词命中最多那一个。
@@ -289,5 +373,93 @@ func agoShort(ms int64) string {
 		return fmt.Sprintf("%d 小时前", d/3600)
 	default:
 		return fmt.Sprintf("%d 天前", d/86400)
+	}
+}
+
+// replayGap 用**当前实现**把一条零命中查询重放三遍，回答"当时为什么空"。
+//
+// 为什么要有它（2026-12-06）：零命中的分类只有 lex/new，而真库 14 天里 20 条 lex 中，
+// 多条「最接近会话实词命中 5/6 却 result_n=0」。三种完全不同的原因，修法也不同：
+//
+//	ok-now   同 mode 路径现在就能召出 → 当时是数据没长出来/版本不同，不用改代码
+//	mode     mode 路径空、纯 Recall 有 → mode 的预算/早停/闸门吃掉（可优化）
+//	gate     【注入侧】时间截断后仍有候选 → 库里有，注入的 min-score/预算没给（白捡）
+//	grew     时间截断后为空、今天有 → 数据长了，不是闸门（观察项，不是 bug）
+//	rephrase 两条都空，但实词在库里 → 说法/词序问题
+//	missing   连实词都没有 → 该补语料
+//
+// **必须带时间截断**（ExcludeSince = 查询当时的时刻）：库每天都在长，不带截断重放
+// 会得出"20/20 都能召出"的假结论 —— 那是新数据，不是当年的闸门（本轮真踩到）。
+//
+// 只读：三遍都不写 feedback.jsonl / query_log（NoLog）。
+func replayGap(db *store.DB, it *GapItem) error {
+	proj := currentProject(it.Project)
+	rc := retrieve.New(db)
+	cut := it.LastTS // 只算"这条查询发生的那个时刻已经存在的会话"
+	injectSide := it.Mode == "inject"
+
+	if !injectSide && it.Mode != "" {
+		if m, err := retrieve.ParseMode(it.Mode); err == nil {
+			if res, err := rc.SearchWith(context.Background(), it.Query, m,
+				retrieve.Options{Project: proj, NoLog: true, ExcludeSince: cut}); err == nil {
+				it.ModeN = res.Stats.Returned
+			}
+		}
+	}
+	if hits, _, err := rc.Recall(context.Background(), it.Query,
+		retrieve.Options{Limit: 20, NoLog: true, Project: proj, ExcludeSince: cut}); err == nil {
+		it.ThenN = len(hits)
+	} else {
+		return err
+	}
+	if injectSide {
+		// 注入侧要量的是**注入链路自己**给不给货（keepForInject 的 min-score/lexical-only 都在里面），
+		// 不是纯 Recall 能捞几条 —— 拿 Recall 当 NowN 会把"闸门"和"库里有"混成一件事。
+		if res, err := runInjectQuery(context.Background(), db, injectOpts{
+			Query: it.Query, Budget: 1200, Limit: 3, MinScore: 0.02, LexicalOnly: true,
+		}); err == nil {
+			it.NowN = res.Kept
+		}
+	} else {
+		hits, _, err := rc.Recall(context.Background(), it.Query,
+			retrieve.Options{Limit: 20, NoLog: true, Project: proj})
+		if err != nil {
+			return err
+		}
+		it.NowN = len(hits)
+	}
+
+	switch {
+	case injectSide && it.NowN > 0 && it.ThenN > 0:
+		it.Verdict = "ok-now" // 今天的注入链路给货 → 当时那次是数据/环境差，不用改码
+	case injectSide && it.ThenN > 0:
+		it.Verdict = "gate" // 注入链路稳定给不出货、而库里当时就有 ⇒ 真的闸门（白捡）
+	case injectSide && it.NowN > 0:
+		it.Verdict = "grew" // 当时真没有，后来长出来的
+	case injectSide:
+		it.Verdict = "missing"
+	case it.ModeN > 0:
+		it.Verdict = "ok-now"
+	case it.ThenN > 0:
+		it.Verdict = "mode"
+	case it.NowN > 0:
+		it.Verdict = "grew"
+	case it.Class == "lex":
+		it.Verdict = "rephrase"
+	default:
+		it.Verdict = "missing"
+	}
+	return nil
+}
+
+// entranceText 把入口说成人话（输出头一行用）。
+func entranceText(entrance string) string {
+	switch store.NormalizeEntrance(entrance) {
+	case store.EntranceInject:
+		return "注入侧（空块）"
+	case store.EntranceAll:
+		return ""
+	default:
+		return "主动查询侧"
 	}
 }

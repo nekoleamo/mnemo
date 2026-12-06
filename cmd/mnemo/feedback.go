@@ -250,10 +250,13 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 				fmt.Fprintf(out, "近 %d 天没有注入记录\n", days)
 				return nil
 			}
-			fmt.Fprintf(out, "近 %d 天注入 %d 次：带会话归属 %d 次（可判定）、其中带判别片段 %d 次\n",
-				days, st.Injects, st.WithSession, st.WithKeys)
+			fmt.Fprintf(out, "近 %d 天注入 %d 次：带会话归属 %d 次 → 所在会话未进索引 %d 次（跳过）· 可判定 %d 次，其中带判别片段 %d 次\n",
+				days, st.Injects, st.WithSession, st.NotIndexed, st.WithSession-st.NotIndexed, st.WithKeys)
+			if st.NotIndexed > 0 {
+				fmt.Fprintf(out, "  （未进索引多为 workflow 子会话：transcript 在 `~/.pi/agent/local/wf/sessions/`，不是登记源根 —— 不进分母）\n")
+			}
 			if st.WithKeys == 0 {
-				fmt.Fprintln(out, "\n没有可判定的注入 —— 需要 harness 传 `mnemo inject --session <id>`（pi 扩展 v4 起会传）。")
+				fmt.Fprintln(out, "\n没有可判定的注入 —— 需要 harness 传 `mnemo inject --session <id>`（pi 扩展 v4 起会传），且那个会话得先被索引过。")
 				return nil
 			}
 			judged := st.WithKeys - st.NoLater

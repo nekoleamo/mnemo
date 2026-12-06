@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // 反馈日志（feedback.jsonl）：召回/注入的记账，先追加到文件、再由维护批量落库。
@@ -185,6 +186,35 @@ type FeedbackStat struct {
 	Times    int    `json:"times"`
 	ZeroHits int    `json:"zero_hits"`
 	LastTS   int64  `json:"last_ts"`
+	Shape    string `json:"shape,omitempty"` // query | prompt
+}
+
+// 查询形状：把“人真问的一句话”与“harness 灌进来的整段提示”分开。
+//
+// 为什么必须有（2026-12-06 实测）：`feedback gaps --days 14 --top 40` 里 5 条是
+// 2044 / 1421 / 472 字的指令体或 JSON（wf review 把整段任务提示当查询），它们永远零命中，
+// 却被算进“该换说法”。`query_log` 没有 caller 列，所以按形状在**读时**分 ——
+// 对历史数据同样生效，也不用改 schema。
+const (
+	ShapeQuery  = "query"  // 人问的一句
+	ShapePrompt = "prompt" // 机器灌进来的指令体
+)
+
+// PromptRuneLimit 超过这个字数就是指令体（人真问的话极少超一句）。
+const PromptRuneLimit = 160
+
+// QueryShape 按形状分类一条查询（零模型、可解释）。
+func QueryShape(q string) string {
+	s := strings.TrimSpace(q)
+	if utf8.RuneCountInString(s) > PromptRuneLimit || strings.ContainsAny(s, "\n\r") {
+		return ShapePrompt
+	}
+	for _, p := range []string{"Task:", "task:", "你是", "请在", "请把", "请按", "##", "[", "{", "<"} {
+		if strings.HasPrefix(s, p) {
+			return ShapePrompt
+		}
+	}
+	return ShapeQuery
 }
 
 // FeedbackSummary 反馈摘要：近 since 毫秒内注入/召回的分布与最该看的几条。
@@ -193,12 +223,18 @@ type FeedbackStat struct {
 //   - **零命中**：问过但库里什么都没有 —— 这是"该补语料"或"该换说法"的直接证据；
 //   - **重复地问同一件事**：说明上一轮注入/召回没解决问题（同一条查询 ≥2 次）。
 type FeedbackSummary struct {
-	SinceMS     int64          `json:"since_ms"`
-	Recalls     int            `json:"recalls"`
-	Injects     int            `json:"injects"`
-	ZeroHit     int            `json:"zero_hit"`    // 主动查询侧（分母 = Recalls）
-	InjectZero  int            `json:"inject_zero"` // 注入侧空注入（分母 = Injects），见下
-	InjectedB   int64          `json:"injected_bytes"`
+	SinceMS    int64 `json:"since_ms"`
+	Recalls    int   `json:"recalls"`
+	Injects    int   `json:"injects"`
+	ZeroHit    int   `json:"zero_hit"`    // 主动查询侧（分母 = Recalls）
+	InjectZero int   `json:"inject_zero"` // 注入侧空注入（分母 = Injects），见下
+	InjectedB  int64 `json:"injected_bytes"`
+	// 形状拆分：机器问的指令体既不该进“人问的零命中率”，也不该进“该换说法”清单。
+	// 两个字段都是「已包含在 Recalls / ZeroHit 里」的子集，方便调用方自己减。
+	RecallsPrompt int `json:"recalls_prompt"`
+	ZeroHitPrompt int `json:"zero_hit_prompt"`
+	// ShapeKnown=false 表示这库太老/窗口内没行，形状没算（别把 0 当结论）
+	ShapeKnown  bool           `json:"shape_known"`
 	ZeroQueries []FeedbackStat `json:"zero_queries,omitempty"`
 	Repeated    []FeedbackStat `json:"repeated,omitempty"`
 }
@@ -246,6 +282,39 @@ func (d *DB) FeedbackSummaryOf(sinceMS int64, top int) (FeedbackSummary, error) 
 		return sum, err
 	}
 	if sum.Repeated, err = agg(`1 = 1`, "HAVING COUNT(*) >= 2"); err != nil {
+		return sum, err
+	}
+	for i := range sum.ZeroQueries {
+		sum.ZeroQueries[i].Shape = QueryShape(sum.ZeroQueries[i].Q)
+	}
+	for i := range sum.Repeated {
+		sum.Repeated[i].Shape = QueryShape(sum.Repeated[i].Q)
+	}
+
+	// 形状分布：把窗口内非注入的查询全扫一遍（本机 14 天几百行），
+	// 比在 SQL 里写字符串函数便宜，也不用加列。
+	shapeRows, err := d.r[0].Query(`SELECT COALESCE(q,''), result_n = 0 FROM query_log
+		WHERE ts >= ?1 AND COALESCE(q,'') <> '' AND mode NOT IN ('inject','doc','ent')`, sinceMS)
+	if err != nil {
+		return sum, err
+	}
+	defer shapeRows.Close()
+	for shapeRows.Next() {
+		var q string
+		var zero bool
+		if err := shapeRows.Scan(&q, &zero); err != nil {
+			return sum, err
+		}
+		sum.ShapeKnown = true
+		if QueryShape(q) != ShapePrompt {
+			continue
+		}
+		sum.RecallsPrompt++
+		if zero {
+			sum.ZeroHitPrompt++
+		}
+	}
+	if err := shapeRows.Err(); err != nil {
 		return sum, err
 	}
 	sort.SliceStable(sum.Repeated, func(a, b int) bool { return sum.Repeated[a].Times > sum.Repeated[b].Times })
@@ -327,4 +396,30 @@ func (d *DB) PromoteNotes(hits map[int64]int, minHits int) (int, error) {
 		}
 	}
 	return promoted, nil
+}
+
+// ---- 入口（entrance）：零命中清单必须先分「谁在问」 ----
+//
+// 2026-12-06 查出来的真 bug：`mnemo feedback gaps` 的 SQL **一条 mode 过滤都没有**，
+// 而 `FeedbackSummaryOf` 的召回口径明确排除 inject/doc/ent。于是"零命中清单"整张
+// 都是**注入侧的空块**（真库实测：近 14 天 109 行零命中 100% 是 mode=inject；
+// 主动查询零命中是 0/64）。两类问题的处置完全不同：
+//   - 主动查询零命中 → 该补语料 / 该换说法（D3 原意）
+//   - 注入空块       → 这一轮没找到相关会话（可能是库里没有，也可能是注入闸门/预算）
+const (
+	EntranceActive = "active" // 主动查询（recall/context/orient/…），排除 inject/doc/ent
+	EntranceInject = "inject" // 注入侧空块
+	EntranceAll    = "all"    // 不分入口（旧口径，仅用于对照）
+)
+
+// NormalizeEntrance 校验入口名（未知值按主动查询处理，不报错 —— 报表命令不该因拼错就罢工）。
+func NormalizeEntrance(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case EntranceInject:
+		return EntranceInject
+	case EntranceAll:
+		return EntranceAll
+	default:
+		return EntranceActive
+	}
 }
