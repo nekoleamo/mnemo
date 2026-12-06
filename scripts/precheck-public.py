@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """转公开预检：把「能不能把这个仓库丢到公开」变成一条命令。
 
-为什么要有它（2026-12-06）：转公开的检查清单一直是**文档里的一段一段 shell**（见
-`~/Documents/notes/22-记忆系统开源/mnemo-开源转公开清单.md` §三），每次都是手敲/复制，
+为什么要有它（2026-12-06）：转公开的检查清单一直是**文档里的一段一段 shell**（见转公开清单 §三），每次都是手敲/复制，
 于是每次都漏点什么 —— 例如 `bench/golden/*.jsonl` 被 `git add -f` 一次就会带着真实题面进历史，
 那种错误事后只能靠 filter-repo 洗。这里把清单固化成可复跑的检查，**只报告，不改仓库、不碰远端**。
 
@@ -57,7 +56,7 @@ SECRET_PATTERNS = [
 # 这些是"形状"，不含具体名字，写进公开源码没有泄漏面（家目录运行时从 $HOME 推导）。
 PRIVATE_MARKERS = [
     ("家目录", re.compile(re.escape(HOME_DIR))),
-    ("私有 Plan 路径", re.compile(r"Documents/notes")),
+    ("私有 Plan 路径", re.compile(r"Documents/Plan")),
 ]
 
 # ❌ 类：本机私有词（产品名 / 旧系统名 / 基础设施名）。
@@ -483,7 +482,7 @@ def selftest():
     dirty = {
         "会话 id": ("prefix 01a000j and 01a000i",
                   lambda t: bool(SESSION_ID.search(t))),
-        "私有路径": ("see " + HOME_DIR + "/x and Documents/notes/22-a/b.md",
+        "私有路径": ("see " + HOME_DIR + "/x and Documents/Plan/22-a/b.md",
                   lambda t: any(rx.search(t) for _, rx in PRIVATE_MARKERS)),
         "密钥形态": ("sk-abcdefghijklmnopqrstuvwxyz0123 AKIAABCDEFGHIJKLMNOP "
                   "ghp_abcdefghijklmnopqrstuvwxyz",
