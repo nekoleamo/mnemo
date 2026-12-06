@@ -121,9 +121,9 @@ func TestEnsureUnionAttr(t *testing.T) {
 // 为什么要有这条：`.mnemo/memory.jsonl` **随仓库提交**，而 2026-12-06 实测里面有 2 个真会话 id；
 // 转公开预检因为白名单漏了 `.jsonl` 根本没看到它们。产品侧只能在写入/体检时把这类形态拦下来。
 func TestRepoNoteScrub(t *testing.T) {
-	dirty := "会话 01a000i 与 01a000j 记下了；原话存在 /Users/someone/x.py 里"
+	dirty := "会话 01abcdef 与 01adead0 记下了；原话存在 /Users/someone/x.py 里"
 	got, kinds := ScrubRepoText(dirty, nil)
-	if strings.Contains(got, "01a000i") || strings.Contains(got, "01a000j") {
+	if strings.Contains(got, "01abcdef") || strings.Contains(got, "01adead0") {
 		t.Fatalf("会话 id 没被清掉: %s", got)
 	}
 	if strings.Contains(got, "someone") {

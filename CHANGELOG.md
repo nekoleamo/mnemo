@@ -61,8 +61,7 @@
 `TestInjectKeys` 的否定断言改成活断言）。`go test ./...` 全绿，`gofmt` / `go vet` 干净。
 
 > ⚠ 仍待拍板：`.mnemo/memory.jsonl` 的敏感串进了 **36 个提交的历史**，只清工作树不够。
-> 三个选项（整体剔除 / `--replace-text` 只替换敏感串 / 接受）见
-> `~/Documents/notes/22-记忆系统开源/mnemo-未完成项与优化路线-统一优先级-20261206.md` §2.6。
+> 三个选项：① 整体剔除 ② `--replace-text` 只替换敏感串（推荐）③ 接受泄漏（不转 public）。
 
 ## v0.5.1 · 2026-12-06
 

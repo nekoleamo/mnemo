@@ -75,8 +75,9 @@ PRODUCT_NAMES = [("私有产品名", re.compile(r"\b(?:fooproj|foo-proj|foo_proj
 SESSION_ID = re.compile(r"\b01a[0-9a-f]{5}\b")
 # 仓库自己的假值族：`01a000` + 两位（历史那一轮洗出来的）。真会话 id 的 6 位前缀不是它。
 SESSION_ID_ALLOW_PREFIX = "01a000"
-# 显式假值（`01abcdef-0000-…` 这类占位串，肉眼可辨）
-SESSION_ID_ALLOW_EXACT = {"01abcdef"}
+# 显式假值（`01abcdef` / `01adead0` 这类占位串，肉眼可辨）：单测夹具用它们，
+# 这样"夹具不被门禁打红"和"真 id 一定被打红"两件事同时成立。
+SESSION_ID_ALLOW_EXACT = {"01abcdef", "01adead0"}
 
 # 本脚本自己必然包含上面那些模式（规则得写出来），扫它只会自指。
 SELF_SKIP = {"scripts/precheck-public.py"}
@@ -445,7 +446,8 @@ def selftest():
     for name, (text, fn) in dirty.items():
         want(f"{name}：造脏能报", fn(text))
     want("真会话 id 能取出来", real_session_ids("prefix 01a000j and 01a000i") == {"01a000j", "01a000i"})
-    want("假会话 id 族 01a000xx 不报", not real_session_ids("01a00005 01a000bd"))
+    want("假会话 id 族 01a000xx 与显式假值 01abcdef/01adead0 不报",
+         not real_session_ids("01a00005 01a000bd 01abcdef 01adead0"))
 
     # 4. 白名单只能有一处：各检查里不允许再手写扩展名元组（漏一个就是一次假绿）
     src = read_text(__file__)
