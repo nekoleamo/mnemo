@@ -116,7 +116,7 @@ type Capability struct {
 // 与 12/21/34 → 17/42/51（n=60）—— 两套都对，但读者无法判断该按哪个决策。
 //
 // 纪律：
-//   - 这里是"当时那次决定性实验"，**当前基线只在 README §四**，不要两边都写；
+//   - 这里是"当时那次决定性实验"，**当前基线只在 docs/实测与基线.md**，不要两边都写；
 //   - 有三元组数字就必须有 Set（`TestNotesCarryProvenance` 会拦）；
 //   - Date 按实测那天写，找不到就别编（留空比编一个更诚实）。
 type Evidence struct {
@@ -185,7 +185,7 @@ var all = []Capability{
 			"MNEMO_VECTOR_SIM", "MNEMO_VECTOR_WEAK", "MNEMO_VECTOR_GATE", "MNEMO_VECTOR_GATE_EN", "MNEMO_VECTOR_GATE_EN_WORDS",
 			"MNEMO_VECTOR_GATE_EN_STOP", "MNEMO_VECTOR_GATE_EN_W", "MNEMO_VECTOR_EN_BOOST", "MNEMO_VECTOR_FALLBACK",
 			"MNEMO_VECTOR_ON_WEAK", "MNEMO_VECTOR_TIMEOUT_MS", "MNEMO_VECTOR_LEN_DAMP", "MNEMO_VECTOR_RERANK", "MNEMO_VECTOR_NOTE_DAMP"},
-		Note: "pro 档默认开；这是它值不值得开的决定性实验，**当前基线看 README §四**。" +
+		Note: "pro 档默认开；这是它值不值得开的决定性实验，**当前基线看 docs/实测与基线.md**。" +
 			"主链路 p50 14→40 ms。本机只常驻 0.6B（200 MB / 25 ms）；4B 与线上是升级项，见 docs/embedding-选型.md",
 		Evidence: Evidence{Set: "paraphrase-60", Date: "2026-11-29", N: 60, Base: "12/21/34", Pro: "17/42/51"}},
 	{Key: "vector-build", Name: "构建会话向量（调 embedding 服务）", Kind: Model, Default: false,
