@@ -35,9 +35,10 @@ import urllib.request
 OK, WARN, BAD, INFO = "ok", "warn", "bad", "info"
 ICON = {OK: "✅", WARN: "⚠️ ", BAD: "❌", INFO: "ℹ️ "}
 
-# 允许出现"个人标识"的文件：模块路径与 import 必须是作者的 GitHub 名，
-# 依赖清单里也是同一串 —— 除此之外出现 `nekoleamo` 都该被问一句。
+# 仓库主人（GitHub 用户名）只允许出现在模块路径与依赖清单里 —— 别处出现都该被问一句。
+# 名字从 `go.mod` 现读，**不写死在源码里**：这份脚本本身会随仓库公开。
 IDENT_ALLOW = ("go.mod", "go.sum")
+HOME_DIR = os.path.expanduser("~")
 
 # 测试夹具：这些文件里**故意**写着真实格式的假密钥（红act 用例需要），
 # 报 INFO 而不是 BAD，免得每次都把同一个假值当成泄漏。
@@ -52,25 +53,23 @@ SECRET_PATTERNS = [
     ("google api key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
 ]
 
-# ❌ 类：路径/真实 id/旧系统名 —— 命中就是真泄漏，必须改
+# ❌ 类：通用形态 —— 家目录、私有工作目录约定、内网地址。
+# 这些是"形状"，不含具体名字，写进公开源码没有泄漏面（家目录运行时从 $HOME 推导）。
 PRIVATE_MARKERS = [
-    ("家目录", re.compile(r"/Users/dev")),
+    ("家目录", re.compile(re.escape(HOME_DIR))),
     ("私有 Plan 路径", re.compile(r"Documents/notes")),
-    ("私有项目名", re.compile(r"example-agent")),
-    ("旧系统名", re.compile(r"legacyctx", re.I)),
-    ("旧系统名", re.compile(r"legacymem", re.I)),
-    ("旧系统名", re.compile(r"\blegacycli\b", re.I)),
-    ("本机基建", re.compile(r"local/panel")),
-    ("本机基建", re.compile(r"agent-sync")),
-    ("本机基建", re.compile(r"freeworker")),
-    ("本机基建", re.compile(r"api-relay")),
 ]
 
-# ⚠️ 类：私有产品名。它们只以"词表/夹具"形式出现（`fooproj` 与 `foo-proj` 归一化用例），
-# 没带路径与会话 id —— 泄漏面只是一个名字。
-# **2026-12-06 决定：保留**（改它们要同步改断言变体，收益只是"少一个产品名"）。
-# 所以这一项只报 INFO 提醒，不参与"能不能公开"的判断。
-PRODUCT_NAMES = [("私有产品名", re.compile(r"\b(?:fooproj|foo-proj|foo_proj|acme|myapp)\b"))]
+# ❌ 类：本机私有词（产品名 / 旧系统名 / 基础设施名）。
+#
+# 名单**不写进源码**：这份脚本会公开，把私有名当规则写在这里等于自己泄一次。
+# 词表落在被忽略的路径，一行一个词（`#` 注释），存在则启用：
+#   仓库内 `.mnemo/precheck-private.txt`（与仓库内记忆同目录，已被 .gitignore 忽略）
+#   机器级 `~/.config/mnemo/precheck-private.txt`
+PRIVATE_WORDS_FILES = [
+    os.path.join(".mnemo", "precheck-private.txt"),
+    os.path.join(HOME_DIR, ".config", "mnemo", "precheck-private.txt"),
+]
 
 SESSION_ID = re.compile(r"\b01a[0-9a-f]{5}\b")
 # 仓库自己的假值族：`01a000` + 两位（历史那一轮洗出来的）。真会话 id 的 6 位前缀不是它。
@@ -88,6 +87,7 @@ REQUIRED_IGNORES = [
     "*.db",
     "/bin/",
     "/dist/",
+    "/.mnemo/",
 ]
 
 GOLDEN_ALLOW = {"README.md", "eval-sets.txt", "verify_golden.py"}
@@ -117,8 +117,10 @@ def scannable(path):
 # 匹配到行尾而漏掉，`.jsonl` 侧同理（只特判了 feedback.jsonl）。
 TRACKED_BAD_RX = re.compile(
     r"(\.db|-wal|-shm|\.env(\..+)?$|auth\.json|(secrets?|credentials)\.(ya?ml|json|txt)$|\.pem$|\.key$)")
-# 例外：这两个 .jsonl 是**产品格式**，就该跟着代码走 —— 但它们的内容必须被第 3/4/5 类扫到。
-TRACKED_ALLOW = {"feedback.jsonl", ".mnemo/memory.jsonl"}
+# 例外：`feedback.jsonl` 是产品格式。
+# 仓库内记忆 `.mnemo/memory.jsonl` **不在例外里** —— 作者自己的那份含个人运营细节，
+# 只留本机（见 .gitignore）；特性本身仍支持任意仓库把这份文件入库。
+TRACKED_ALLOW = {"feedback.jsonl"}
 
 # 本脚本自己必然包含上面那些模式（规则要写出来），扫它只会自指 → 跳过自身。
 
@@ -140,6 +142,43 @@ def read_text(path):
             return fh.read()
     except OSError:
         return ""
+
+
+def module_path():
+    """`go.mod` 的 module 行（读不到就空串）。"""
+    for ln in read_text("go.mod").splitlines():
+        if ln.startswith("module "):
+            return ln.split(None, 1)[1].strip()
+    return ""
+
+
+def repo_owner():
+    """仓库主人的 GitHub 名，从 module 路径现读（`github.com/<owner>/<repo>`）。
+
+    不写死的原因：这个脚本会随仓库公开，把用户名当常量写在这里就是多一处泄漏。
+    """
+    parts = module_path().split("/")
+    return parts[1] if len(parts) > 2 else ""
+
+
+def load_private_words():
+    """本机私有词表（一行一个，# 注释）。没有文件就返回空列表。"""
+    for p in PRIVATE_WORDS_FILES:
+        words = []
+        for ln in read_text(p).splitlines():
+            ln = ln.split("#", 1)[0].strip()
+            if ln and ln not in words:
+                words.append(ln)
+        if words:
+            return words
+    return []
+
+
+def private_word_rx(words):
+    """私有词 → 一个不区分大小写的正则（词内 -/_/. 变体自然覆盖）。"""
+    if not words:
+        return None
+    return re.compile("(?:" + "|".join(re.escape(w) for w in words) + ")", re.I)
 
 
 class Report:
@@ -204,38 +243,43 @@ def check_personal(files, rep):
             n = len(rx.findall(t))
             if n:
                 hits.append(f"{f}（{label} ×{n}）")
-    rep.add("3. 个人痕迹/私有项目名", BAD if hits else OK,
+    rep.add("3. 个人痕迹/私有目录", BAD if hits else OK,
             "命中：" + "、".join(hits[:8]) + (f" 等 {len(hits)} 个文件" if len(hits) > 8 else "")
-            if hits else "家目录 / 私有 Plan 路径 / 私有项目名 / 旧系统名：0 命中")
+            if hits else "家目录 / 私有 Plan 路径：0 命中")
 
-    names = []
-    for f in files:
-        if f in IDENT_ALLOW or not scannable(f):
-            continue
-        t = read_text(f)
-        for label, rx in PRODUCT_NAMES:
-            n = len(rx.findall(t))
+    words = load_private_words()
+    rx = private_word_rx(words)
+    if rx:
+        hits = []
+        for f in files:
+            if f in SELF_SKIP or not scannable(f):
+                continue
+            n = len(rx.findall(read_text(f)))
             if n:
-                names.append(f"{f}（{label} ×{n}）")
-    if names:
-        rep.add("3d. 私有产品名（已决定保留）", INFO,
-                f"{len(names)} 个文件里只作词表/夹具出现（无路径/无 id）—— 改不改由人定：" + "、".join(names[:5]))
+                hits.append(f"{f}（×{n}）")
+        rep.add("3d. 本机私有词", BAD if hits else OK,
+                f"词表 {len(words)} 个词，命中：" + "、".join(hits[:6]) if hits
+                else f"本机私有词表（{len(words)} 个词）：0 命中")
+    else:
+        rep.add("3d. 本机私有词", INFO,
+                "未配置私有词表（可选，防私有产品名/旧系统名回归）：" + " 或 ".join(PRIVATE_WORDS_FILES))
 
-    # 裸 nekoleamo：模块路径与依赖清单放行，其余出现都要问一句
+    # 裸用户名：模块路径与依赖清单放行，其余出现都要问一句（名字从 go.mod 现读）
+    owner = repo_owner()
     bare = []
-    for f in files:
+    for f in (files if owner else []):
         if f in IDENT_ALLOW or not scannable(f):
             continue
         t = read_text(f)
-        for m in re.finditer(r"nekoleamo", t):
+        for m in re.finditer(re.escape(owner), t):
             seg = t[max(0, m.start() - 24):m.end() + 24].replace("\n", " ")
-            if "github.com/nekoleamo/mnemo" in seg or "nekoleamo/tap" in seg:
+            if f"github.com/{owner}/" in seg or f"{owner}/tap" in seg:
                 continue
             bare.append(f"{f}: …{seg.strip()}…")
     rep.add("3b. 裸用户名", INFO if bare else OK,
-            (f"{len(bare)} 处非模块路径的 `nekoleamo`（多为 README 徽章/署名，自行判断）："
+            (f"{len(bare)} 处非模块路径的 `{owner}`（多为 README 徽章/署名，自行判断）："
              + "; ".join(bare[:3]) + (" …" if len(bare) > 3 else "")) if bare
-            else "除模块路径外无 `nekoleamo`")
+            else (f"除模块路径外无 `{owner}`" if owner else "读不到 go.mod 的 module 路径"))
 
 
 def real_session_ids(text):
@@ -289,8 +333,10 @@ def check_legal(files, rep):
     missing = [f for f in ("CONTRIBUTING.md", "SECURITY.md", "README.md") if f not in files]
     rep.add("6b. 社区文件", BAD if missing else OK,
             f"缺：{missing}" if missing else "CONTRIBUTING / SECURITY / README 都在")
-    mod = read_text("go.mod").splitlines()[0] if read_text("go.mod") else ""
-    rep.add("6c. 模块路径", OK if "github.com/nekoleamo/mnemo" in mod else WARN, mod or "读不到 go.mod")
+    mod = module_path()
+    owner = repo_owner()
+    want = f"github.com/{owner}/" if owner else ""
+    rep.add("6c. 模块路径", OK if want and mod.startswith(want) else WARN, mod or "读不到 go.mod")
 
 
 def check_eval_leak(rep):
@@ -333,7 +379,7 @@ def check_eval_leak(rep):
 def repo_private():
     """仓库现在是不是 private（未登录 API：private/不存在 → 404）。"""
     try:
-        req = urllib.request.Request("https://api.github.com/repos/nekoleamo/mnemo",
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo_owner()}/mnemo",
                                      headers={"User-Agent": "mnemo-precheck"})
         with urllib.request.urlopen(req, timeout=10) as r:
             d = json.loads(r.read().decode("utf-8", "ignore"))
@@ -422,7 +468,7 @@ def selftest():
     # 1. 白名单本身：新类型必须落在 SCAN_EXTS 里，且按文件名也要能识别
     want("SCAN_EXTS 包含 .jsonl / .sql / .ts / .html",
          all(e in SCAN_EXTS for e in (".jsonl", ".sql", ".ts", ".html")))
-    want("scannable() 认仓库内记忆 .mnemo/memory.jsonl", scannable(".mnemo/memory.jsonl"))
+    want("scannable() 认 .jsonl（仓库内记忆的格式）", scannable(".mnemo/memory.jsonl"))
     want("scannable() 认 .env 变体", scannable("config/.env.local") and scannable(".env"))
     want("scannable() 认 secrets/credentials 的 yaml/json",
          scannable("deploy/secrets.yaml") and scannable("svc/credentials.json"))
@@ -437,12 +483,15 @@ def selftest():
     dirty = {
         "会话 id": ("prefix 01a000j and 01a000i",
                   lambda t: bool(SESSION_ID.search(t))),
-        "私有路径": ("see " + "/Users/" + "nekoleamo" + "/x and Documents/notes/22-a/b.md",
+        "私有路径": ("see " + HOME_DIR + "/x and Documents/notes/22-a/b.md",
                   lambda t: any(rx.search(t) for _, rx in PRIVATE_MARKERS)),
         "密钥形态": ("sk-abcdefghijklmnopqrstuvwxyz0123 AKIAABCDEFGHIJKLMNOP "
                   "ghp_abcdefghijklmnopqrstuvwxyz",
                   lambda t: all(rx.search(t) for _, rx in SECRET_PATTERNS[:3])),
     }
+    want("私有词表能报（词只在外部词表，不在源码）",
+         bool(private_word_rx(["testsecretprod"]).search("x testsecretprod y")))
+    want("私有词表为空时正则不误报", private_word_rx([]) is None)
     for name, (text, fn) in dirty.items():
         want(f"{name}：造脏能报", fn(text))
     want("真会话 id 能取出来", real_session_ids("prefix 01a000j and 01a000i") == {"01a000j", "01a000i"})

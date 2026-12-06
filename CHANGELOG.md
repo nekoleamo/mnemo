@@ -80,8 +80,23 @@
 `TestFeedbackGapsShapeAndEntrance`、`TestFeedbackGapsReplayDistinguishesGate`；
 `TestInjectKeys` 的否定断言改成活断言）。`go test ./...` 全绿，`gofmt` / `go vet` 干净。
 
-> ⚠ 仍待拍板：`.mnemo/memory.jsonl` 的敏感串进了 **36 个提交的历史**，只清工作树不够。
-> 三个选项：① 整体剔除 ② `--replace-text` 只替换敏感串（推荐）③ 接受泄漏（不转 public）。
+> ✅ 已拍板并执行（2026-12-06）：见下一小节的转公开清理。
+
+### 转公开的仓库清理
+
+- **`.mnemo/memory.jsonl` 不再随仓库提交**：它按设计是 `note add --scope repo` 的产物，
+  但作者自己那份写着个人运营细节（平台名、使用统计、私有计划路径）。特性、`note repo`
+  子命令与 `docs/教程.md` §6.5 全部保留 —— 你自己的仓库要用就删掉 `.gitignore` 里那条 `/.mnemo/`。
+- **`scripts/precheck-public.py` 里不再出现私有名单**：原来家目录、私有项目名、旧系统名、
+  本机基建名都写死在规则里（脚本本身会公开，等于再泄一次）。现在家目录从 `$HOME` 现读、
+  用户名从 `go.mod` 的 module 路径现读，私有词落本机词表 `.mnemo/precheck-private.txt`
+  （已被忽略）；没配词表就报 INFO 跳过。另新增 `3d. 本机私有词` 检查项。
+- **私有产品名与环境变量前缀换成通用占位**：测试夹具与词表里的项目名改 `foo-proj` / `fooproj`
+  / `barproj` / `acme`，`isEnvLike` 的前缀白名单改 `ACME_` / `COHERE_` / `AZURE_` / `OLLAMA_`
+  （断言语义不变，`go test ./...` 全绿）。
+- **git 历史已重写**：`git filter-repo` 剔除 `.mnemo/memory.jsonl` 的全部历史版本，并把
+  历史 blob 里的家目录路径与私有产品名换成同样的占位。分支与 tag 一并重写
+  （release 产物与校验和不受影响，commit SHA 会变）。
 
 ## v0.5.1 · 2026-12-06
 
