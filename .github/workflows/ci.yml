@@ -62,6 +62,16 @@ jobs:
           python3 -m py_compile scripts/eval-ext.py
           bash scripts/run-eval-ext.sh --help >/dev/null
 
+      - name: 转公开预检（自检 + 只读扫描）
+        if: runner.os == 'Linux'
+        # 两道闸：① --selftest 是**这条门禁自己的回归**（每条规则一条"造脏必报"）。
+        # 没有它的时候，白名单漏一个扩展名就得到一次假绿 —— 2026-12-06 真的发生过
+        # （三处白名单全漏 .jsonl，而仓库内记忆正是 .jsonl）。
+        # ② --offline 全跑：CI 拿到的是完整工作树，任何真泄漏直接红。
+        run: |
+          python3 scripts/precheck-public.py --selftest
+          python3 scripts/precheck-public.py --offline
+
       - name: 安装脚本（Windows 侧语法）
         if: runner.os == 'Linux'
         shell: pwsh
