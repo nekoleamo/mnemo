@@ -123,7 +123,7 @@ var weights = []WeightSpec{
 	{"MNEMO_RERANK_TEXT", "融合", "snippet", "重排文本来源：snippet = 标题+命中片段（默认）；card / card+snippet = 换成会话卡结论骨架。**实测强负**（同 240 B 下 @1 23→6、@3 25→14，§134），连同 A2 一起把“重排送什么都救不了”这条线封了", "string"},
 	{"MNEMO_RERANK_GATE", "融合", "lex", "重排闸门：lex = 首名有任何词法路命中就不重排（默认，零回归）；trgm = 只有子串命中才跳过（paraphrase @1 +7，但 xling −1、p95 360ms）", "string"},
 	{"MNEMO_RERANK_LANG", "融合", "zh", "重排只对中文查询生效（英文查询在中文语料上 cross-encoder 会伤害名次：en-holdout −11）；any = 全语言", "string"},
-	{"MNEMO_SNIPPET_EVENTS", "召回", "0", "MCP `memory_search` 每条命中给几条**正文**（该会话最近几条散文事件，最多前 3 条命中）。默认 0 = 老行为：只有 top-1 一条正文，且那条是**命中事件**。实测（bench-tuning §151）60 条英话题 × 中文料：期望事实出现在返回文本里的比例 **0/60 → 34/60**，代价是单次响应 973 B → ~4 KB", "int"},
+	{"MNEMO_SNIPPET_EVENTS", "召回", "2", "MCP `memory_search` 每条命中给几条**正文**（该会话最近几条散文事件，最多前 3 条命中）。默认 **2**（0 = 回到老行为：只有 top-1 一条正文，且那条是**命中事件**）。实测（bench-tuning §151）60 条英话题 × 中文料：期望事实出现在返回文本里的比例 **0/60 → 34/60**，代价是单次响应 973 B → ~4 KB", "int"},
 	{"MNEMO_SNIPPET_BYTES", "召回", "600", "上面每条正文的字节上限（低于 80 按 80 算）", "int"},
 	{"MNEMO_WEAK_INJECT", "注入", "0", "允许 weak 命中（只有 OR 兜底轮支撑）进自动注入类 mode；默认关，开了弃答注入率回到 88%", "int"},
 	{"MNEMO_OR_W", "融合", "0.3", "OR 兜底轮的权重（等权时 200 条兜底候选会挤掉唯一一条精确命中：en-80 hit@1 40→2）", "float"},

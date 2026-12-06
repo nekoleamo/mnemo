@@ -18,15 +18,19 @@ import (
 // 期望事实本身就是 92~270 B 的一整段，切句会把它切开）。
 //
 // 代价是字节：973 B → ~4 KB（recall 的 MaxBytes 是 4096，超了会被字节兜底裁掉尾部）。
-// 所以默认关，由使用方按自己的 token 预算决定要不要开。
+// 默认开（实测收益 0/60 → 34/60、耗时不变）；`MNEMO_SNIPPET_EVENTS=0` 回到旧形状。
 
 const (
 	snippetEventLimit = 600 // 一次最多看这个会话的多少条 candidate（走 session_id 索引）
 	snippetMaxRunes   = 600 // 单条事件最多取多少字符（再按字节上限裁）
 )
 
-// snippetEvents 每条命中给几条事件（0 = 关）。
-func snippetEvents() int { return envInt("MNEMO_SNIPPET_EVENTS", 0) }
+// snippetEvents 每条命中给几条散文事件正文（0 = 关）。
+//
+// 默认 **2（开）**：2026-12-06 的 A/B 里它把"返回文本含期望事实"从 0/60 抬到 34/60，
+// 而单条 recall 的耗时一位不动（79~90 ms → 80~81 ms）。代价是响应字节 973 B → ~4 KB。
+// 想回到"只给命中事件"的旧形状：`MNEMO_SNIPPET_EVENTS=0`。
+func snippetEvents() int { return envInt("MNEMO_SNIPPET_EVENTS", 2) }
 
 // snippetBytes 单条事件正文的字节上限。
 func snippetBytes() int {

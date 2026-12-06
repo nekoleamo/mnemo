@@ -12,8 +12,8 @@ import (
 //
 // 这条守的是 2026-12-06 的实测结论（bench-tuning §151）：`memory_search` 交给模型的
 // "记忆"以前主要是**标题** + top-1 的**命中事件**，而答案常在同会话更近的事件里 ——
-// 60 条英话题里事实可见率 0/60；换成"最近 2 条事件 × 每条 600 B"后 34/60。
-// 所以：① 默认必须一个字节都不变；② 打开后前几条命中要给正文、且优先于命中事件；
+// 60 条英话题里事实可见率 0/60；换成"最近 2 条事件 × 每条 600 B"后 34/60（**现为默认**）。
+// 所以：① 置 0 时必须一个字节都不变；② 打开后前几条命中要给正文、且优先于命中事件；
 // ③ 笔记这类伪会话不许被补（它们自己就有正文，多查一次库纯属浪费）。
 func TestSnippetFillAndRender(t *testing.T) {
 	db := newDB(t)
@@ -42,14 +42,15 @@ func TestSnippetFillAndRender(t *testing.T) {
 		{SessionID: "note:7", Title: "一条笔记", Event: EventHit{Text: "笔记正文"}},
 	}
 
-	// ① 默认关：不补、渲染与老行为一致
+	// ① 关掉时（`MNEMO_SNIPPET_EVENTS=0`）：不补、渲染与老行为一致
+	t.Setenv("MNEMO_SNIPPET_EVENTS", "0")
 	if got := RenderWith(ModeRecall, append([]Hit{}, hits...), Stats{}); strings.Contains(got.Text, "导出符号确实缺失") {
-		t.Fatalf("默认关时不该出现会话里更近的事件正文:\n%s", got.Text)
+		t.Fatalf("关掉时不该出现会话里更近的事件正文:\n%s", got.Text)
 	}
 	r := New(db)
 	r.fillSnippets(hits)
 	if hits[0].Body != "" {
-		t.Fatalf("默认关时不该填 Body: %q", hits[0].Body)
+		t.Fatalf("关掉时不该填 Body: %q", hits[0].Body)
 	}
 
 	// ② 打开：补最近 1 条（取最新的那条事件），且渲染优先用 Snippet
