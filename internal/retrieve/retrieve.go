@@ -103,6 +103,14 @@ type Hit struct {
 	//   · 向量余弦 = 该会话与查询的余弦（向量路没跑或没命中则为 0）。
 	// 默认只暴露、不做任何过滤；`MNEMO_CONF_MIN` > 0 时才按它丢弃低置信命中（= 弃答）。
 	Confidence float64 `json:"confidence,omitempty"`
+	// Body 渲染用的正文（`MNEMO_SNIPPET_EVENTS` > 0 时才填）。
+	//
+	// 为什么需要它（2026-12-06 实测，bench-tuning §151）：`Event` 是**命中事件**，
+	// 而"答案那句"常常在同会话**更近的事件**里 —— 60 条英话题（中文料）里，
+	// 期望事实出现在返回文本中的是 **0/60**，而 90% 的会话正文里确实有那句。
+	// Body 由 sessions 的最近 N 条散文事件拼成，渲染时优先用它（与 Options.Snippet 无关：
+	// 那个是"每条切片多少字节"，这个是"正文用哪段文本"）。
+	Body string `json:"body,omitempty"`
 	// Weak 表示这条命中的**唯一来源是 OR 兜底轮**（逐词 OR + 覆盖闸门），没有任何精确路/
 	// 语义路/笔记/页/卡/文档支撑。语义 =「相关但没把握」，不是「不相关」。
 	// 用途：自动注入类 mode（context/inject/fix/orient）默认跳过它 —— 兜底轮能把英文长问的

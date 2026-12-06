@@ -92,6 +92,13 @@ func (r *Recaller) SearchWith(ctx context.Context, query string, mode Mode, opt 
 	if err != nil {
 		return Result{}, err
 	}
+	// 正文补充（默认关，`MNEMO_SNIPPET_EVENTS` > 0 才做）：给前几条命中各拼一段
+	// "该会话最近 N 条散文事件"，渲染时优先用它。判据来自 bench-tuning §151：
+	// 现状 top-1 给的是**命中事件**，那段几乎从不包含答案（0/60）；换成
+	// "最近 2 条事件 × 每条 600 B"后，同一批上事实可见率 0/60 → 34/52（65%）。
+	if mode != ModeInject { // 注入有自己的渲染器（renderInject），不吃 Snippet —— 别为它多查库
+		r.fillSnippets(hits)
+	}
 	res := Result{Mode: mode, Hits: hits, Stats: st}
 	if len(hits) == 0 {
 		res.NoHits = true
@@ -253,7 +260,11 @@ func render(hits []Hit, mode Mode, b Budget) string {
 			ref := refOf(h)
 			if i == 0 {
 				lines = append(lines, fmt.Sprintf("%s 「%s」 %s · %d 处", ref, firstLine(h.Title, b.TitleChar), agoOf(h.StartedAt), h.Matches))
-				lines = append(lines, h.Event.Text)
+				lines = append(lines, bodyOf(h))
+			} else if h.Body != "" {
+				// 正文补充（`MNEMO_SNIPPET_EVENTS`）：这几条命中也被补过正文，一起给出来。
+				lines = append(lines, fmt.Sprintf("%s 「%s」 %s · %d 处", ref, firstLine(h.Title, b.TitleChar), agoOf(h.StartedAt), h.Matches))
+				lines = append(lines, bodyOf(h))
 			} else {
 				lines = append(lines, fmt.Sprintf("%s 「%s」 %s · %d 处", ref, firstLine(h.Title, b.TitleChar), agoOf(h.StartedAt), h.Matches))
 			}
@@ -262,7 +273,10 @@ func render(hits []Hit, mode Mode, b Budget) string {
 			ref := refOf(h)
 			if i == 0 {
 				lines = append(lines, fmt.Sprintf("%s 「%s」 %s · %d 处", ref, firstLine(h.Title, b.TitleChar), agoOf(h.StartedAt), h.Matches))
-				lines = append(lines, firstBytes(h.Event.Text, b.FullBytes))
+				lines = append(lines, bodyOf(h))
+			} else if h.Body != "" {
+				lines = append(lines, fmt.Sprintf("%s 「%s」 %s · %d 处", ref, firstLine(h.Title, b.TitleChar), agoOf(h.StartedAt), h.Matches))
+				lines = append(lines, bodyOf(h))
 			} else {
 				lines = append(lines, fmt.Sprintf("%s 「%s」 %s · %d 处", ref, firstLine(h.Title, b.TitleChar), agoOf(h.StartedAt), h.Matches))
 			}
@@ -283,6 +297,14 @@ func render(hits []Hit, mode Mode, b Budget) string {
 		out = trimBrokenTail(out[:b.MaxBytes])
 	}
 	return out
+}
+
+// bodyOf 一条命中的正文：补过就用 Body（该会话最近 N 条散文事件），否则用命中事件。
+func bodyOf(h Hit) string {
+	if h.Body != "" {
+		return h.Body
+	}
+	return h.Event.Text
 }
 
 func isToolish(kind string) bool { return kind == "tool_result" || kind == "tool_call" }
