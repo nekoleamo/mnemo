@@ -34,6 +34,10 @@
   **随仓库提交**的文件（`note add --scope repo` 的产品特性），而它里面实测有 2 个真实会话 id、
   1 处家目录以外的私有路径、1 处裸用户名。`scrub` 把这类形态换成 `<会话>` / `<家目录>`
   （个人约定用 `--replace a=>b`，不写死在产品里），重算 hash 并重排序。
+- **`mnemo inject --json`（新）**：输出 `{empty, items, bytes, budget, kept, latency_ms}`，
+  `items` 里直接给 `source`（session/note）、`session_id`、`note_id`、`title`、`project` ——
+  与文本路径是**同一批** kept（有用例钉住）。以前所有探针要拿"注入了哪几个会话"只能从渲染后的
+  文本里正则抠 `· 01a000a：`，线上已经有两套抠法，渲染格式一改就静默失效（表现为"探针报告 0 命中"）。
 - **`scripts/precheck-public.py --selftest`（新）**：转公开预检以前**每条规则都没有"造脏必报"的回归**，
   于是白名单漏一个扩展名就是一次假绿。现在 20 条断言覆盖：新类型在不在白名单、四类敏感文件名
   （`.env.local` / `secrets.yaml` / `credentials.json` / `*.pem`）、三类内容规则能否报出来、

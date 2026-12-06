@@ -463,3 +463,59 @@ func TestBenchInjectMatchesCLI(t *testing.T) {
 		}
 	}
 }
+
+// TestInjectJSONMatchesText  `inject --json` 与文本路径必须是**同一批** kept。
+//
+// 为什么要有这条（2026-12-06）：所有下游探针（自检、候选池上限实验）以前只能从渲染后的
+// 文本里正则抠短 id（`· 01a000a：`）—— 渲染格式一改就静默失效，而那种失效表现为
+// "探针报告 0 命中"，看不出是格式问题。这条用例把"两条路的身份必须一致"钉住。
+func TestInjectJSONMatchesText(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+
+	text, err := runCLI(t, "inject", "沙箱里跑构建脚本总失败", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("inject: %v\n%s", err, text)
+	}
+	out, err := runCLI(t, "inject", "沙箱里跑构建脚本总失败", "--db", dbPath, "--json")
+	if err != nil {
+		t.Fatalf("inject --json: %v\n%s", err, out)
+	}
+	var got injectJSON
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("JSON 解析失败: %v\n%s", err, out)
+	}
+	if got.Empty != (len(strings.TrimSpace(text)) == 0) {
+		t.Fatalf("empty 与文本路径不一致：empty=%v 文本=%q", got.Empty, text)
+	}
+	if got.Bytes != len(text) {
+		t.Fatalf("bytes 应是整块渲染后的字节数：%d vs %d", got.Bytes, len(text))
+	}
+	if got.Kept != len(got.Items) {
+		t.Fatalf("kept 应等于 items 条数：%d vs %d", got.Kept, len(got.Items))
+	}
+	// 文本里出现的每个短 id 都必须是 items 里的某个会话（笔记是 note:<id>，不在文本里带短 id）
+	for _, it := range got.Items {
+		if it.Source == "session" && it.SessionID != "" && !strings.Contains(text, it.SessionID[:8]) {
+			t.Fatalf("item 的会话 %s 没出现在文本里: %q", it.SessionID[:8], text)
+		}
+		if it.Source == "note" && it.NoteID == 0 {
+			t.Fatalf("笔记条目的 note_id 不该是 0: %+v", it)
+		}
+	}
+
+	// 空块：一条都没有时也要给出合法结构（调用方不必先判空）
+	emptyOut, err := runCLI(t, "inject", "zzq完全查不到的串zzq", "--db", dbPath, "--json")
+	if err != nil {
+		t.Fatalf("inject --json（空）: %v\n%s", err, emptyOut)
+	}
+	var e injectJSON
+	if err := json.Unmarshal([]byte(emptyOut), &e); err != nil {
+		t.Fatalf("空块 JSON 解析失败: %v\n%s", err, emptyOut)
+	}
+	if e.Items == nil {
+		t.Fatal("items 应是空数组而不是 null（脚本要能直接 .items[]）")
+	}
+	if e.Empty != (len(e.Items) == 0) {
+		t.Fatalf("empty 与 items 不一致: %+v", e)
+	}
+}

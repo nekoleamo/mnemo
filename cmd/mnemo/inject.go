@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -35,6 +36,7 @@ func injectCmd() *cobra.Command {
 		stdinJSON   string
 		exclFile    string
 		sessionID   string
+		asJSON      bool
 	)
 	c := &cobra.Command{
 		Use:   "inject [query]",
@@ -115,6 +117,11 @@ func injectCmd() *cobra.Command {
 				})
 			}
 			out := cmd.OutOrStdout()
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(injectJSONOf(r, q, len(rendered), budget))
+			}
 			fmt.Fprint(out, rendered)
 			return nil
 		},
@@ -130,6 +137,7 @@ func injectCmd() *cobra.Command {
 		"评测用：排除这些会话（一行一个 id；空 = 不排除。出题会话里原样写着评测问题，不排掉会顶掉真值）")
 	c.Flags().StringVar(&sessionID, "session", "",
 		"当前 harness 会话 id（pi 的 ctx.sessionManager.getSessionId()）—— 记账用，`mnemo feedback adopt` 靠它对上\"后来发生了什么\"")
+	c.Flags().BoolVar(&asJSON, "json", false, "输出结构化结果 `{empty,items,bytes,budget}`（脚本/探针用；文本路径不变）")
 	c.Flags().StringVar(&stdinJSON, "stdin-json", "",
 		"stdin 是 JSON 时从这个字段取查询（harness 钩子事件；如 Claude Code 的 prompt）")
 	return c
@@ -153,12 +161,13 @@ type injectOpts struct {
 	Exclude     []string
 }
 
-// injectResult 渲染结果。Kept/LatencyMS/Sids 只服务记账（feedback.jsonl），不参与渲染。
+// injectResult 渲染结果。Kept/LatencyMS/Sids/Items 只服务记账与 `--json`，不参与渲染。
 type injectResult struct {
 	Text      string
 	Kept      int
 	LatencyMS int
 	Sids      []string
+	Items     []injectItemJSON // `--json` 用：与 Kept 同一批（kept 命中，笔记在前）
 }
 
 // runInjectQuery `inject` 的整条主链：召回 → 注入门 → 笔记优先 → 渲染。
@@ -199,6 +208,7 @@ func runInjectQuery(ctx context.Context, db *store.DB, o injectOpts) (injectResu
 	out := injectResult{Kept: len(kept), LatencyMS: res.Stats.LatencyMS}
 	for _, h := range kept {
 		out.Sids = append(out.Sids, h.SessionID)
+		out.Items = append(out.Items, injectItemOf(h))
 	}
 	// 有会话卡就用卡的结论当摘要：事件切片常常是 `{"command":…` 这种
 	// 一屏乱码（readableInto 只是抢救），而卡是零模型算出来的"这个会话讲了什么"。
@@ -609,4 +619,68 @@ func jsonField(raw, field string) string {
 		}
 	}
 	return ""
+}
+
+// injectItemJSON 注入块里的一条来源（会话或笔记）。
+//
+// 为什么要有 `--json`（2026-12-06）：所有下游探针想要"注入了哪几个会话"，
+// 只能从渲染后的文本里**正则抠短 id**（`· 01a000a：`）—— 线上已经存在两套抠法
+// （`mnemo-inj-selfcheck.py` 与 `mnemo-inject-cand-probe.py`），渲染格式一改就静默失效。
+// 把身份直接给出来，探针不必再解析人看的格式。
+type injectItemJSON struct {
+	Source    string `json:"source"` // session | note
+	SessionID string `json:"session_id,omitempty"`
+	NoteID    int64  `json:"note_id,omitempty"`
+	Title     string `json:"title"`
+	Project   string `json:"project,omitempty"`
+}
+
+// injectJSON 注入结构化结果。
+//
+// `bytes` 是**整块渲染后的字节数**（含首行提示），不是配额：调用方要判断
+// "这块会不会挤掉别的东西"时看的是它和 budget 的差。
+type injectJSON struct {
+	Empty     bool             `json:"empty"`
+	Items     []injectItemJSON `json:"items"`
+	Bytes     int              `json:"bytes"`
+	Budget    int              `json:"budget"`
+	Kept      int              `json:"kept"`
+	LatencyMS int              `json:"latency_ms"`
+}
+
+// injectJSONOf 把 injectResult 摊成结构化输出（items 与文本路径**同一批** kept）。
+func injectItemOf(h retrieve.Hit) injectItemJSON {
+	it := injectItemJSON{Source: "session", SessionID: h.SessionID,
+		Title: oneLine(h.Title, 80), Project: oneLine(h.Project, 24)}
+	if isNote(h) {
+		it.Source = "note"
+		it.SessionID = ""
+		if id, ok := noteIDOf(h.SessionID); ok {
+			it.NoteID = id
+		}
+		it.Title = oneLine(h.Event.Text, 80) // 笔记的"标题"就是正文首段
+	}
+	return it
+}
+
+func injectJSONOf(r injectResult, _ string, nbytes, budget int) injectJSON {
+	out := injectJSON{Items: []injectItemJSON{}, Bytes: nbytes, Budget: budget,
+		Kept: r.Kept, LatencyMS: r.LatencyMS, Empty: r.Kept == 0 || nbytes == 0}
+	for _, it := range r.Items {
+		out.Items = append(out.Items, it)
+	}
+	return out
+}
+
+// noteIDOf 从 `note:<id>` 伪会话 id 里取笔记 id。
+func noteIDOf(pseudo string) (int64, bool) {
+	rest, ok := strings.CutPrefix(pseudo, "note:")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
 }
