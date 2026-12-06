@@ -11,6 +11,8 @@ func TestInjectKeys(t *testing.T) {
 		"- mnemo 后续路线判断 · mnemo · 01a00005：四个方向按价值排，先做注入采纳率",
 		"- 页通道默认开 · * · 01a000bd",
 		"  ⚠ 与 #188 结论相反（已声明，需人裁决）：另一条说法",
+		// 摘要是"裸短 id"的形态：只有 idLike 能拦住（下面那条断言靠它才活）。
+		"- 排查过程 · mnemo · ：01a00005",
 	}, "\n")
 	got := InjectKeys(rendered, 6)
 	if len(got) < 3 {
@@ -23,8 +25,11 @@ func TestInjectKeys(t *testing.T) {
 		if strings.Contains(k, "结论相反") {
 			t.Fatalf("不该把冲突提示行当内容: %v", got)
 		}
-		if strings.HasPrefix(strings.TrimSpace(k), "01a2") {
-			t.Fatalf("不该把短 id 当片段: %v", got)
+		// 否定断言用**代码自己的判据**（idLike）而不是写死一个前缀：
+		// 早期写的是 `HasPrefix(k, "01a2")`，夹具改成 `01a000xx` 后永远不可能命中 —— 死断言。
+		trimmed := strings.TrimSpace(k)
+		if idLike(trimmed) {
+			t.Fatalf("不该把 id 形状的东西当判别片段: %q（全部片段 %v）", trimmed, got)
 		}
 	}
 }
@@ -93,5 +98,43 @@ func TestAdoptStats(t *testing.T) {
 	}
 	if st2.Injects != 5 || st2.WithKeys != 3 {
 		t.Fatalf("老格式行应计入注入数但不进可判定分母: %+v", st2)
+	}
+}
+
+// TestAdoptStatsSkipsNotIndexed “会话没进索引”必须单列一档，不能算成 NoLater。
+//
+// 真库背景（2026-12-06）：近 14 天 37 次带会话注入里 27 次（73%）是 workflow 子会话 ——
+// transcript 落在 ~/.pi/agent/local/wf/sessions/，不是登记给索引器的源根。
+// 以前它们全被判 NoLater，D1 读起来就像“注入了没人用”，实际是“没索引”。
+func TestAdoptStatsSkipsNotIndexed(t *testing.T) {
+	db := openTest(t)
+	// adx：有 events（= 索引过）；wfx：只在 sessions 里（= 从没被索引）
+	mustSession(t, db, "adx")
+	mustSession(t, db, "wfx")
+	now := NowMS()
+	hourAgo := now - 3600_000
+	if _, err := db.InsertEvents([]EventRow{
+		{SessionID: "adx", TurnIdx: 1, TS: hourAgo + 1000, Role: "assistant", Kind: "turn",
+			Text: "沙箱构建脚本总失败的原因"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO inject_log(session_id, ts, hook, bytes, items_json) VALUES
+		('adx', ?1, 'session_start', 100, '{"sids":["adx"],"keys":["沙箱构建脚本总失败"]}'),
+		('wfx', ?2, 'session_start', 100, '{"sids":["wfx"],"keys":["workflow 子会话的一段摘要"]}')`,
+		hourAgo, hourAgo-5000); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.WithSession != 2 || st.NotIndexed != 1 {
+		t.Fatalf("未索引的会话应单列一档: %+v", st)
+	}
+	// 分母只算进了索引的：adx 一条
+	if st.WithKeys != 1 || st.NoLater != 0 || st.Adopted != 1 {
+		t.Fatalf("未索引的不许进分母也不许算 NoLater: %+v", st)
 	}
 }

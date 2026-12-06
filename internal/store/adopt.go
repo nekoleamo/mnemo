@@ -123,14 +123,18 @@ type AdoptRow struct {
 
 // AdoptStats 采纳率汇总。
 type AdoptStats struct {
-	Since       int64             `json:"since"`
-	Injects     int               `json:"injects"`      // 窗口内的注入次数
-	WithSession int               `json:"with_session"` // 其中带会话归属的（老记录没有）
-	WithKeys    int               `json:"with_keys"`    // 其中带判别片段的
-	NoLater     int               `json:"no_later"`     // 注入后该会话没有任何新 assistant 事件（结构上不可能被用）
-	Adopted     int               `json:"adopted"`
-	ByKind      map[string][2]int `json:"by_kind"` // 笔记/会话 → [采纳, 总数]
-	Rows        []AdoptRow        `json:"rows,omitempty"`
+	Since       int64 `json:"since"`
+	Injects     int   `json:"injects"`      // 窗口内的注入次数
+	WithSession int   `json:"with_session"` // 其中带会话归属的（老记录没有）
+	WithKeys    int   `json:"with_keys"`    // 其中带判别片段的
+	// NotIndexed 注入后该会话在 events 里根本不存在
+	// （wf 子会话就是这种：transcript 落在 ~/.pi/agent/local/wf/sessions/，
+	//  不是登记给索引器的源根）→ 结构上不可能判定，单列一档、不进分母。
+	NotIndexed int               `json:"not_indexed"`
+	NoLater    int               `json:"no_later"` // 注入后该会话没有任何新 assistant 事件（结构上不可能被用）
+	Adopted    int               `json:"adopted"`
+	ByKind     map[string][2]int `json:"by_kind"` // 笔记/会话 → [采纳, 总数]
+	Rows       []AdoptRow        `json:"rows,omitempty"`
 }
 
 // AdoptStatsOf 统计窗口内的注入采纳率。minAgeMS 用来跳过太快的新注入
@@ -175,6 +179,18 @@ func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int) (AdoptStats, error)
 			continue // 老记录没有会话归属，无法判定
 		}
 		st.WithSession++
+		// 索引覆盖检查：events 里连一条这个会话都没有 ⇒ 这个库从没索引过它。
+		// 2026-12-06 实测：近 14 天 37 次带会话注入里 **27 次（73%）** 是这种，
+		// 以前它们全被判成 NoLater，于是 D1 读起来像“注入了没人用”，其实是“没索引”。
+		var indexed bool
+		if err := d.R().QueryRow(`SELECT EXISTS(SELECT 1 FROM events
+			WHERE session_id = ?1 OR session_id LIKE ?1 || '-%')`, r.session).Scan(&indexed); err != nil {
+			return st, err
+		}
+		if !indexed {
+			st.NotIndexed++
+			continue
+		}
 		if len(r.keys) == 0 {
 			continue
 		}

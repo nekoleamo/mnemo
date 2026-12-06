@@ -166,11 +166,11 @@ mnemo model ls                                                         # 现在�
 | curl（macOS / Linux） | `curl -fsSL https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh \| sh` | 🚧 仓库公开后可用（现为 private，匿名下载 404） |
 | iwr（Windows） | `iwr -useb https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.ps1 \| iex` | 🚧 仓库公开后可用（同上） |
 | Homebrew / Scoop | `brew install nekoleamo/tap/mnemo` · `scoop install mnemo` | 🚧 渠道准备中 |
-| 手动（离线） | 下 `mnemo_<版本>_<os>_<arch>.tar.gz`，`shasum -a 256 -c SHA256SUMS` 后取里面的二进制 | ✅ 可用 |
+| 手动（离线） | 下 `mnemo_<版本>_<os>_<arch>.tar.gz`，`shasum -a 256 -c SHA256SUMS` 后取里面的二进制 | 🚧 仓库公开后可用（产物也在 Releases，private 期间匿名下载同样 404） |
 | 源码 | `go build -trimpath -tags nofips -ldflags="-s -w" -o ./bin/mnemo ./cmd/mnemo` | ✅ 可用 |
 
 两个脚本干的是同一件事：认平台 → 下产物 → **校验 SHA256** → 装进 PATH（装不进 `/usr/local/bin` 就装到 `~/.local/bin`）。
-可选 `--version vX.Y.Z` / `--prefix <目录>` / `--repo <a:b>`；镜像地址用 `MNEMO_BASE` 覆盖。
+可选 `--version vX.Y.Z` / `--prefix <目录>` / `--repo <a/b>`；镜像地址用 `MNEMO_BASE` 覆盖。
 
 ```bash
 mnemo setup      # 探测 harness → 登记源 → 首索引 → 写 MCP 配置 → 体检（幂等）
