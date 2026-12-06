@@ -116,6 +116,47 @@ func TestEnsureUnionAttr(t *testing.T) {
 	}
 }
 
+// TestRepoNoteScrub 仓库记忆里的痕迹必须能被体检出来、且被换成占位符。
+//
+// 为什么要有这条：`.mnemo/memory.jsonl` **随仓库提交**，而 2026-12-06 实测里面有 2 个真会话 id；
+// 转公开预检因为白名单漏了 `.jsonl` 根本没看到它们。产品侧只能在写入/体检时把这类形态拦下来。
+func TestRepoNoteScrub(t *testing.T) {
+	dirty := "会话 01a000i 与 01a000j 记下了；原话存在 /Users/someone/x.py 里"
+	got, kinds := ScrubRepoText(dirty, nil)
+	if strings.Contains(got, "01a000i") || strings.Contains(got, "01a000j") {
+		t.Fatalf("会话 id 没被清掉: %s", got)
+	}
+	if strings.Contains(got, "someone") {
+		t.Fatalf("家目录用户名没被清掉: %s", got)
+	}
+	if !strings.Contains(got, "/x.py") {
+		t.Fatalf("路径尾巴要保留语义: %s", got)
+	}
+	if len(kinds) != 2 { // 会话 id + 家目录
+		t.Fatalf("应报两类痕迹，得到 %v", kinds)
+	}
+
+	// 白名单假值不动（夹具族 01a000xx），否则单测自己一跑就把夹具改了
+	safe := "夹具会话 01a00005 与 01a000bd"
+	if out, kinds := ScrubRepoText(safe, nil); out != safe || len(kinds) != 0 {
+		t.Fatalf("假值被改/被报：%q %v", out, kinds)
+	}
+
+	// 自定义替换：个人约定不进产品，靠 --replace 兜
+	if out, _ := ScrubRepoText("见 ~/私人目录/a.md", [][2]string{{"~/私人目录/", "<计划目录>/"}}); out != "见 <计划目录>/a.md" {
+		t.Fatalf("自定义替换没生效: %q", out)
+	}
+
+	// 体检与替换必须一致：能报出来的必须能被换掉
+	h := RepoNoteHygiene(dirty)
+	if h["会话 id"] != 2 || h["家目录"] != 1 {
+		t.Fatalf("体检计数不对: %v", h)
+	}
+	if len(RepoNoteHygiene(safe)) != 0 {
+		t.Fatalf("干净的正文不该报: %v", RepoNoteHygiene(safe))
+	}
+}
+
 // parseRepoNote 测试用的宽松解析（不导出 —— 生产路径走 ReadRepoNotes）。
 func parseRepoNote(line string) (RepoNote, error) {
 	var n RepoNote

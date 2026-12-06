@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -29,7 +30,7 @@ func noteRepoCmd() *cobra.Command {
 写文件时顺带确保 .gitattributes 里有 ` + store.RepoDirName + `/` + store.RepoMemoryFile + ` merge=union ——
 两个分支各自追加结论后合并才不会冲突（union 让两边都留下）。`,
 	}
-	c.AddCommand(noteRepoStatusCmd(), noteRepoImportCmd())
+	c.AddCommand(noteRepoStatusCmd(), noteRepoImportCmd(), noteRepoScrubCmd())
 	return c
 }
 
@@ -61,6 +62,22 @@ func noteRepoStatusCmd() *cobra.Command {
 			fmt.Fprintf(out, "库里已有：%d 条 · 待导入：%d 条\n", len(notes)-missing, missing)
 			if missing > 0 {
 				fmt.Fprintf(out, "导入：mnemo note repo import（先看：--dry）\n")
+			}
+			// 卫生体检：这个文件会随仓库提交，痕迹得在写的时候就看得见。
+			total := 0
+			for _, n := range notes {
+				total += countHygiene(store.RepoNoteHygiene(n.Text))
+			}
+			if total > 0 {
+				fmt.Fprintf(out, "\n⚠ 卫生：%d 条里有 %d 处不该跟着仓库走的痕迹\n", len(notes), total)
+				for _, n := range notes {
+					h := store.RepoNoteHygiene(n.Text)
+					if len(h) == 0 {
+						continue
+					}
+					fmt.Fprintf(out, "  #%s %s — %s\n", n.Hash[:8], n.Kind, hygieneText(h))
+				}
+				fmt.Fprintf(out, "清掉：mnemo note repo scrub（先看：--dry）\n")
 			}
 			return nil
 		},
@@ -121,6 +138,114 @@ func noteRepoImportCmd() *cobra.Command {
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().BoolVar(&dry, "dry", false, "只打印会导入什么")
 	return c
+}
+
+func noteRepoScrubCmd() *cobra.Command {
+	var (
+		dry      bool
+		replaces []string
+	)
+	c := &cobra.Command{
+		Use:   "scrub",
+		Short: "清掉仓库记忆里不该跟着仓库走的痕迹（会话 id / 家目录 / 自定义）",
+		Long: `仓库记忆会**随仓库提交**，而它每次写入都会重写一遍，所以清一次不算完。
+
+内置两类（所有用户都成立）：会话 id → ` + "`<会话>`" + `　家目录 → ` + "`<家目录>`" + `
+
+个人约定（私有目录名之类）不进产品，用 ` + "`--replace a=>b`" + ` 兜：
+
+  mnemo note repo scrub --dry                              # 看会改哪几条
+  mnemo note repo scrub --dry --replace "私目录=>"         # 先看替换效果
+  mnemo note repo scrub --replace "私目录=>"               # 真改（重算 hash + 重排序）`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			extra, err := parseRepoReplaces(replaces)
+			if err != nil {
+				return err
+			}
+			wd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			root := store.RepoRoot(wd)
+			if root == "" {
+				return fmt.Errorf("当前目录不在 git 仓库里（%s 向上找不到 .git）", wd)
+			}
+			path := store.RepoMemoryPath(root)
+			notes, err := store.ReadRepoNotes(path)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			changed := 0
+			for i := range notes {
+				newText, kinds := store.ScrubRepoText(notes[i].Text, extra)
+				if newText == notes[i].Text {
+					continue
+				}
+				changed++
+				fmt.Fprintf(out, "#%s %s — %s\n", notes[i].Hash[:8], notes[i].Kind, strings.Join(kinds, "、"))
+				if dry {
+					fmt.Fprintf(out, "  旧：%s\n  新：%s\n", oneLineText(notes[i].Text, 110), oneLineText(newText, 110))
+					continue
+				}
+				notes[i].Text = newText
+				notes[i].Hash = "" // 正文变了：hash 由 WriteRepoNotes 重算并重排序
+			}
+			if changed == 0 {
+				fmt.Fprintf(out, "干净：%d 条仓库记忆里没有会话 id / 家目录（自定义替换也没命中）\n", len(notes))
+				return nil
+			}
+			if dry {
+				fmt.Fprintf(out, "（dry）会改 %d 条 · 真改去掉 --dry\n", changed)
+				return nil
+			}
+			if err := store.WriteRepoNotes(path, notes); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "改了 %d 条（%s）—— 下一步：git diff 看一眼再提交\n", changed, path)
+			return nil
+		},
+	}
+	c.Flags().BoolVar(&dry, "dry", false, "只看会改哪几条、改成什么")
+	c.Flags().StringArrayVar(&replaces, "replace", nil, "额外替换 `from=>to`（可重复；个人约定走这个）")
+	return c
+}
+
+// parseRepoReplaces 把 `from=>to` 形式的参数拆成对（to 可为空 = 删掉）。
+func parseRepoReplaces(items []string) ([][2]string, error) {
+	out := make([][2]string, 0, len(items))
+	for _, it := range items {
+		from, to, ok := strings.Cut(it, "=>")
+		if !ok || from == "" {
+			return nil, fmt.Errorf("--replace 要写成 `from=>to`（to 可为空），收到 %q", it)
+		}
+		out = append(out, [2]string{from, to})
+	}
+	return out, nil
+}
+
+// countHygiene 合计各类痕迹的命中数。
+func countHygiene(h map[string]int) int {
+	n := 0
+	for _, v := range h {
+		n += v
+	}
+	return n
+}
+
+// hygieneText 把体检结果写成一行（`会话 id ×2、家目录 ×1`）。
+func hygieneText(h map[string]int) string {
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s ×%d", k, h[k]))
+	}
+	return strings.Join(parts, "、")
 }
 
 // loadRepoMemory 找仓库根 + 读文件 + 打开库（三条命令共用的前置）。

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -208,3 +209,70 @@ func EnsureUnionAttr(repoRoot string) (bool, error) {
 
 // RepoNoteMax 仓库记忆文件的软上限（超过说明该按项目拆或清理了）。
 const RepoNoteMax = 2000
+
+// ---- 仓库记忆的卫生（零模型、正则）----
+//
+// 为什么这件事必须在产品里做：`.mnemo/memory.jsonl` 是**随仓库提交**的文件，
+// 而它每次 `note repo` 写入都会重写一遍 —— 只在发布前手动清一次，下次写又会长回来。
+// 2026-12-06 实测：43 条里有 2 个真实会话 id、1 处家目录以外的私有路径、1 处裸用户名，
+// 而转公开预检因为扩展名白名单漏了 `.jsonl` 一路绿灯（详情见 scripts/precheck-public.py 头注释）。
+//
+// 只管**所有用户都成立**的形态（会话 id / 家目录）；「私有计划目录」这类个人约定由
+// precheck 的第 3 类负责，不进产品。剩下的用 `--replace a=>b` 兜。
+var (
+	repoSessionIDRx = regexp.MustCompile(`\b01a[0-9a-f]{5}\b`)
+	// 家目录：Unix 两处 + Windows 盘符。只吃掉用户段，后面的路径保留语义。
+	repoHomeRx = regexp.MustCompile(`(?:/Users|/home)/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[^\\\s"']+`)
+)
+
+// repoSessionIDAllowPrefix 仓库自己的假值族（夹具用 `01a000xx`）。
+const repoSessionIDAllowPrefix = "01a000"
+
+// ScrubRepoText 把一条仓库记忆里的痕迹换成占位符，返回新正文与命中的种类。
+//
+// extra 是 `(from, to)` 对：个人约定（私有目录名之类）从这里进，不写死在产品里。
+func ScrubRepoText(text string, extra [][2]string) (string, []string) {
+	out := text
+	var kinds []string
+	add := func(k string) {
+		for _, v := range kinds {
+			if v == k {
+				return
+			}
+		}
+		kinds = append(kinds, k)
+	}
+	out = repoSessionIDRx.ReplaceAllStringFunc(out, func(s string) string {
+		if strings.HasPrefix(s, repoSessionIDAllowPrefix) {
+			return s // 白名单假值不动
+		}
+		add("会话 id")
+		return "<会话>"
+	})
+	out = repoHomeRx.ReplaceAllStringFunc(out, func(string) string {
+		add("家目录")
+		return "<家目录>"
+	})
+	for _, kv := range extra {
+		if kv[0] == "" || !strings.Contains(out, kv[0]) {
+			continue
+		}
+		out = strings.ReplaceAll(out, kv[0], kv[1])
+		add("自定义:" + kv[0])
+	}
+	return out, kinds
+}
+
+// RepoNoteHygiene 体检一条正文，返回各类痕迹的命中次数（空 = 干净）。
+func RepoNoteHygiene(text string) map[string]int {
+	hits := map[string]int{}
+	for _, m := range repoSessionIDRx.FindAllString(text, -1) {
+		if !strings.HasPrefix(m, repoSessionIDAllowPrefix) {
+			hits["会话 id"]++
+		}
+	}
+	if n := len(repoHomeRx.FindAllString(text, -1)); n > 0 {
+		hits["家目录"] += n
+	}
+	return hits
+}

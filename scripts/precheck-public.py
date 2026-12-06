@@ -20,6 +20,7 @@
   python3 scripts/precheck-public.py --json          # 机器读
   python3 scripts/precheck-public.py --history       # 另加历史扫描（慢：全历史 blob + git grep）
   python3 scripts/precheck-public.py --offline       # 跳过第 7 类（没网时）
+  python3 scripts/precheck-public.py --selftest      # 自检：喂夹具，断言规则真的会报（不用 git 库）
 
 退出码：0 = 无 ❌；1 = 有 ❌（⚠ 不影响退出码，但请读一眼）。
 """
@@ -90,6 +91,34 @@ REQUIRED_IGNORES = [
 
 GOLDEN_ALLOW = {"README.md", "eval-sets.txt", "verify_golden.py"}
 
+# 内容扫描的扩展名白名单 —— **只有一处**。
+#
+# 2026-12-06：以前第 3/4/5 类各写一份，三份**全都漏了 `.jsonl`**；而仓库内记忆正是
+# `.mnemo/memory.jsonl`（产品特性，必须跟代码一起提交）。于是真实会话 id、裸用户名、
+# 私有 Plan 路径一路绿灯，转公开的门禁打出"七类全过"。教训：白名单写多份 = 必然漂移，
+# 新类型只加这里。
+SCAN_EXTS = (
+    ".md", ".go", ".sh", ".py", ".yml", ".yaml", ".json", ".jsonl", ".txt", ".ps1",
+    ".mod", ".sum", ".sql", ".ts", ".js", ".html", ".tmpl", ".conf", ".ini", ".toml",
+)
+
+# 按**文件名**扫（后缀白名单挡不住这些：`.env.local` 的后缀是 `.local`）。
+SCAN_NAME_RX = re.compile(
+    r"(^|/)(\.env(\..+)?|secrets?\.(yaml|yml|json|txt)|credentials\.(yaml|yml|json))$")
+
+
+def scannable(path):
+    """这个文件要不要做内容扫描（扩展名白名单 或 敏感文件名）。"""
+    return path.endswith(SCAN_EXTS) or bool(SCAN_NAME_RX.search(path))
+
+
+# 跟踪文件卫生：不该入库的文件形态。`.env` 的变体（`.env.local`）以前因为正则要求
+# 匹配到行尾而漏掉，`.jsonl` 侧同理（只特判了 feedback.jsonl）。
+TRACKED_BAD_RX = re.compile(
+    r"(\.db|-wal|-shm|\.env(\..+)?$|auth\.json|(secrets?|credentials)\.(ya?ml|json|txt)$|\.pem$|\.key$)")
+# 例外：这两个 .jsonl 是**产品格式**，就该跟着代码走 —— 但它们的内容必须被第 3/4/5 类扫到。
+TRACKED_ALLOW = {"feedback.jsonl", ".mnemo/memory.jsonl"}
+
 # 本脚本自己必然包含上面那些模式（规则要写出来），扫它只会自指 → 跳过自身。
 
 
@@ -142,8 +171,7 @@ class Report:
 
 
 def check_tracked(files, rep):
-    bad = [f for f in files if re.search(r"(\.db|-wal|-shm|\.env|auth\.json|secrets?\.(env|json)|\.pem|\.key)$", f)
-           or f == "feedback.jsonl"]
+    bad = [f for f in files if f not in TRACKED_ALLOW and TRACKED_BAD_RX.search(f)]
     rep.add("1. 跟踪文件卫生", BAD if bad else OK,
             f"库里/日志/密钥类文件被跟踪：{bad}" if bad else f"{len(files)} 个跟踪文件，无库/日志/密钥文件")
 
@@ -166,7 +194,7 @@ def check_personal(files, rep):
     files = [f for f in files if f not in SELF_SKIP]
     hits = []
     for f in files:
-        if not f.endswith((".md", ".go", ".sh", ".py", ".yml", ".yaml", ".json", ".txt", ".ps1")):
+        if not scannable(f):
             continue
         t = read_text(f)
         if not t:
@@ -181,7 +209,7 @@ def check_personal(files, rep):
 
     names = []
     for f in files:
-        if f in IDENT_ALLOW or not f.endswith((".md", ".go", ".sh", ".py", ".txt", ".yml", ".yaml")):
+        if f in IDENT_ALLOW or not scannable(f):
             continue
         t = read_text(f)
         for label, rx in PRODUCT_NAMES:
@@ -195,7 +223,7 @@ def check_personal(files, rep):
     # 裸 nekoleamo：模块路径与依赖清单放行，其余出现都要问一句
     bare = []
     for f in files:
-        if f in IDENT_ALLOW or not f.endswith((".md", ".go", ".sh", ".py", ".yml", ".yaml", ".txt", ".ps1")):
+        if f in IDENT_ALLOW or not scannable(f):
             continue
         t = read_text(f)
         for m in re.finditer(r"nekoleamo", t):
@@ -209,16 +237,24 @@ def check_personal(files, rep):
             else "除模块路径外无 `nekoleamo`")
 
 
+def real_session_ids(text):
+    """文本里的**真**会话 id 前缀（白名单与本仓库假值族已排除）。
+
+    规则只写在这一处：规则本体与自检共用，否则“假值放过”这条永远测不到。
+    """
+    return {m.group(0) for m in SESSION_ID.finditer(text)
+            if not m.group(0).startswith(SESSION_ID_ALLOW_PREFIX)
+            and m.group(0) not in SESSION_ID_ALLOW_EXACT}
+
+
 def check_session_ids(files, rep):
     files = [f for f in files if f not in SELF_SKIP]
     hits = []
     for f in files:
-        if not f.endswith((".md", ".go", ".sh", ".py", ".yml", ".yaml", ".json", ".txt")):
+        if not scannable(f):
             continue
         t = read_text(f)
-        ids = {m.group(0) for m in SESSION_ID.finditer(t)
-               if not m.group(0).startswith(SESSION_ID_ALLOW_PREFIX)
-               and m.group(0) not in SESSION_ID_ALLOW_EXACT}
+        ids = real_session_ids(t)
         if ids:
             hits.append(f"{f}:{','.join(sorted(ids)[:3])}")
     rep.add("4. 真实会话 id 前缀", BAD if hits else OK,
@@ -229,7 +265,7 @@ def check_secrets(files, rep):
     files = [f for f in files if f not in SELF_SKIP]
     bad, fixtures = [], []
     for f in files:
-        if not f.endswith((".md", ".go", ".sh", ".py", ".yml", ".yaml", ".json", ".txt", ".ps1", ".mod", ".sum")):
+        if not scannable(f):
             continue
         t = read_text(f)
         if not t:
@@ -369,12 +405,72 @@ def check_history(rep):
             (keys.splitlines()[0][:120] if keys else "全历史无密钥形态命中"))
 
 
+def selftest():
+    """喂夹具，断言"每一条规则真的会报"。不用 git 库，不读工作树。
+
+    为什么必须自检：白名单漏 `.jsonl` 那个 bug 的表现是**全绿**，肉眼永远看不出来；
+    只测"干净的不报"等于没测。所以每条规则都配一条"造脏 → 必报"。
+    """
+    bad = []
+
+    def want(name, cond):
+        if not cond:
+            bad.append(name)
+        print(f"{ICON[OK] if cond else ICON[BAD]} {name}")
+
+    # 1. 白名单本身：新类型必须落在 SCAN_EXTS 里，且按文件名也要能识别
+    want("SCAN_EXTS 包含 .jsonl / .sql / .ts / .html",
+         all(e in SCAN_EXTS for e in (".jsonl", ".sql", ".ts", ".html")))
+    want("scannable() 认仓库内记忆 .mnemo/memory.jsonl", scannable(".mnemo/memory.jsonl"))
+    want("scannable() 认 .env 变体", scannable("config/.env.local") and scannable(".env"))
+    want("scannable() 认 secrets/credentials 的 yaml/json",
+         scannable("deploy/secrets.yaml") and scannable("svc/credentials.json"))
+
+    # 2. 跟踪环境卫生：不该入库的四种形态要拦，两个产品格式要放过
+    for f in ("x.db", "x.db-wal", "a/.env.production", "s/secrets.yaml", "s/credentials.json", "k/priv.pem"):
+        want(f"TRACKED_BAD_RX 拦 {f}", bool(TRACKED_BAD_RX.search(f)))
+    for f in sorted(TRACKED_ALLOW):
+        want(f"TRACKED_ALLOW 放过 {f}", not TRACKED_BAD_RX.search(f))
+
+    # 3. 三类内容规则各自的“造脏 → 必报”
+    dirty = {
+        "会话 id": ("prefix 01a000j and 01a000i",
+                  lambda t: bool(SESSION_ID.search(t))),
+        "私有路径": ("see " + "/Users/" + "nekoleamo" + "/x and Documents/notes/22-a/b.md",
+                  lambda t: any(rx.search(t) for _, rx in PRIVATE_MARKERS)),
+        "密钥形态": ("sk-abcdefghijklmnopqrstuvwxyz0123 AKIAABCDEFGHIJKLMNOP "
+                  "ghp_abcdefghijklmnopqrstuvwxyz",
+                  lambda t: all(rx.search(t) for _, rx in SECRET_PATTERNS[:3])),
+    }
+    for name, (text, fn) in dirty.items():
+        want(f"{name}：造脏能报", fn(text))
+    want("真会话 id 能取出来", real_session_ids("prefix 01a000j and 01a000i") == {"01a000j", "01a000i"})
+    want("假会话 id 族 01a000xx 不报", not real_session_ids("01a00005 01a000bd"))
+
+    # 4. 白名单只能有一处：各检查里不允许再手写扩展名元组（漏一个就是一次假绿）
+    src = read_text(__file__)
+    needle = ".ends" + "with(("  # 拆开写，不然这条断言自己会被搜到
+    stray = [ln.strip() for ln in src.splitlines() if needle in ln and ".md" in ln]
+    want("没有第二份扩展名白名单（应只用 scannable()）", not stray)
+
+    print()
+    if bad:
+        print(f"结论：**自检失败** {len(bad)} 项 —— {bad}")
+        return 1
+    print("结论：自检全过（每个规则都有一条“造脏必报”的回归）")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="mnemo 转公开预检（只读，不改仓库）")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     ap.add_argument("--history", action="store_true", help="另跑历史扫描（慢）")
     ap.add_argument("--offline", action="store_true", help="跳过网络检查")
+    ap.add_argument("--selftest", action="store_true", help="自检各条规则（不用 git 库，可离线）")
     args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
 
     if not os.path.isdir(".git"):
         print("请从仓库根目录运行（找不到 .git）", file=sys.stderr)
