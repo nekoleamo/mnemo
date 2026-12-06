@@ -66,7 +66,9 @@ PRIVATE_MARKERS = [
 ]
 
 # ⚠️ 类：私有产品名。它们只以"词表/夹具"形式出现（`fooproj` 与 `foo-proj` 归一化用例），
-# 没带路径与会话 id —— 泄漏面是一个名字，是否改由人拍板，所以不判 ❌。
+# 没带路径与会话 id —— 泄漏面只是一个名字。
+# **2026-12-06 决定：保留**（改它们要同步改断言变体，收益只是"少一个产品名"）。
+# 所以这一项只报 INFO 提醒，不参与"能不能公开"的判断。
 PRODUCT_NAMES = [("私有产品名", re.compile(r"\b(?:fooproj|foo-proj|foo_proj|acme|myapp)\b"))]
 
 SESSION_ID = re.compile(r"\b01a[0-9a-f]{5}\b")
@@ -74,6 +76,9 @@ SESSION_ID = re.compile(r"\b01a[0-9a-f]{5}\b")
 SESSION_ID_ALLOW_PREFIX = "01a000"
 # 显式假值（`01abcdef-0000-…` 这类占位串，肉眼可辨）
 SESSION_ID_ALLOW_EXACT = {"01abcdef"}
+
+# 本脚本自己必然包含上面那些模式（规则得写出来），扫它只会自指。
+SELF_SKIP = {"scripts/precheck-public.py"}
 
 REQUIRED_IGNORES = [
     "bench/golden/*.jsonl",
@@ -84,6 +89,8 @@ REQUIRED_IGNORES = [
 ]
 
 GOLDEN_ALLOW = {"README.md", "eval-sets.txt", "verify_golden.py"}
+
+# 本脚本自己必然包含上面那些模式（规则要写出来），扫它只会自指 → 跳过自身。
 
 
 def git(*args):
@@ -156,6 +163,7 @@ def check_gitignore(files, rep):
 
 
 def check_personal(files, rep):
+    files = [f for f in files if f not in SELF_SKIP]
     hits = []
     for f in files:
         if not f.endswith((".md", ".go", ".sh", ".py", ".yml", ".yaml", ".json", ".txt", ".ps1")):
@@ -181,7 +189,7 @@ def check_personal(files, rep):
             if n:
                 names.append(f"{f}（{label} ×{n}）")
     if names:
-        rep.add("3d. 私有产品名", WARN,
+        rep.add("3d. 私有产品名（已决定保留）", INFO,
                 f"{len(names)} 个文件里只作词表/夹具出现（无路径/无 id）—— 改不改由人定：" + "、".join(names[:5]))
 
     # 裸 nekoleamo：模块路径与依赖清单放行，其余出现都要问一句
@@ -202,6 +210,7 @@ def check_personal(files, rep):
 
 
 def check_session_ids(files, rep):
+    files = [f for f in files if f not in SELF_SKIP]
     hits = []
     for f in files:
         if not f.endswith((".md", ".go", ".sh", ".py", ".yml", ".yaml", ".json", ".txt")):
@@ -217,6 +226,7 @@ def check_session_ids(files, rep):
 
 
 def check_secrets(files, rep):
+    files = [f for f in files if f not in SELF_SKIP]
     bad, fixtures = [], []
     for f in files:
         if not f.endswith((".md", ".go", ".sh", ".py", ".yml", ".yaml", ".json", ".txt", ".ps1", ".mod", ".sum")):
