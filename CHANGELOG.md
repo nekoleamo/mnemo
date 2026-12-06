@@ -56,7 +56,7 @@
 
 ### 用例
 
-`779 → 800+`（新增 `TestAdoptStatsSkipsNotIndexed`、`TestRepoNoteScrub`、
+**787 passed**（顶层 `--- PASS` 行数；新增 4 条：`TestAdoptStatsSkipsNotIndexed`、`TestRepoNoteScrub`、
 `TestFeedbackGapsShapeAndEntrance`、`TestFeedbackGapsReplayDistinguishesGate`；
 `TestInjectKeys` 的否定断言改成活断言）。`go test ./...` 全绿，`gofmt` / `go vet` 干净。
 
