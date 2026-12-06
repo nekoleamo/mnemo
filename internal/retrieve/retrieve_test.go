@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -997,7 +998,7 @@ func TestCoverageRerank(t *testing.T) {
 	// x2 分更高但在前（覆盖只 1/4）；x1 覆盖 3/4 → 重排后 x1 应在前
 	q := "Which sandbox build script did I hit?"
 	hits := []Hit{{SessionID: "x2", Score: 0.020, Weak: true}, {SessionID: "x1", Score: 0.019, Weak: true}}
-	out, err := r.coverageRerank(context.Background(), q, store.Normalize(q), hits)
+	out, err := r.coverageRerank(context.Background(), q, store.Normalize(q), hits, newQueryState())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1007,7 +1008,7 @@ func TestCoverageRerank(t *testing.T) {
 	// 2026-12-05 起判据换了：不再看"是不是 weak"，而看**第一名自己的覆盖率**（`TOP1_MAX_COV=0.5`）。
 	// 这里 x2 覆盖 1/4 < 0.5 → 仍然重排（这正是 LoCoMo 五类 @1 从 323→501 的那条路）。
 	hits[0].Weak = false
-	out, err = r.coverageRerank(context.Background(), q, store.Normalize(q), hits)
+	out, err = r.coverageRerank(context.Background(), q, store.Normalize(q), hits, newQueryState())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1016,7 +1017,7 @@ func TestCoverageRerank(t *testing.T) {
 	}
 	// 第一名覆盖够高（x1 覆盖 3/4 ≥ 0.5）→ 不动：这是 en-80 不被误伤的那条闸。
 	strong := []Hit{{SessionID: "x1", Score: 0.020}, {SessionID: "x2", Score: 0.019}}
-	out, err = r.coverageRerank(context.Background(), q, store.Normalize(q), strong)
+	out, err = r.coverageRerank(context.Background(), q, store.Normalize(q), strong, newQueryState())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1025,7 +1026,7 @@ func TestCoverageRerank(t *testing.T) {
 	}
 	// 不带问号 → 不动（本机英文关键词集就靠这条不被误伤）
 	hits[0].Weak = true
-	out, err = r.coverageRerank(context.Background(), "which sandbox build script", store.Normalize("which sandbox build script"), hits)
+	out, err = r.coverageRerank(context.Background(), "which sandbox build script", store.Normalize("which sandbox build script"), hits, newQueryState())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1061,13 +1062,14 @@ func TestCoverageRerankNoLeakAcrossQueries(t *testing.T) {
 	r := New(db)
 	q1 := "Which sandbox build script did I hit?"
 	h1 := []Hit{{SessionID: "a1", Score: 0.02}, {SessionID: "b1", Score: 0.01}}
-	if _, err := r.coverageRerank(context.Background(), q1, store.Normalize(q1), h1); err != nil {
+	if _, err := r.coverageRerank(context.Background(), q1, store.Normalize(q1), h1, newQueryState()); err != nil {
 		t.Fatal(err)
 	}
 	// 同一进程紧接着问第二句：a1 在问句一里的覆盖率（4/4）绝不能被当成问句二的覆盖率。
 	q2 := "How did the postgres replica lag get fixed?"
 	h2 := []Hit{{SessionID: "b1", Score: 0.02}, {SessionID: "b2", Score: 0.01}, {SessionID: "a1", Score: 0.005}}
-	out, err := r.coverageRerank(context.Background(), q2, store.Normalize(q2), h2)
+	qs2 := newQueryState()
+	out, err := r.coverageRerank(context.Background(), q2, store.Normalize(q2), h2, qs2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1075,9 +1077,25 @@ func TestCoverageRerankNoLeakAcrossQueries(t *testing.T) {
 		t.Fatalf("问句二该按它自己的覆盖重排（b2 最贴题），实际第 1 名是 %s —— 覆盖率串味了: %+v",
 			out[0].SessionID, out)
 	}
-	if cov := r.evCovMax["a1"]; cov != 0 {
+	if cov := qs2.covMax("a1"); cov != 0 {
 		t.Fatalf("a1 在问句二里一个词都没命中，覆盖率应为 0，实际 %v", cov)
 	}
+}
+
+// atomicEmbedder 并发用例专用：stubEmbedder 的 `calls++` 不是原子操作，
+// 拿它跑并发会让 -race 报"测试桩自己有 race"，掩盖真正要查的生产代码。
+type atomicEmbedder struct {
+	n   atomic.Int64
+	vec []float32
+}
+
+func (e *atomicEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	e.n.Add(1)
+	out := make([][]float32, len(texts))
+	for i := range out {
+		out[i] = e.vec
+	}
+	return out, nil
 }
 
 // TestSynthEligibleMixed 语言闸认"中英混排短问句"，但不认随机串（2026-12-01）。
@@ -1127,13 +1145,14 @@ func (e *stepEmbedder) Embed(_ context.Context, texts []string) ([][]float32, er
 	return out, nil
 }
 
-// TestVecSimsNoCrossQueryBleed 向量余弦要逐查询清零：Recaller 在 MCP 进程里是长命的，
-// `if s.Score > r.vecSims[id]` 只写不清零就会把**上一句**的余弦留到这一句，
-// 让 fillConfidence 算出偏高的 Confidence（与 2026-12-05 修掉的 evCovMax 是同一个 bug 形状）。
+// TestQueryStateIsPerQuery 向量余弦与覆盖率都是"这一次查询"的口径：两次召回各自拿一份
+// 状态，第二句绝不继承第一句的数。
 //
-// 断言直接看字段而不是 Confidence：Confidence 还会被词法覆盖顶上来（取两路最大值），
-// 那样第二句"看起来正常"也可能是因为词法那一路，掩盖了向量那一路的串味。
-func TestVecSimsNoCrossQueryBleed(t *testing.T) {
+// 为什么（2026-12-05/06 两次踩到同一个形状）：这两个 map 原来挂在 Recaller 上只写不清零，
+// 而 Recaller 在 MCP 里长命**且被并发复用** —— 轻则 Confidence 偏高（跨查询串味），
+// 重则 `fatal error: concurrent map writes` 直接崩进程（v0.5.0 的 CI 上抓到）。
+// 现在它们随查询走（qstate.go），这条用例守的是"每查询一份"这个契约本身。
+func TestQueryStateIsPerQuery(t *testing.T) {
 	db := newDB(t)
 	seedVectors(t, db) // s2 → [1,0]，s3 → [0,1]
 	t.Setenv("MNEMO_EMBED_MODEL", "test-model")
@@ -1145,23 +1164,63 @@ func TestVecSimsNoCrossQueryBleed(t *testing.T) {
 	emb := &stepEmbedder{vecs: [][]float32{{1, 0}, {0.6, 0.8}}}
 	r := New(db)
 	r.SetEmbedder(emb)
-	q := "上次那个构建脚本是怎么在沙箱里跑起来的"
+	q := "上次那个构造脚本是怎么在沙箱里跑起来的"
 	opt := Options{Limit: 8, Snippet: 80, Mode: "recall"}
-	if _, _, err := r.Recall(context.Background(), q, opt); err != nil {
+
+	qs1 := newQueryState()
+	if _, _, err := r.recall(context.Background(), q, opt, qs1); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.vecSims["s2"]; got < 0.99 {
+	if got := qs1.vecSim("s2"); got < 0.99 {
 		t.Fatalf("第一句的余弦应记成 1.0，实际 %.3f（向量路没跑？）", got)
 	}
 
-	// 第二句：s2 的余弦降到 0.6，不许继承上一句的 1.0
-	if _, _, err := r.Recall(context.Background(), q, opt); err != nil {
+	qs2 := newQueryState()
+	if _, _, err := r.recall(context.Background(), q, opt, qs2); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.vecSims["s2"]; got > 0.61 {
+	if got := qs2.vecSim("s2"); got > 0.61 {
 		t.Fatalf("第二句继承了上一句的余弦：%.3f（应 ≈0.6）", got)
 	}
-	if got := r.vecSims["s3"]; got < 0.79 {
+	if got := qs2.vecSim("s3"); got < 0.79 {
 		t.Fatalf("第二句该看到 s3 的 0.8，实际 %.3f", got)
 	}
+}
+
+// TestRecallConcurrentSameRecaller 同一个 Recaller 被并发调用时不许崩（MCP 的真实形态）。
+//
+// 2026-12-06 的真事故：`internal/expose` 的 `TestCallConcurrent` 在 ubuntu CI 上
+// `fatal error: concurrent map writes`，栈指向覆盖率 map —— 因为中间态挂在 Recaller 上。
+// 这条用例用不同的查询并发打同一个 Recaller：只要有人把状态挂回字段，它就会复现。
+func TestRecallConcurrentSameRecaller(t *testing.T) {
+	db := newDB(t)
+	seedVectors(t, db)
+	t.Setenv("MNEMO_EMBED_MODEL", "test-model")
+	if _, err := db.W().Exec(`INSERT INTO meta(key,value) VALUES('tier','pro')
+		ON CONFLICT(key) DO UPDATE SET value='pro'`); err != nil {
+		t.Fatal(err)
+	}
+	r := New(db)
+	r.SetEmbedder(&atomicEmbedder{vec: []float32{1, 0}})
+	queries := []string{
+		"沙箱里跑构建脚本总失败怎么办",
+		"上次那个构造脚本是怎么在沙箱里跑起来的",
+		"报错处理这块当初怎么定的",
+		"记忆系统 bigram 预切怎么实现",
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for n := 0; n < 4; n++ {
+				if _, _, err := r.Recall(context.Background(), queries[(i+n)%len(queries)],
+					Options{Limit: 8, Snippet: 80, Mode: "recall"}); err != nil {
+					t.Errorf("并发召回出错：%v", err)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

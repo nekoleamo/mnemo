@@ -71,7 +71,7 @@ func (r *Recaller) covScoreFactors(ctx context.Context, query, norm string, head
 	if len(terms) < 2 {
 		return nil, nil
 	}
-	cov, err := r.sessionCoverage(ctx, terms, head)
+	cov, err := r.sessionCoverage(ctx, terms, head, nil)
 	if err != nil || len(cov) == 0 {
 		return nil, err
 	}

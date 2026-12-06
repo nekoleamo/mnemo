@@ -3,6 +3,22 @@
 只记**用户看得见**的变化：新增能力、口径变化、破坏性改动。内部重构、调参过程、
 被否决的实验不写在这里（它们在各文档与 `bench-tuning.md`）。
 
+## v0.5.1 · 2026-12-06
+
+补丁版：修一个**并发下会崩进程**的真缺陷 —— 中间态挂在 `Recaller` 上。v0.5.0 的 CI 在 ubuntu 上抓到
+（macos 过、ubuntu 挂在 `internal/expose` 的并发用例），**请用 v0.5.1 覆盖 v0.5.0**。
+
+- **覆盖率/向量余弦改成「每查询一份」（新 `queryState`）**：`evCovMax` / `evCount` / `vecSims` 原来挂在
+  `Recaller` 结构体上。12-05 两次修的都是"只写不清零 → 跨查询串味"；但它们还有第二个后果 ——
+  `Recaller` 在 MCP 服务里是**并发复用**的（`internal/expose` 的 `TestCallConcurrent`），两个 goroutine
+  同时写同一个 map 就是 `fatal error: concurrent map writes`，**进程直接挂**，不是"排序偏一点"。
+  现在这三个信号随查询走：`Recall` 里 new 一个，往下传给向量路 / 覆盖重排 / 置信度；
+  旁路调用（离线归因 `Coverage`、覆盖度 lane、覆盖打分）传 `nil`，按空状态读。
+  用例：`TestQueryStateIsPerQuery`（两次召回各拿一份状态，第二句不许继承第一句的余弦）、
+  `TestRecallConcurrentSameRecaller`（16 goroutine × 4 轮打同一个 Recaller —— 状态挂回字段就会复现崩溃）。
+  判据：七套两档**一位不动**（与 v0.5.0 同一份快照逐项相同：needles 629/634/636、en-80 42/50/54 等），
+  `go test -race ./internal/retrieve ./internal/expose` 全绿。
+
 ## v0.5.0 · 2026-12-06
 
 本版四件事：**两个静默改变排序的真缺陷**（覆盖率跨查询串味、向量余弦串味）、**评测从手敲变成一条命令**

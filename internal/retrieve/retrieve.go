@@ -134,17 +134,8 @@ type Stats struct {
 type Recaller struct {
 	db *store.DB
 
-	// 本次查询里向量路给出的**余弦**（sessionID → cos）。只在算 Confidence 时用：
-	// 向量路的 bonus 是 名次分（w/(k+rank)），余弦被丢掉了 —— 而"有多像"恰恰只在余弦里。
-	// evCovMax 本次查询里「单条事件最多覆盖几个实词」的会话级最大值（事件级覆盖口径）。
-	// evCount 这些会话各有多少条事件（长度归一用，见 coverageRerank）。
-	// 两者都是**逐查询重置**的：在 MCP 进程里 Recaller 是长命的，不清就串味。
-	evCovMax map[string]float64
-	evCount  map[string]int
-
-	vecSims map[string]float64
-	// （vecSims 也是逐查询重置的：在 Recall 入口清零。以前只写不清零，第二句查询会继承
-	// 第一句的余弦 —— 与 evCovMax 同一个 bug 形状，2026-12-05 修）
+	// 本次查询的中间态（覆盖率 / 事件数 / 向量余弦）**不挂在 Recaller 上**：
+	// 它在 MCP 里被并发复用，挂字段既串味又会 `concurrent map writes`。见 qstate.go。
 
 	// orphan 笔记（来源会话已不在）：结论可信度降权用，懒加载一次
 	orphanOnce sync.Once
@@ -192,6 +183,13 @@ func New(db *store.DB) *Recaller {
 
 // Recall 两段式召回，返回会话级结果。
 func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit, Stats, error) {
+	// 一次查询一个 queryState（覆盖率/事件数/向量余弦）：这些信号**只对这一次查询有意义**，
+	// 而且 Recaller 在 MCP 里被并发复用 —— 挂在字段上既串味又会崩进程（见 qstate.go）。
+	return r.recall(ctx, query, opt, newQueryState())
+}
+
+// recall 是 Recall 的本体，中间态由调用方给（生产恒为一次一个；测试可以拿它检查状态）。
+func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *queryState) ([]Hit, Stats, error) {
 	start := time.Now()
 	if opt.Limit <= 0 {
 		opt.Limit = DefaultOptions().Limit
@@ -200,11 +198,6 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 		opt.Snippet = DefaultOptions().Snippet
 	}
 	st := Stats{Cands: map[string]int{}}
-	// 逐查询清零向量余弦：与 evCovMax 是同一个 bug 形状（`if s.Score > r.vecSims[id]` 只写不清零），
-	// 而 Recaller 在 MCP 进程里是长命的 —— 不清就会把上一条查询的余弦当成这一次的，
-	// 让 fillConfidence 系统性偏高（默认 MNEMO_CONF_MIN=0 所以线上不过滤，但任何用
-	// Confidence 做的分析都被污染，含弃答/注入块自检那批）。
-	r.vecSims = map[string]float64{}
 
 	norm := store.Normalize(query)
 	bigram := store.Bigrams(norm)
@@ -393,7 +386,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	var vecBonus map[string]float64
 	if !vectorFallbackGate() || lexStrong < envInt("MNEMO_VECTOR_WEAK", 20) ||
 		(envInt("MNEMO_VECTOR_ON_WEAK", 1) == 1 && len(ids) > 0 && lexStrong == 0) {
-		vecBonus = r.vectorHitsPrefetched(ctx, query, opt, vecPre)
+		vecBonus = r.vectorHitsPrefetched(ctx, query, opt, vecPre, qs)
 	}
 	if len(ids) == 0 && len(synth) == 0 &&
 		len(vecBonus) == 0 && len(noteBonus) == 0 && len(pageBonus) == 0 &&
@@ -686,7 +679,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	// 名次层重排（D3）：头部按「原分 × 实词覆盖」重排，只动名次、不动分数与候选集。
 	// **必须在上面这个打分循环之后**：hydrate 出来的 Hit.Score 还是 0，掺原分等于白掺。
 	// 依据：兜底之后仍有 13/60 题的正确会话落在 2~8 名，其中 9 题的覆盖度本来就比第一名高。
-	if reranked, rerr := r.coverageRerank(ctx, query, norm, hits); rerr == nil {
+	if reranked, rerr := r.coverageRerank(ctx, query, norm, hits, qs); rerr == nil {
 		hits = reranked
 	}
 	// 本地 cross-encoder 重排（可选通道，默认关）：头部按"这段能不能回答这句话"重排。
@@ -742,7 +735,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 	}
 	// 置信度（见 Hit.Confidence）：只给真正会返回的那几条算，成本与条数成正比。
 	if len(hits) > 0 {
-		r.fillConfidence(ctx, norm, hits)
+		r.fillConfidence(ctx, norm, hits, qs)
 		// 弃答闸门（`MNEMO_CONF_MIN`，默认 0 = 关）：低于阈值的不返回。
 		// 语义是"宁可空着，也不拿像但不沾边的东西当证据" —— 与注入的 --min-score 同一意图，
 		// 但判据换成内容置信度（Score 是名次分，分不开）。
@@ -765,7 +758,7 @@ func (r *Recaller) Recall(ctx context.Context, query string, opt Options) ([]Hit
 // fillConfidence 给每条命中算内容置信度（词法覆盖 vs 向量余弦取大）。
 //
 // 笔记命中没有 events 行，覆盖度直接按命中正文（Event.Text）算 —— 它就是结论本身。
-func (r *Recaller) fillConfidence(ctx context.Context, norm string, hits []Hit) {
+func (r *Recaller) fillConfidence(ctx context.Context, norm string, hits []Hit, qs *queryState) {
 	// 词法覆盖用 `queryTokens`（CJK 走 bigram、英文走词），而不是 contentTerms ——
 	// 后者只认英文实词，中文查询会得到空列表，置信度就只剩向量余弦了（2026-12-05 踩过）。
 	terms := queryTokens(norm)
@@ -777,7 +770,7 @@ func (r *Recaller) fillConfidence(ctx context.Context, norm string, hits []Hit) 
 	}
 	cover := map[string]float64{}
 	if len(terms) > 0 && len(sids) > 0 {
-		if m, err := r.sessionCoverage(ctx, terms, sids); err == nil {
+		if m, err := r.sessionCoverage(ctx, terms, sids, qs); err == nil {
 			cover = m
 		}
 	}
@@ -798,7 +791,7 @@ func (r *Recaller) fillConfidence(ctx context.Context, norm string, hits []Hit) 
 		} else {
 			c = cover[h.SessionID]
 		}
-		if v := r.vecSims[h.SessionID]; v > c {
+		if v := qs.vecSim(h.SessionID); v > c {
 			c = v
 		}
 		h.Confidence = math.Round(c*1000) / 1000

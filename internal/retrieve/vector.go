@@ -184,7 +184,7 @@ func (r *Recaller) startVectorPrefetch(ctx context.Context, query string, opt Op
 // vectorHitsPrefetched 向量路的会话加分（与合成问/笔记/页同量纲）。
 //
 // prefetch 非 nil 时复用预取结果（正常路径），nil 时就地请求一次（单测/兜底）。
-func (r *Recaller) vectorHitsPrefetched(ctx context.Context, query string, opt Options, prefetch *vecPrefetch) map[string]float64 {
+func (r *Recaller) vectorHitsPrefetched(ctx context.Context, query string, opt Options, prefetch *vecPrefetch, qs *queryState) map[string]float64 {
 	out := map[string]float64{}
 	if !r.vectorEnabled(opt.Mode) || strings.TrimSpace(query) == "" {
 		return out
@@ -303,12 +303,12 @@ func (r *Recaller) vectorHitsPrefetched(ctx context.Context, query string, opt O
 		simTop = scored[0].Score
 	}
 	// 余弦留一份给 Confidence（只用于"这条到底有多像"，不参与排序）
-	if r.vecSims == nil {
-		r.vecSims = make(map[string]float64, len(scored))
+	if qs == nil {
+		qs = newQueryState() // 旁路/单测：给了就记，没人读也无所谓
 	}
 	for rank, s := range scored {
-		if s.Score > r.vecSims[s.ID] {
-			r.vecSims[s.ID] = s.Score
+		if s.Score > qs.vecSims[s.ID] {
+			qs.vecSims[s.ID] = s.Score
 		}
 		bonus := w / (k + float64(rank+1))
 		switch simMode {

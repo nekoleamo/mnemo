@@ -63,7 +63,7 @@ func (r *Recaller) covLane(ctx context.Context, query, norm string) map[string]f
 	if len(smallest) == 0 || len(smallest) > maxSet {
 		return nil
 	}
-	cov, err := r.sessionCoverage(ctx, terms, smallest)
+	cov, err := r.sessionCoverage(ctx, terms, smallest, nil)
 	if err != nil {
 		return nil
 	}

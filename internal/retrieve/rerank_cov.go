@@ -43,8 +43,8 @@ func covRerankOK(query, norm string) bool {
 
 // sessionCoverage 一批会话各自的「实词覆盖比例」（会话里出现过的查询实词 / 实词总数）。
 // 一次查询取回整段文本，成本与命中条数成正比（只在头部 20 条上跑）。
-func (r *Recaller) sessionCoverage(ctx context.Context, terms []string, sids []string) (map[string]float64, error) {
-	seen, err := r.sessionTermHits(ctx, terms, sids)
+func (r *Recaller) sessionCoverage(ctx context.Context, terms []string, sids []string, qs *queryState) (map[string]float64, error) {
+	seen, err := r.sessionTermHits(ctx, terms, sids, qs)
 	if err != nil || len(seen) == 0 {
 		return map[string]float64{}, err
 	}
@@ -88,7 +88,7 @@ func idfCoverage(seen map[string]bool, terms []string, df map[string]int, n int)
 }
 
 // sessionTermHits 逐词命中矩阵：session → 命中的词集合。sessionCoverage 与 idfCoverage 共用。
-func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []string) (map[string]map[string]bool, error) {
+func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []string, qs *queryState) (map[string]map[string]bool, error) {
 	if len(terms) == 0 || len(sids) == 0 {
 		return nil, nil
 	}
@@ -104,9 +104,12 @@ func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []s
 	}
 	defer rows.Close()
 	seen := map[string]map[string]bool{}
-	// 逐查询清零：这两个 map 是「本次查询」的口径，Recaller 在 MCP 进程里是长命的 ——
-	// 不清就会把上一次查询（另一套 terms）的覆盖率当成这一次的，静默串味。
-	r.evCovMax = map[string]float64{}
+	// 逐查询清零：这两个 map 是「本次查询」的口径，Recaller 在 MCP 进程里是长命的、
+	// 而且**被并发复用** —— 挂字段既会串味（语义），又会 `concurrent map writes`（崩进程）。
+	// 现在它们随查询传进来（见 qstate.go）；qs == nil 的旁路调用给一份临时状态，用完就扔。
+	if qs == nil {
+		qs = newQueryState()
+	}
 	evN := map[string]int{}
 	for rows.Next() {
 		var sid, text string
@@ -130,8 +133,8 @@ func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []s
 			}
 		}
 		// 上面每轮查询已经初始化过 map，这里不必再判空
-		if f := float64(inEv) / float64(len(terms)); f > r.evCovMax[sid] {
-			r.evCovMax[sid] = f
+		if f := float64(inEv) / float64(len(terms)); f > qs.evCovMax[sid] {
+			qs.evCovMax[sid] = f
 		}
 		// text_norm 已经是 store.Normalize（unicode 小写）的产物，再 ToLower 一次纯是浪费：
 		// 实测头部 40 条时这一行占整个覆盖查询 11 ms 里的 9 ms（2.7 MB 文本各复制一份）。
@@ -145,13 +148,13 @@ func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []s
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	r.evCount = evN
+	qs.evCount = evN
 	return seen, nil
 }
 
 // coverageRerank 头部按覆盖度稳定重排：覆盖高的靠前，同覆盖保持原名次。
 // 返回值是新的切片（原 Hits 顺序不被就地修改，便于对比/回滚）。
-func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits []Hit) ([]Hit, error) {
+func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits []Hit, qs *queryState) ([]Hit, error) {
 	top := envInt("MNEMO_COV_RERANK_TOP", 20)
 	if top > len(hits) {
 		top = len(hits)
@@ -189,7 +192,7 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 		}
 		sids = append(sids, h.SessionID)
 	}
-	seen, err := r.sessionTermHits(ctx, terms, sids)
+	seen, err := r.sessionTermHits(ctx, terms, sids, qs)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +203,7 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	evLevel := envInt("MNEMO_COV_RERANK_EVENT", 1) == 1
 	for _, sid := range sids {
 		if evLevel {
-			cov[sid] = r.evCovMax[sid] // 单条事件内的最大覆盖（大会话不再占便宜）
+			cov[sid] = qs.covMax(sid) // 单条事件内的最大覆盖（大会话不再占便宜）
 			continue
 		}
 		cov[sid] = float64(len(seen[sid])) / float64(len(terms))
@@ -215,13 +218,13 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 	if p := envFloat("MNEMO_COV_RERANK_SIZE_P", 0); p > 0 && evLevel {
 		counts := make([]int, 0, len(sids))
 		for _, sid := range sids {
-			if n := r.evCount[sid]; n > 0 {
+			if n := qs.eventCount(sid); n > 0 {
 				counts = append(counts, n)
 			}
 		}
 		if med := medianInt(counts); med > 0 {
 			for _, sid := range sids {
-				if n := r.evCount[sid]; n > 0 {
+				if n := qs.eventCount(sid); n > 0 {
 					cov[sid] *= math.Pow(float64(med)/float64(n), p)
 				}
 			}
@@ -320,7 +323,7 @@ func ContentTerms(norm string) []string { return contentTerms(norm) }
 // Coverage 会话级实词覆盖率（0~1）。给离线归因用：覆盖 ≥0.5 却没进候选池，
 // 说明不是"词面不匹配"，而是被某道闸门/候选深度丢了 —— 这两种漏召的修法完全不同。
 func (r *Recaller) Coverage(ctx context.Context, norm string, sids []string) (map[string]float64, error) {
-	return r.sessionCoverage(ctx, contentTerms(norm), sids)
+	return r.sessionCoverage(ctx, contentTerms(norm), sids, nil)
 }
 
 // hasExactLane 这条命中是否有精确词法支撑（fts / cjk / trgm / 事件级精确串）。
