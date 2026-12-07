@@ -37,6 +37,17 @@ ICON = {OK: "✅", WARN: "⚠️ ", BAD: "❌", INFO: "ℹ️ "}
 # 仓库主人（GitHub 用户名）只允许出现在模块路径与依赖清单里 —— 别处出现都该被问一句。
 # 名字从 `go.mod` 现读，**不写死在源码里**：这份脚本本身会随仓库公开。
 IDENT_ALLOW = ("go.mod", "go.sum")
+
+# 仓库主人的名字出现在这些**形状**里是公开信息（模块路径 / raw 徽章 / homebrew tap），
+# 出现在别处就是本机痕迹。形状而不是字面串：改名、换 fork 之后判据仍成立。
+OWNER_PUBLIC_SHAPES = (
+    "github.com/{owner}/",
+    "githubusercontent.com/{owner}/",
+    "{owner}/{repo}",   # 安装命令里的 `--repo <owner>/<repo>`、`git@github.com:<owner>/<repo>`
+    "{owner}/tap",
+    "{owner}/homebrew-tap",
+    "{owner}/scoop-bucket",
+)
 HOME_DIR = os.path.expanduser("~")
 
 # 测试夹具：这些文件里**故意**写着真实格式的假密钥（红act 用例需要），
@@ -54,10 +65,22 @@ SECRET_PATTERNS = [
 
 # ❌ 类：通用形态 —— 家目录、私有工作目录约定、内网地址。
 # 这些是"形状"，不含具体名字，写进公开源码没有泄漏面（家目录运行时从 $HOME 推导）。
-PRIVATE_MARKERS = [
-    ("家目录", re.compile(re.escape(HOME_DIR))),
-    ("私有 Plan 路径", re.compile(r"Documents/Plan")),
-]
+def private_markers():
+    """❌ 类规则的（名字, 正则）表 —— **运行时构造**，因为家目录形态要现算。
+
+    为什么不能只写 `re.escape(HOME_DIR)`（2026-12-08 审查）：HOME_DIR 带前导斜杠
+    （`/Users/<user>`），而真实语料里大量是**相对形态** `Users/<user>`（无前导斜杠，
+    cards 里 59 条就是这么存的）。只匹配带斜杠的那条，等于放行一整类痕迹。
+    名字取 `repo_owner()`（读 go.mod）：本机与 CI 同一判据，不把用户名写死在源码里。
+    """
+    owner = repo_owner()
+    out = [
+        ("家目录", re.compile(re.escape(HOME_DIR))),
+        ("私有 Plan 路径", re.compile(r"Documents/Plan")),
+    ]
+    if owner:
+        out.append(("家目录（无前导斜杠）", re.compile(r"Users/" + re.escape(owner))))
+    return out
 
 # ❌ 类：本机私有词（产品名 / 旧系统名 / 基础设施名）。
 #
@@ -158,6 +181,12 @@ def repo_owner():
     """
     parts = module_path().split("/")
     return parts[1] if len(parts) > 2 else ""
+
+
+def repo_name():
+    """模块路径的最后一段（仓库名）。用于判 `<owner>/<repo>` 这种公开地址形状。"""
+    parts = module_path().split("/")
+    return parts[-1] if parts else ""
 
 
 def module_slug():
@@ -270,7 +299,7 @@ def check_personal(files, rep):
         t = read_text(f)
         if not t:
             continue
-        for label, rx in PRIVATE_MARKERS:
+        for label, rx in private_markers():
             n = len(rx.findall(t))
             if n:
                 hits.append(f"{f}（{label} ×{n}）")
@@ -295,7 +324,12 @@ def check_personal(files, rep):
         rep.add("3d. 本机私有词", INFO,
                 "未配置私有词表（可选，防私有产品名/旧系统名回归）：" + " 或 ".join(PRIVATE_WORDS_FILES))
 
-    # 裸用户名：模块路径与依赖清单放行，其余出现都要问一句（名字从 go.mod 现读）
+    # 裸用户名（2026-12-08 审查：从 INFO 升 BAD）。
+    #
+    # 为什么必须进退出码：这个名字来自 go.mod，**在 CI 上同样成立** —— 它是唯一一条
+    # 与运行机器无关的痕迹规则。以前报 INFO 不进退出码，等于形同虚设。
+    # 放行改成**形状判定**（不再是字面串）：模块路径、raw 徽章、homebrew tap 这三类
+    # 本身就是"公开仓库地址"，其余出现一律算痕迹。
     owner = repo_owner()
     bare = []
     for f in (files if owner else []):
@@ -303,14 +337,14 @@ def check_personal(files, rep):
             continue
         t = read_text(f)
         for m in re.finditer(re.escape(owner), t):
-            seg = t[max(0, m.start() - 24):m.end() + 24].replace("\n", " ")
-            if f"github.com/{owner}/" in seg or f"{owner}/tap" in seg:
+            seg = t[max(0, m.start() - 32):m.end() + 32].replace("\n", " ")
+            if any(p.format(owner=owner, repo=repo_name()) in seg for p in OWNER_PUBLIC_SHAPES):
                 continue
             bare.append(f"{f}: …{seg.strip()}…")
-    rep.add("3b. 裸用户名", INFO if bare else OK,
-            (f"{len(bare)} 处非模块路径的 `{owner}`（多为 README 徽章/署名，自行判断）："
+    rep.add("3b. 裸用户名", BAD if bare else OK,
+            (f"{len(bare)} 处非公开形状的 `{owner}`（应改成 `Users/<user>` / `<user>`）："
              + "; ".join(bare[:3]) + (" …" if len(bare) > 3 else "")) if bare
-            else (f"除模块路径外无 `{owner}`" if owner else "读不到 go.mod 的 module 路径"))
+            else (f"除公开地址形状外无 `{owner}`" if owner else "读不到 go.mod 的 module 路径"))
 
 
 def real_session_ids(text):
@@ -517,7 +551,7 @@ def selftest():
         "会话 id": ("prefix 01a000j and 01a000i",
                   lambda t: bool(SESSION_ID.search(t))),
         "私有路径": ("see " + HOME_DIR + "/x and Documents/Plan/22-a/b.md",
-                  lambda t: any(rx.search(t) for _, rx in PRIVATE_MARKERS)),
+                  lambda t: any(rx.search(t) for _, rx in private_markers())),
         "密钥形态": ("sk-abcdefghijklmnopqrstuvwxyz0123 AKIAABCDEFGHIJKLMNOP "
                   "ghp_abcdefghijklmnopqrstuvwxyz",
                   lambda t: all(rx.search(t) for _, rx in SECRET_PATTERNS[:3])),
@@ -528,6 +562,24 @@ def selftest():
     for name, (text, fn) in dirty.items():
         want(f"{name}：造脏能报", fn(text))
     want("真会话 id 能取出来", real_session_ids("prefix 01a000j and 01a000i") == {"01a000j", "01a000i"})
+
+    # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
+    # 被顺手放宽，三个月后没人记得为什么。raw 徽章**必须放行**、裸 `Users/<owner>` **必须报**。
+    _owner = repo_owner()
+    if _owner:
+        def _allowed(seg):
+            return any(p.format(owner=_owner, repo=repo_name()) in seg for p in OWNER_PUBLIC_SHAPES)
+        want("3b 放行 raw 徽章（githubusercontent.com/<owner>/）",
+             _allowed("https://raw.githubusercontent.com/" + _owner + "/x/main/docs/a.svg"))
+        want("3b 放行模块路径 / homebrew tap / scoop bucket / --repo",
+             _allowed("module github.com/" + _owner + "/mnemo")
+             and _allowed("brew tap " + _owner + "/tap")
+             and _allowed("scoop bucket " + _owner + "/scoop-bucket")
+             and _allowed("gh release download --repo " + _owner + "/" + repo_name()))
+        want("3b 必报裸 Users/<owner>（无公开形状）",
+             not _allowed("实测库里有 Users/" + _owner + " 这种相对形态"))
+        want("家目录规则覆盖无前导斜杠形态（Users/<owner>）",
+             any(rx.search("Users/" + _owner + "/x") for _, rx in private_markers()))
     want("假会话 id 族 01a000xx 与显式假值 01abcdef/01adead0 不报",
          not real_session_ids("01a00005 01a000bd 01abcdef 01adead0"))
 

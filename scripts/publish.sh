@@ -67,6 +67,20 @@ else
   echo "步骤 1/3 远端已存在：${repo_slug}"
 fi
 
+# 步骤 1.5/3：公开门禁（2026-12-08 审查 A5）。
+#
+# 为什么必须在 push **之前**（以前这个脚本连 precheck 都没调，grep 计数为 0）：
+# CI 的红是推完之后才亮的，而公开仓库一旦 push，泄漏就进了历史 —— 删文件不等于删历史，
+# 还得 force-push 重写，代价远大于在这里多等十秒。
+# 逃生阀只给"确认过、就是要推"的场合，且必须自己看得见那行红字。
+if [ "${MNEMO_SKIP_PRECHECK:-0}" = "1" ]; then
+  printf '\033[31m⚠ 已跳过公开门禁（MNEMO_SKIP_PRECHECK=1）—— 泄漏风险自负\033[0m\n'
+else
+  echo "步骤 1.5/3 公开门禁（自检 + 只读扫描）"
+  python3 scripts/precheck-public.py --selftest >/dev/null || { echo "门禁自检失败，已中止发布" >&2; exit 1; }
+  python3 scripts/precheck-public.py --offline || { echo "公开门禁未通过，已中止发布（别推了）" >&2; exit 1; }
+fi
+
 echo "步骤 2/3 推 main 与 ${tag}"
 run git push -u origin main
 run git push origin "${tag}"

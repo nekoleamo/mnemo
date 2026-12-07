@@ -57,8 +57,8 @@ func base(p string) string { return filepath.Base(p) }
 
 // TestNormalizeRelativeHome v14/B0 的两个漏之一：**相对形态的家目录**。
 //
-// 库里真有 `Users/you`（无前导斜杠，cards 59 条）。旧逻辑取最后一段得到 `nekoleamo`，
-// 于是它被当成"叫 nekoleamo 的项目"，永远匹配不上任何真实项目。
+// 库里真有 `Users/<user>`（无前导斜杠，cards 59 条）。旧逻辑取最后一段得到 `<user>`，
+// 于是它被当成"叫 `<user>` 的项目"，永远匹配不上任何真实项目。
 func TestNormalizeRelativeHome(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {

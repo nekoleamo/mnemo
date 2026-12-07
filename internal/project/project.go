@@ -49,8 +49,8 @@ func Normalize(p string) string {
 	if i := strings.LastIndexByte(q, '/'); i >= 0 {
 		last := q[i+1:]
 		// v14/B0（2026-11-29）：取了最后一段**还要再判一次家目录**。
-		// 实测库里有 `Users/you` 这种相对形态（cards 59 条），旧逻辑取最后一段得到
-		// `nekoleamo` —— 它不是项目名，而是家目录，应该落成 `*`。
+		// 实测库里有 `Users/<user>` 这种相对形态（cards 59 条），旧逻辑取最后一段得到
+		// `<user>` —— 它不是项目名，而是家目录，应该落成 `*`。
 		if last == "" || isHome(last) {
 			return All
 		}

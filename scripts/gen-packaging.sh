@@ -76,5 +76,5 @@ cat <<EOF
 
   Scoop bucket
     # 把 $out/mnemo.json 提到 github.com/nekoleamo/scoop-bucket 仓库的 bucket/ 下
-    scoop install mnemo                        # 用户侧（先 scoop bucket add nekoleamo ...）
+    scoop install mnemo                        # 用户侧（先 scoop bucket add <你的 bucket 名> ...）
 EOF

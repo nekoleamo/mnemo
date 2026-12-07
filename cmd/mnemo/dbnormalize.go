@@ -22,7 +22,7 @@ func dbNormalizeProjectsCmd() *cobra.Command {
 		Use:   "normalize-projects",
 		Short: "把 facts/notes/cards 的 project 回填成规范形态（先 --dry 看，再 --apply；--revert 撤销）",
 		Long: `修的是**现存缺陷**：写路径以前没走 project.Normalize，库里存着裸路径
-（` + "`/Users/…/mnemo`、`Users/you`、`/private/tmp`" + `），而比较侧是精确匹配 ——
+（` + "`/Users/…/mnemo`、`Users/<user>`、`/private/tmp`" + `），而比较侧是精确匹配 ——
 于是 ` + "`--project mnemo`" + ` 匹配不到存着长路径的那批笔记/事实/卡片，"项目偏向"静默失效。
 
 回填两件事：
