@@ -61,3 +61,28 @@ func TestJudgeInjectRowsFailsLoudly(t *testing.T) {
 		t.Fatalf("应报「判官没写出结果」，实际 %v", err)
 	}
 }
+
+// TestJudgeVerdict 判官不老实时的三层解析（2026-12-07：百炼 qwen3.8-flash 会在前面加解释）。
+func TestJudgeVerdict(t *testing.T) {
+	cases := []struct {
+		out string
+		hit bool
+		ok  bool
+	}{
+		{"YES", true, true},
+		{"no", false, true},
+		{"YES\n因为记忆块里明确写了这条结论", true, true},
+		{"根据提供的记忆块，**判官通道确实在跑**。\n记录明确指出该通道正在运行，并且能稳定返回 `YES`。", true, true},
+		{"根据提供的记忆块，**判官通道确实在跑**。", false, false}, // 既没标记也没判断词 = 没答
+		{"**结论：不匹配（无关）**", false, true},
+		{"经过比对，两者没有关系", false, true},
+		{"嗯……这个不好说", false, false},
+		{"", false, false},
+	}
+	for _, c := range cases {
+		hit, ok := judgeVerdict(c.out)
+		if hit != c.hit || ok != c.ok {
+			t.Fatalf("judgeVerdict(%q) = (%v,%v)，期望 (%v,%v)", c.out, hit, ok, c.hit, c.ok)
+		}
+	}
+}

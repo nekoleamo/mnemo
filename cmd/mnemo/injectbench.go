@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -348,7 +349,49 @@ const judgePrompt = `待查句：%s
 %s
 
 问：上面这段记忆里，有没有表达「待查句」意思的内容（同义、换措辞都算有；相反或无关算没有）？
-只回一个词：YES 或 NO。`
+
+**第一行只写 YES 或 NO**，不要解释、不要加标点或前缀；要解释就另起一行。`
+
+// judgeVerdict 把判官的回话解析成 YES/NO（ok=false 表示判官没说清，这条不计入分母）。
+//
+// 为什么要容错（2026-12-07）：提示词写"只回一个词"，强一点的模型仍然会写
+// 「根据…**判官通道确实在跑**」或「**结论：不匹配（无关）**」。按"首词必须 YES"解析
+// 会把这类答非所问记成 NO，等于把判官的啰嗦算成漏召。所以按三层退：
+//  1. 第一行首词 YES/NO；
+//  2. 全文里第一个独立的 YES/NO 标记；
+//  3. 中文判断词（匹配/相关/有 为正，无关/不匹配/没有 为负）。
+//
+// 三层都对不上 = 没答，不计入分母（宁可少一条，也不把它算成 NO）。
+func judgeVerdict(out string) (hit bool, ok bool) {
+	clean := strings.ToUpper(strings.TrimSpace(out))
+	if clean == "" {
+		return false, false
+	}
+	firstLine := strings.SplitN(clean, "\n", 2)[0]
+	for _, p := range []string{"YES", "NO"} {
+		if strings.HasPrefix(strings.TrimLeft(firstLine, " \t*`:#"), p) {
+			return p == "YES", true
+		}
+	}
+	// 全文找独立标记（前后不是字母）
+	for _, p := range []string{"YES", "NO"} {
+		if reMark(p).MatchString(clean) {
+			return p == "YES", true
+		}
+	}
+	// 中文判断词：先看否定（"不匹配"里也含"匹配"）
+	if strings.Contains(clean, "不匹配") || strings.Contains(clean, "无关") || strings.Contains(clean, "没有") || strings.Contains(clean, "不符合") {
+		return false, true
+	}
+	if strings.Contains(clean, "匹配") || strings.Contains(clean, "相关") || strings.Contains(clean, "符合") {
+		return true, true
+	}
+	return false, false
+}
+
+func reMark(p string) *regexp.Regexp {
+	return regexp.MustCompile(`(^|[^A-Z])` + p + `([^A-Z]|$)`)
+}
 
 // judgeInjectRows 把注入块交给外部批处理判断"那条事实的意思在不在"。
 //
@@ -421,8 +464,9 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 		if row.OK != nil && !*row.OK {
 			continue
 		}
-		up := strings.ToUpper(strings.TrimSpace(row.Out))
-		verdict[*row.I] = strings.HasPrefix(up, "YES")
+		if v, ok := judgeVerdict(row.Out); ok {
+			verdict[*row.I] = v
+		}
 	}
 	if err := sc.Err(); err != nil {
 		return 0, 0, 0, err
