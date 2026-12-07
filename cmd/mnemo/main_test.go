@@ -2,7 +2,10 @@ package main
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // TestMain 把默认库解析链（`$MNEMO_DB` / `$MNEMO_HOME`）隔离到临时目录，
@@ -23,10 +26,22 @@ import (
 //   - MNEMO_AUTODETECT=0    → 万一还有别的路径 spawn，子进程也不登记真实会话目录
 //   - MNEMO_REFRESH_DERIVED=0 → index 不顺手刷派生层（模板问 / 向量）
 func TestMain(m *testing.M) {
+	sharedTmp := os.TempDir()
 	dir, err := os.MkdirTemp("", "mnemo-test-home-")
 	if err != nil {
 		panic(err)
 	}
+	// TMPDIR 也钉到测试根下：t.TempDir() 建在 `$TMPDIR/TestXxx<n>`，过去直接落在
+	// 共享 /var/folders/.../T 里，一旦测试进程被 Ctrl-C / -timeout kill，TestMain 不返回、
+	// 子目录也就没人清 —— 2026-12-08 实测累积了 4.5 万个 Test*/mnemo-test-home-*（29 GB）。
+	// 钉进来之后，下面那一次 RemoveAll(dir) 连所有 t.TempDir 一起清掉。
+	tmpRoot := filepath.Join(dir, "tmp")
+	if err := os.MkdirAll(tmpRoot, 0o700); err != nil {
+		panic(err)
+	}
+	os.Setenv("TMPDIR", tmpRoot)
+	// 被 kill 的那一版根目录还是会漏，这里顺手扫掉共享 TMPDIR 里 1 小时不动的旧残留。
+	sweepStaleTestDirs(sharedTmp)
 	os.Setenv("MNEMO_HOME", dir)
 	os.Setenv("MNEMO_DB", "")
 	// HOME 也要隔离：doctor 的钩子/技能检查走 os.UserHomeDir()，
@@ -45,6 +60,28 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+// sweepStaleTestDirs 清掉共享 TMPDIR 里上一轮被 kill 的 Go 测试残留目录。
+// 只动 `Test*` 和 `mnemo-test-home-*`，且要求 1 小时没被碰过 —— 正在跑的并发测试进程
+// 刚写过的目录 mtime 是新的，不会被误删。
+func sweepStaleTestDirs(root string) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || !(strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "mnemo-test-home-")) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(root, name))
+	}
 }
 
 // TestTestMainDisablesMaintain TestMain 必须把后台维护钉成关。
