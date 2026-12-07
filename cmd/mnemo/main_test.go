@@ -42,6 +42,8 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	// marker：清扫时靠它把"自己的 Test* 目录"与别的项目区分开（2026-12-08 审查 C2）。
+	_ = os.WriteFile(filepath.Join(dir, testDirMarker), []byte("mnemo cmd/mnemo TestMain\n"), 0o644)
 	// 2) TMPDIR 也钉到测试根下：t.TempDir() 建在 `$TMPDIR/TestXxx<n>`，过去直接落在
 	// 共享 /var/folders/.../T 里，一旦测试进程被 Ctrl-C / -timeout kill，TestMain 不返回、
 	// 子目录也就没人清 —— 2026-12-08 实测累积了 4.5 万个 Test*/mnemo-test-home-*（29 GB）。
@@ -74,8 +76,13 @@ func TestMain(m *testing.M) {
 }
 
 // sweepStaleTestDirs 清掉共享 TMPDIR 里上一轮被 kill 的 Go 测试残留目录。
-// 只动 `Test*` 和 `mnemo-test-home-*`，且要求 1 小时没被碰过 —— 正在跑的并发测试进程
-// 刚写过的目录 mtime 是新的，不会被误删。
+//
+// 两道收紧（2026-12-08 审查 C2）：
+//  1. **判活看目录树内最新 mtime**，不是顶层目录的 mtime —— 顶层目录的 mtime 只在
+//     "增删直接子项"时变，正在跑的子测试往里写文件时它是老的，于是并发/其他项目的
+//     活动目录会被误删（`Test*` 是全机器共用形态，扫的是共享 TMPDIR）。
+//  2. 范围只认自己写的：`mnemo-test-home-*` 或含 marker 文件的 `Test*` 目录 ——
+//     别的项目也叫 `TestXxx`，一律不碰。
 func sweepStaleTestDirs(root string) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -84,15 +91,58 @@ func sweepStaleTestDirs(root string) {
 	cutoff := time.Now().Add(-time.Hour)
 	for _, e := range entries {
 		name := e.Name()
-		if !e.IsDir() || !(strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "mnemo-test-home-")) {
+		if !e.IsDir() {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil || info.ModTime().After(cutoff) {
-			continue
+		dir := filepath.Join(root, name)
+		if !strings.HasPrefix(name, "mnemo-test-home-") {
+			// 非 mnemo 自己的目录：必须带 marker 才认（本包 TestMain 会在自建目录里写它）
+			if !strings.HasPrefix(name, "Test") || !hasOurMarker(dir) {
+				continue
+			}
 		}
-		_ = os.RemoveAll(filepath.Join(root, name))
+		if newestMTime(dir, 3).After(cutoff) {
+			continue // 树里刚有文件被写过 = 还在跑，别删
+		}
+		_ = os.RemoveAll(dir)
 	}
+}
+
+// testDirMarker 本包自建测试目录的标记文件（`Test*` 目录不带它就不碰）。
+const testDirMarker = ".mnemo-test-dir"
+
+func hasOurMarker(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, testDirMarker))
+	return err == nil
+}
+
+// newestMTime 目录树内最新 mtime（深度上限 depth，够覆盖 t.TempDir 的层级）。
+// 读不到的条目跳过 —— 清扫是尽力而为，不该因为它自己失败而 panic。
+func newestMTime(dir string, depth int) time.Time {
+	var newest time.Time
+	if info, err := os.Stat(dir); err == nil {
+		newest = info.ModTime()
+	}
+	if depth <= 0 {
+		return newest
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return newest
+	}
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		if e.IsDir() {
+			if t := newestMTime(p, depth-1); t.After(newest) {
+				newest = t
+			}
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+	}
+	return newest
 }
 
 // TestTestMainDisablesMaintain TestMain 必须把后台维护钉成关。
@@ -106,5 +156,41 @@ func TestTestMainDisablesMaintain(t *testing.T) {
 		if got := os.Getenv(k); got != "0" {
 			t.Fatalf("%s = %q（TestMain 应把它钉成 0，否则测试会 spawn 真实维护子进程）", k, got)
 		}
+	}
+}
+
+// TestNewestMTimeLooksInside 清扫判活要看**目录树内**最新 mtime（2026-12-08 审查 C2）。
+//
+// 顶层目录的 mtime 只在增删直接子项时变；正在跑的测试往里写文件时它是老的。
+// 以前按顶层 mtime 判活，于是并发/其他项目的活动目录会被当成残留删掉
+// （`Test*` 是全机器共用形态，扫的是共享 TMPDIR）。
+func TestNewestMTimeLooksInside(t *testing.T) {
+	dir := t.TempDir()
+	inner := filepath.Join(dir, "a", "b")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := filepath.Join(inner, "live.txt")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-3 * time.Hour)
+	// 顶层与中间目录都做成"很老"，只有内层文件是刚写的
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, "a"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if got := newestMTime(dir, 3); time.Since(got) > time.Hour {
+		t.Fatalf("应看到内层文件的新 mtime（拿到 %v）", got)
+	}
+	// 不带 marker 的 Test* 目录不该被认领（别的项目也叫 TestXxx）
+	other := filepath.Join(t.TempDir(), "TestOther")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if hasOurMarker(other) {
+		t.Fatalf("没有 marker 的目录不该被认领")
 	}
 }

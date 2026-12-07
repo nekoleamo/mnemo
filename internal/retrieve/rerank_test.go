@@ -289,6 +289,11 @@ func TestRerankRemoteBlockedByDefault(t *testing.T) {
 	docs := []string{"a", "b"}
 	remote := "http://203.0.113.7:9/rerank" // TEST-NET-3：保证不可路由，且不是回环
 
+	// 自己钉住地址（2026-12-08 审查 C1）：本机 shell 常驻 `MNEMO_RERANK_URL`，
+	// 用例继承之后"空地址"这条分支根本测不到，整包在开发机上红着跑。
+	// 只在 cmd/mnemo 的 TestMain 里清 MNEMO_* 不够 —— 别的包也有同样的坑。
+	t.Setenv("MNEMO_RERANK_URL", "")
+	ResetRerankRemoteBlocked()
 	// 空地址（没配 MNEMO_RERANK_URL）也算远端：宁严不松
 	if _, err := r.postRerank(ctx, "q", docs); err == nil || !strings.Contains(err.Error(), "远端地址被拦") {
 		t.Fatalf("空地址应被拦，实际 err=%v", err)
