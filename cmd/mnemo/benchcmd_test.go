@@ -501,3 +501,25 @@ func TestBenchBaselineWriteDocRefuses(t *testing.T) {
 		t.Fatalf("0 行时不该动文档：\n%s", got)
 	}
 }
+
+// TestBaselineRowsKeepsModesApart 同一 (集, 档位) 下不同 mode 的成绩不许互相顶掉。
+//
+// 2026-12-07 审查 low：去重 key 只有 (set,tier)，`--mode orient --save` 与默认 mode 的行
+// 会按 created_at 谁新显示谁，而两者分母可以不同（库里 multi-pages/pro 就是 n=20 与 n=14）。
+func TestBaselineRowsKeepsModesApart(t *testing.T) {
+	all := []store.BenchResult{
+		{Set: "bench/golden/multi-pages.jsonl", Tier: "pro", Kind: "合计", Mode: "", Version: "v9", N: 14, Hit1: 7},
+		{Set: "bench/golden/multi-pages.jsonl", Tier: "pro", Kind: "合计", Mode: "orient", Version: "v9", N: 20, Hit1: 3},
+	}
+	rows := baselineRows(all, "v9", "")
+	if len(rows) != 1 {
+		t.Fatalf("应只有一套集：%+v", rows)
+	}
+	m := rows[0]
+	if m.n != 14 || m.pro == nil || m.pro.N != 14 || m.pro.Hit1 != 7 {
+		t.Fatalf("文档表应取默认 mode 那行（n=14 / hit@1 7），拿到 %+v", m)
+	}
+	if len(m.others) != 1 || m.others[0].Mode != "orient" {
+		t.Fatalf("orient 的行应进 others 备查：%+v", m.others)
+	}
+}
