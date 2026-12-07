@@ -300,11 +300,43 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 		w = 1
 	}
 	key := func(h Hit) float64 { return h.Score * (1 - w + w*cov[h.SessionID]) }
-	stableSort(head, func(a, b Hit) bool { return key(a) > key(b) })
+	// 家族通道补进来的条目**钉住槽位**（2026-12-08 审查 B3）。
+	//
+	// 为什么必须钉：族员的覆盖度按定义是 0（查询根本没命中它们，是父子边把它们带来的），
+	// w=1 时 key 恒为 0 —— 头部只要有一条覆盖命中，整族就被压到窗口末尾，
+	// "提到第 3 名起"在有条目覆盖的查询上根本不成立。族员的位置来自**结构**（同族已进候选），
+	// 不来自覆盖，所以它不该参与覆盖重排：只把非族员按覆盖排序，族员留在原位。
+	pinned := make(map[int]bool, len(head))
+	var rest []Hit
+	for i, h := range head {
+		if hasLane(h, "family_expand") {
+			pinned[i] = true
+			continue
+		}
+		rest = append(rest, h)
+	}
+	stableSort(rest, func(a, b Hit) bool { return key(a) > key(b) })
+	for i := range head {
+		if pinned[i] {
+			continue
+		}
+		head[i] = rest[0]
+		rest = rest[1:]
+	}
 	out := make([]Hit, 0, len(hits))
 	out = append(out, head...)
 	out = append(out, hits[top:]...)
 	return out, nil
+}
+
+// hasLane 这条命中是否来自某条通道（Lanes 是通道名列表）。
+func hasLane(h Hit, name string) bool {
+	for _, l := range h.Lanes {
+		if l == name {
+			return true
+		}
+	}
+	return false
 }
 
 // stableSort 插入排序（头部最多 20 条，插入排序比 sort.SliceStable 的接口开销小且天然稳定）。

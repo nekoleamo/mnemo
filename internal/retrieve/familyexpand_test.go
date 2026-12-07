@@ -1,6 +1,7 @@
 package retrieve
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -102,5 +103,43 @@ func TestFamilyExpandOffByDefault(t *testing.T) {
 	got, famScore := r.familyExpandRows(rows, st)
 	if len(famScore) != 0 || len(got) != len(rows) || got[0].sid != "c1" {
 		t.Fatalf("关着还被改了：%v", got)
+	}
+}
+
+// TestCoverageRerankKeepsFamilyHits 覆盖重排不许把家族通道补进来的条目压低。
+//
+// 为什么钉（2026-12-08 审查 B3）：族员的覆盖度按定义是 0（查询没命中它们，是父子边带进来的），
+// 而覆盖重排的 key = 原分 × (1-w+w·cov)，w 默认 1.0 —— 头部只要有一条覆盖命中，
+// 整族 key 恒为 0，被压到窗口末尾，"提到第 3 名起"在有条目覆盖的查询上根本不成立。
+// 这个 bug 在 bench 里看不见：wf-multihop 是中文长句，被 longCJKQuery 挡在重排之外。
+func TestCoverageRerankKeepsFamilyHits(t *testing.T) {
+	db := newDB(t)
+	r := New(db)
+	// 头部：真命中的 a（覆盖高）、族员 f1/f2（覆盖 0）、另一条 b（覆盖中）
+	hits := []Hit{
+		{SessionID: "a", Score: 1.0, Lanes: []string{"fts"}},
+		{SessionID: "f1", Score: 0.9, Lanes: []string{"family_expand"}},
+		{SessionID: "f2", Score: 0.9, Lanes: []string{"family_expand"}},
+		{SessionID: "b", Score: 0.8, Lanes: []string{"synth"}},
+	}
+	qs := newQueryState()
+	qs.evCovMax["a"] = 1.0
+	qs.evCovMax["b"] = 0.3
+	out, err := r.coverageRerank(context.Background(), "沙箱 构建 脚本 失败", "沙箱 构建 脚本 失败", hits, qs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != len(hits) {
+		t.Fatalf("条数不该变：%d", len(out))
+	}
+	pos := map[string]int{}
+	for i, h := range out {
+		pos[h.SessionID] = i
+	}
+	if pos["f1"] != 1 || pos["f2"] != 2 {
+		t.Fatalf("族员应留在原槽位（1/2），实际 %v", pos)
+	}
+	if pos["a"] > 0 {
+		t.Fatalf("覆盖最高的 a 仍应在第 0 位（族员不占用它的位置）：%v", pos)
 	}
 }
