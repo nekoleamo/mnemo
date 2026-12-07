@@ -102,3 +102,18 @@ func TestJudgeVerdict(t *testing.T) {
 		}
 	}
 }
+
+// TestJudgeVerdictIgnoresQuotedBlock 兜底找 YES/NO 只看前 200 字符（2026-12-08 审查 D4）。
+//
+// 判官常把记忆块原文抄回来，块里可能就有 "YES"（"记忆块里的 YES 只是示例，实际不匹配"）——
+// 在全文里找会把"没命中"判成命中，错向是**抬高**指标。
+func TestJudgeVerdictIgnoresQuotedBlock(t *testing.T) {
+	long := "结论：不匹配。\n记忆块原文：… 这里的 YES 只是示例，实际不匹配 …" + strings.Repeat("填充", 200)
+	if hit, ok := judgeVerdict(long); ok && hit {
+		t.Fatalf("引用块里的 YES 不该被当成命中")
+	}
+	// 结论在开头就说得清时照常判
+	if hit, ok := judgeVerdict("YES —— 记忆块里确实写了这条"); !ok || !hit {
+		t.Fatalf("开头明确的 YES 应判命中")
+	}
+}

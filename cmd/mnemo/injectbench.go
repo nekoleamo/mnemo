@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nekoleamo/mnemo/internal/modelcfg"
+	"github.com/nekoleamo/mnemo/internal/redact"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -198,6 +199,11 @@ func benchInjectCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				// 一条有效结论都没有 = 判官其实没工作（文件存在但内容空/格式不认识）。
+				// 静默会让"没跑"看起来像"跑完了"，正是 CHANGELOG 承诺的"失败不静默"（审查 D4）。
+				if judgeN == 0 {
+					return fmt.Errorf("判官没有给出任何有效结论（%d 条未回）：检查 --judge-cmd 的输出格式（应为每行 {\"i\",\"k\",\"out\":\"YES|NO\"}）", judgeSkipped)
+				}
 			}
 			summary := map[string]any{
 				"n":            len(rows),
@@ -253,7 +259,7 @@ func benchInjectCmd() *cobra.Command {
 					Set: setPath, N: len(rows), Runs: nRuns, Tier: effectiveTierOf(wdb),
 					SessionN: nSess, SessionHit: hitSess,
 					FactN: nFacts, FactHit: hitFacts,
-					JudgeN: judgeN, JudgeHit: judgeYes, JudgeSkipped: judgeSkipped, JudgeCmd: oneLine(judgeCmd, 120),
+					JudgeN: judgeN, JudgeHit: judgeYes, JudgeSkipped: judgeSkipped, JudgeCmd: redactJudgeCmd(judgeCmd),
 					AvgBytes: totalBytes / len(rows), AvgItems: float64(totalItems) / float64(len(rows)),
 					Budget: budget, Empty: len(fails), SessionsAt: sessionsAt,
 				}
@@ -354,6 +360,19 @@ type factVerdict struct {
 	Verdict string `json:"verdict"` // yes | no | skipped
 }
 
+// redactJudgeCmd 落库前的判官命令：截断 + 过 redact（命令里可能带 key/口令）。
+//
+// 为什么不能直接存（2026-12-08 审查 D4）：`judge_cmd` 会写进 meta 并被 `doctor` 打印，
+// 而用户可能把 token 拼在命令里（`--key sk-…`）。既进库又上屏，等于双重泄漏面。
+func redactJudgeCmd(cmd string) string {
+	c := oneLine(cmd, 120)
+	if c == "" {
+		return ""
+	}
+	red, _ := redact.Apply(c)
+	return red
+}
+
 // judgePrompt 判官看到的问法（固定模板，别让调用方自己编：不固定的提问等于每次换一把尺）。
 //
 // 判的是"意思在不在"，不是"字面像不像"：同义/换措辞都算有，只有相反或无关才算没有。
@@ -387,9 +406,24 @@ func judgeVerdict(out string) (hit bool, ok bool) {
 			return p == "YES", true
 		}
 	}
-	// 全文找独立标记（前后不是字母）
+	// 兜底扫描有一条**排除规则**（2026-12-08 审查 D4）：判官常把记忆块原文抄回来，
+	// 块里可能就写着 "YES"（"记忆块里的 YES 只是示例，实际不匹配"）—— 在全文里找会把
+	// "没命中"判成命中，错向是**抬高**指标。所以先丢掉"引用性质"的行（含 记忆块/原文/
+	// 引用/待查句），再看剩下内容的前 200 个字符。
+	var kept []string
+	for _, ln := range strings.Split(clean, "\n") {
+		if strings.Contains(ln, "记忆块") || strings.Contains(ln, "原文") ||
+			strings.Contains(ln, "引用") || strings.Contains(ln, "待查句") {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	head := strings.Join(kept, "\n")
+	if len(head) > 200 {
+		head = head[:200]
+	}
 	for _, p := range []string{"YES", "NO"} {
-		if reMark(p).MatchString(clean) {
+		if reMark(p).MatchString(head) {
 			return p == "YES", true
 		}
 	}

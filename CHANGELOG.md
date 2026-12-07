@@ -5,6 +5,24 @@
 
 ## 未发布
 
+**2026-12-08 审查修复（A~D 四批 19 条）**
+
+- **门禁**：家目录规则补无前导斜杠形态（`Users/<owner>`，真实语料里 59 条）并把裸用户名从
+  INFO 升 **BAD**（名字来自 go.mod，是唯一与机器无关的痕迹规则）；`publish.sh` 推之前跑
+  `--selftest` + `--offline`（以前 grep precheck 计数为 0）；CI 注入 `secrets.MNEMO_PRIVATE_WORDS`。
+- **数据**：入口分布不再混入注入行（否则"注入 767 次"被读成"模型主动查 767 次"）；
+  `inheritProject` 父 project 为空时不再抹掉子会话真实值（`--reread-headers` 会放大这个触发面）。
+- **召回**：覆盖重排不再把家族通道补进来的条目压到末尾（族员覆盖度按定义是 0，
+  `w=1` 时 key 恒为 0 → 整族沉底）。bench 量不到（wf-multihop 是中文长句被挡在重排外），
+  修的是结构问题；实测改前改后八套集数值一致。
+- **度量**：判官改**逐 fact** 判、按行聚合（以前只判 `Facts[0]`，与字面口径"任一 fact"两把尺）；
+  `--json` 增 `fact_judged` 白送 fact 级诊断；`benchfresh` 先判判官分母（限流时 58→37 不再报假跌）；
+  判官兜底解析加引用行排除（判官抄回的记忆块里写着 YES 会把"没命中"抬成命中）；
+  `judge_cmd` 落库前过 `redact`；判官零有效结论直接报错。
+- **测试/体检**：`rerank` 用例自钉 `MNEMO_RERANK_URL`（本机 shell 常驻导致整包红）；
+  测试目录清扫按**目录树内**最新 mtime 判活 + 只认带 marker 的自己目录；0 边分支给出
+  `--reread-headers` 命令；回执拦截打印前 3 条样例 + `MNEMO_ALLOW_RECEIPTS=1` 豁免。
+
 **注入基线：事实命中加「语义判官」口径（可选，两段式）**
 
 `bench inject` 新增 `--judge-cmd`：把"这条事实的意思在不在注入块里"交给一个外部批处理判官

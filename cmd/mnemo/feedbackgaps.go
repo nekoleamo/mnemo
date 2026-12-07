@@ -263,9 +263,17 @@ func zeroHitGaps(db *store.DB, days, top, minTimes int, project string, includeP
 		}
 	}
 	// 另一侧的行数（提示用）：口径不对是这张清单以前最容易犯的错，所以把它显式报出来。
+	// `--project` 也要带上（2026-12-08 审查 D2）：本侧按项目过滤、另一侧全库数，
+	// 提示里的"N 条"就会和主清单对不上 —— 用户按项目查时看到的是别人项目的量。
 	var otherN int
-	if err := db.R().QueryRow(`SELECT COUNT(*) FROM query_log WHERE result_n = 0 AND ts >= ?1
-		AND COALESCE(q,'') <> '' AND `+other, since).Scan(&otherN); err != nil {
+	otherQ := `SELECT COUNT(*) FROM query_log WHERE result_n = 0 AND ts >= ?1
+		AND COALESCE(q,'') <> '' AND ` + other
+	otherArgs := []any{since}
+	if project != "" {
+		otherQ += ` AND project = ?2`
+		otherArgs = append(otherArgs, project)
+	}
+	if err := db.R().QueryRow(otherQ, otherArgs...).Scan(&otherN); err != nil {
 		return nil, 0, 0, err
 	}
 	return out, skipped, otherN, nil

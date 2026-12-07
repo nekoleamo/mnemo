@@ -109,8 +109,11 @@ if [ -z "$VERSION" ] && [ -z "$FROM" ]; then
 		sed -n 's/.*"tag_name" *: *"\([^"]*\)".*/\1/p' | head -1)" || true
 fi
 if [ -z "$VERSION" ]; then
-	VERSION="$(fetch_stdout "https://github.com/${REPO}/releases/latest" 2>/dev/null |
-		sed -e 's|.*/||' | head -1)" || true
+	# 限流回退：**取重定向的最终 URL**，而不是抓 HTML 正文。
+	# 以前抓正文首行再比 `v[0-9]*`，而 releases/latest 回的是整页 HTML，必然读不到版本
+	# （2026-12-08 审查 D3：注释承诺的回退其实从未生效过）。
+	VERSION="$(fetch_url_effective "https://github.com/${REPO}/releases/latest" 2>/dev/null |
+		sed -e 's|[?#].*||' -e 's|.*/tag/||' -e 's|.*/||')" || true
 fi
 case "$VERSION" in
 v[0-9]*) ;;
@@ -135,6 +138,12 @@ echo "→ 下载 ${name}.tar.gz（${VERSION}）"
 fetch "${base}/${name}.tar.gz" "$tmp/${name}.tar.gz" || {
 	echo "✗ 下载失败：${base}/${name}.tar.gz" >&2
 	exit 1
+}
+
+# fetch_url_effective 只取"最终落到的 URL"（-L 跟随重定向，-o /dev/null 不下载正文）。
+# 用途：GitHub API 被限流时用 releases/latest 的重定向地址拿 tag —— 不花配额、不解析 HTML。
+fetch_url_effective() {
+	curl -fsSIL -o /dev/null -w '%{url_effective}' "$1"
 }
 fetch "${base}/SHA256SUMS" "$tmp/SHA256SUMS" || {
 	echo "✗ 下载 SHA256SUMS 失败" >&2
