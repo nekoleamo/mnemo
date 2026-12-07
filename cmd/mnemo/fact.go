@@ -314,6 +314,8 @@ type factRow struct {
 // importFacts 回写模型抽的事实（四种结局一次过）。返回各结局计数。
 func importFacts(db *store.DB, path, fromPath string, out io.Writer) (store.FactApplyStats, error) {
 	var st store.FactApplyStats
+	var receiptSamples []string
+	allowReceipts := strings.TrimSpace(os.Getenv("MNEMO_ALLOW_RECEIPTS")) == "1"
 	f, err := os.Open(path)
 	if err != nil {
 		return st, err
@@ -391,8 +393,13 @@ func importFacts(db *store.DB, path, fromPath string, out io.Writer) (store.Fact
 			// 而事实层存的是"现在定成了什么"。提示词里明令禁止，实测照样产生
 			// （2026-12-07：20 个会话里大半是 subject「CLI 审查范围」这种）——
 			// 提示词拦不住的东西必须在回写侧零模型再拦一道。
-			if op != store.FactOpDelete && op != store.FactOpNoop && isProcessReceipt(fr.Subject, fr.Claim) {
+			if op != store.FactOpDelete && op != store.FactOpNoop && !allowReceipts && isProcessReceipt(fr.Subject, fr.Claim) {
 				st.Receipts++
+				if len(receiptSamples) < 3 {
+					// 只报数字看不见"拦掉了什么"（2026-12-08 审查 C4）：词表里有"待办/下一步"
+					// 这类会命中真实决定的词，得让人一眼判断是不是拦错了。
+					receiptSamples = append(receiptSamples, oneLine(fr.Subject+"："+fr.Claim, 60))
+				}
 				continue
 			}
 			ch := store.FactChange{Project: project, Op: op, TargetID: fr.TargetID}
@@ -441,6 +448,10 @@ func importFacts(db *store.DB, path, fromPath string, out io.Writer) (store.Fact
 	}
 	if st.Receipts > 0 {
 		fmt.Fprintf(out, "过程回执 %d 条已拦下（\"已提交/本次范围/全绿\" 这类几天后就过期的写法，不是事实）\n", st.Receipts)
+		for _, sm := range receiptSamples {
+			fmt.Fprintf(out, "  · %s\n", sm)
+		}
+		fmt.Fprintln(out, "  拦错了就 `MNEMO_ALLOW_RECEIPTS=1` 重跑；词表只认中文形态 —— 英文会话的回执目前拦不住（已知）")
 	}
 	return st, nil
 }

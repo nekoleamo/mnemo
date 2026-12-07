@@ -1503,7 +1503,9 @@ func checkSessionTree(out io.Writer, warn func(string, ...any), ok func(string, 
 	if err == nil && total > 0 {
 		switch {
 		case withParent == 0:
-			fmt.Fprintln(out, "· 父子边：0 条（父会话是在 dashboard/subagent 里起的才会有）")
+			// 只解释"为什么可能没有"不够（2026-12-08 审查 C3）：v22 加 parent_id 不重置游标，
+			// 存量库必须先重读头行才补得上，升级的人从体检里得拿到那条命令。
+			fmt.Fprintln(out, "· 父子边：0 条（父会话是在 dashboard/subagent 里起的才会有）→ 存量库升级后要回填：`mnemo index --source <源> --reread-headers`（只读头行、幂等）")
 		case resolvable < withParent:
 			warn("父子边 %d 条，其中 %d 条解析不到父会话（父 id 写错了？沿链证据会接到不存在的会话）",
 				withParent, withParent-resolvable)
