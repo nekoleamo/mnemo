@@ -26,12 +26,23 @@ import (
 //   - MNEMO_AUTODETECT=0    → 万一还有别的路径 spawn，子进程也不登记真实会话目录
 //   - MNEMO_REFRESH_DERIVED=0 → index 不顺手刷派生层（模板问 / 向量）
 func TestMain(m *testing.M) {
+	// 1) 先摘掉开发机 shell 里常驻的 MNEMO_*（必须在下面设自己的变量之前）：
+	// 它们直接改写体检结论。2026-12-08 撞到：.zshrc 里 export 着 MNEMO_RERANK_URL，
+	// 测试库默认档位是 base → doctor 报两条⚠（“rerank-local 开着但 base 档一次都不会跑”、
+	// “配了 URL 但档位是 base”）→ 8 个 doctor 用例集体变红；
+	// `env -u MNEMO_RERANK_URL go test` 立刻全绿。需要 env 的用例自己 t.Setenv
+	// （t.Setenv 优先级在进程 env 之上）。
+	for _, kv := range os.Environ() {
+		if k, _, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(k, "MNEMO_") {
+			os.Unsetenv(k)
+		}
+	}
 	sharedTmp := os.TempDir()
 	dir, err := os.MkdirTemp("", "mnemo-test-home-")
 	if err != nil {
 		panic(err)
 	}
-	// TMPDIR 也钉到测试根下：t.TempDir() 建在 `$TMPDIR/TestXxx<n>`，过去直接落在
+	// 2) TMPDIR 也钉到测试根下：t.TempDir() 建在 `$TMPDIR/TestXxx<n>`，过去直接落在
 	// 共享 /var/folders/.../T 里，一旦测试进程被 Ctrl-C / -timeout kill，TestMain 不返回、
 	// 子目录也就没人清 —— 2026-12-08 实测累积了 4.5 万个 Test*/mnemo-test-home-*（29 GB）。
 	// 钉进来之后，下面那一次 RemoveAll(dir) 连所有 t.TempDir 一起清掉。
@@ -44,8 +55,8 @@ func TestMain(m *testing.M) {
 	sweepStaleTestDirs(sharedTmp)
 	os.Setenv("MNEMO_HOME", dir)
 	os.Setenv("MNEMO_DB", "")
-	// HOME 也要隔离：doctor 的钩子/技能检查走 os.UserHomeDir()，
-	// 不隔离就变成"开发机上装了什么，测试结果就是什么"（2026-11-28 撞到：本机技能是旧版 → doctor 报 1 个问题
+	// 3) HOME 也要隔离：doctor 的钩子/技能检查走 os.UserHomeDir()，
+	// 不隔离就变成“开发机上装了什么，测试结果就是什么”（2026-11-28 撞到：本机技能是旧版 → doctor 报 1 个问题
 	// → 两条无关用例失败）。需要真实 HOME 的用例自己 t.Setenv("HOME", …)。
 	os.Setenv("HOME", dir)
 	for k, v := range map[string]string{
