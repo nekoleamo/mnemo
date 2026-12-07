@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -26,7 +29,7 @@ import (
 // `--accept N` 直接把第 N 条落成 **pending 待办笔记**（人确认后才进召回）：
 // 零命中从此不是"看一眼就算了"，而是有归属、有出处的一条待补项。
 func feedbackGapsCmd(dbPath *string) *cobra.Command {
-	var days, top, minTimes, accept int
+	var days, top, minTimes, accept, draft int
 	var project string
 	var asJSON, includePrompts, replay bool
 	var entrance string
@@ -60,6 +63,18 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 						return err
 					}
 				}
+			}
+			if draft > 0 {
+				// 草稿必须带重放判定（换说法 / 补语料 / 机制），否则两档分不开 ——
+				// 与 --replay 同一份结果，不另跑一遍。
+				if !replay {
+					for i := range items {
+						if err := replayGap(db, &items[i]); err != nil {
+							return err
+						}
+					}
+				}
+				return draftGaps(db, items, days, draft, cmd.OutOrStdout())
 			}
 			out := cmd.OutOrStdout()
 			if asJSON {
@@ -138,6 +153,7 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 	c.Flags().IntVar(&accept, "accept", 0, "把第 N 条落成 pending 待办笔记（1 起）")
 	c.Flags().BoolVar(&includePrompts, "include-prompts", false, "连机器灌进来的指令体（长文本/JSON）一起列")
 	c.Flags().BoolVar(&replay, "replay", false, "用当前实现重跑每条，区分“闸门吃掉”与“说法太偏”（不写反馈日志）")
+	c.Flags().IntVar(&draft, "draft", 0, "按重放判定把 top N 条写成一张 pending 待办草稿（周任务用；同内容的草稿不重复写）")
 	c.Flags().StringVar(&entrance, "entrance", "active", "看哪一侧：active（主动查询，默认）/ inject（注入空块）/ all")
 	return c
 }
@@ -462,4 +478,108 @@ func entranceText(entrance string) string {
 	default:
 		return "主动查询侧"
 	}
+}
+
+// draftGaps 把零命中按**重放判定**归成三档，一次写成一张 pending 待办草稿。
+//
+// 为什么是三档而不是原来的 lex/new 两档（2026-12-07，E 的收尾）：
+// 只有两档时人还得自己判断"这条到底是我说法不对，还是库里真没有"；重放（带时间截断）
+// 已经把三种完全不同的原因分开了，周任务只要把它们摆整齐，人只裁决"补哪个"：
+//
+//	换说法（rephrase）      词在库里，整串 AND 没命中 → 加同义/换问法
+//	补语料（missing）       连实词都没有                 → 库里真没有这件事
+//	机制侧（gate/mode/…）   库里有、注入或 mode 没给       → 不是语料问题，是闸门
+//
+// 去重：**同内容草稿不重复写**。周任务每周跑，不去重就会每周长一张一样的待办，
+// 而待办列表一旦被同一个填满，人就再也不看了。判重按 note 正文精确相等（note 不加时间戳）。
+func draftGaps(db *store.DB, items []GapItem, days, topN int, out io.Writer) error {
+	if topN <= 0 {
+		topN = 5
+	}
+	var rephrase, missing, gate []GapItem
+	for _, it := range items {
+		switch it.Verdict {
+		case "rephrase":
+			rephrase = append(rephrase, it)
+		case "missing":
+			missing = append(missing, it)
+		case "gate", "mode", "ok-now", "grew":
+			gate = append(gate, it)
+		}
+	}
+	if len(rephrase)+len(missing)+len(gate) == 0 {
+		fmt.Fprintf(out, "近 %d 天没有可起草的零命中（重放判定为空：可能一条零命中都没有）\n", days)
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "周回归 gaps 草稿（近 %d 天，零命中 %d 条；分类来自带时间截断的重放）\n", days, len(items))
+	writeBucket := func(title, hint string, list []GapItem) {
+		if len(list) == 0 {
+			return
+		}
+		fmt.Fprintf(&b, "\n%s（%s）\n", title, hint)
+		for i, it := range list {
+			if i >= topN {
+				fmt.Fprintf(&b, "- 另有 %d 条同类，`mnemo feedback gaps --replay` 看全\n", len(list)-topN)
+				break
+			}
+			fmt.Fprintf(&b, "- %s（×%d · 项目 %s）\n", oneLine(it.Query, 60), it.Times, it.Project)
+		}
+	}
+	writeBucket("该换说法", "词在库里，整串没命中 → 加同义或换个问法", rephrase)
+	writeBucket("该补语料", "连实词都没有 → 库里真没有这件事", missing)
+	writeBucket("机制侧", "库里有、注入/mode 没给 → 不是语料问题，先看闸门", gate)
+	b.WriteString("\n裁决方式：`mnemo note state <id> accepted` 留用，`rejected` 丢弃。\n")
+	text := b.String()
+
+	// 判重按**草稿要点**而不是逐字（2026-12-07 踩到两次）：
+	//   ① AddNote 会掐掉正文尾部换行 —— 拿全文逐字比永远不中；
+	//   ② 周任务每周跑，`×次数` 这类计数每周都会变，逐字比等于每周长一张新待办，
+	//      而待办列表被同一个东西填满之后人就不看了。
+	// 所以键 = 各档列出的那几条查询（排序后），计数变了也算同一张。
+	key := draftKey(rephrase, missing, gate, topN)
+	var dup int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE kind='todo' AND tags_json LIKE ?1`,
+		"%\"key\":\""+key+"\"%").Scan(&dup); err != nil {
+		return err
+	}
+	if dup > 0 {
+		fmt.Fprintf(out, "已有一张同样的草稿（要点相同，%d 张），这次不重复写\n", dup)
+		return nil
+	}
+	id, err := db.AddNote(store.Note{
+		Project: currentProject(""),
+		Kind:    "todo",
+		State:   "pending",
+		Text:    text,
+		Tags:    `{"via":"weekly-gaps-draft","key":"` + key + `"}`,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "已记下草稿 #%d（pending，人裁决后才算数）\n", id)
+	fmt.Fprintln(out, text)
+	return nil
+}
+
+// draftKey 草稿要点键：各档列出的那几条查询（排序后）的短哈希。
+//
+// 只取"人会去裁决的那几条"（topN × 三档），所以同一批零命中重复跑出的是同一个键；
+// 而 `×次数` 变一变、多一条同类在列表之外，都不会让草稿重写一遍。
+func draftKey(rephrase, missing, gate []GapItem, topN int) string {
+	pick := func(list []GapItem) []string {
+		out := make([]string, 0, len(list))
+		for i, it := range list {
+			if i >= topN {
+				break
+			}
+			out = append(out, it.Query)
+		}
+		sort.Strings(out)
+		return out
+	}
+	all := append(append(pick(rephrase), pick(missing)...), pick(gate)...)
+	sort.Strings(all)
+	sum := sha1.Sum([]byte(strings.Join(all, "\u0000")))
+	return hex.EncodeToString(sum[:6])
 }
