@@ -18,8 +18,8 @@ func writeJudge(t *testing.T, body string) string {
 	return p
 }
 
-// TestJudgeInjectRows 语义判官的契约：只判有 expect_facts 的条目、漏回的不计入分母、
-// 批处理非零退出但写出了结果文件时仍然继续（429/超时是常态）。
+// TestJudgeInjectRows 语义判官的契约：逐 (行, fact) 判、任一条没回 → 该行 skipped、
+// 任一条 YES → 该行 YES；批处理非零退出但写出了结果文件时仍然继续（429/超时是常态）。
 func TestJudgeInjectRows(t *testing.T) {
 	judge := writeJudge(t, `#!/bin/sh
 in="$1"; out="$2"
@@ -29,25 +29,41 @@ src,dst=sys.argv[1],sys.argv[2]
 rows=[json.loads(l) for l in open(src) if l.strip()]
 with open(dst,'w') as f:
     for r in rows:
-        if r["i"] == 2:      # 故意漏一条：模拟 429
+        if r["i"] == 3:          # 故意漏一行：模拟 429（整行都不回）
             continue
-        hit = "记忆块里确实有" in r["payload"]
-        f.write(json.dumps({"i":r["i"],"ok":True,"out":"YES" if hit else "NO"})+"\n")
-sys.exit(1)                  # 批处理有失败条目时不返回 0
+        p = r["payload"]
+        sent = p.split("待查句：",1)[1].split("\n",1)[0] if "待查句：" in p else ""
+        block = p.split("记忆块：",1)[1] if "记忆块：" in p else ""
+        hit = bool(sent) and sent in block
+        f.write(json.dumps({"i":r["i"],"k":r["k"],"ok":True,"out":"YES" if hit else "NO"})+"\n")
+sys.exit(1)                      # 批处理有失败条目时不返回 0
 PY
 `)
 	rows := []injectRow{
-		{Q: "q0", Facts: []string{"A"}, Got: "记忆块里确实有 A 的内容"},
-		{Q: "q1", Facts: []string{"B"}, Got: "完全无关"},
-		{Q: "q2", Facts: []string{"C"}, Got: "记忆块里确实有 C 的内容"}, // 判官漏回
-		{Q: "q3", Got: "没有 expect_facts 的条目"},                 // 不该进分母
+		// 行 0：两个 fact，第二个命中 → 行 YES
+		{Q: "q0", Facts: []string{"A", "B"}, Got: "记忆块里确实有 B 的内容"},
+		// 行 1：一条都没命中 → 行 NO
+		{Q: "q1", Facts: []string{"C"}, Got: "完全无关"},
+		// 行 2：两个 fact，第一个命中 → 行 YES
+		{Q: "q2", Facts: []string{"D", "E"}, Got: "记忆块里确实有 D 的内容"},
+		// 行 3：判官整行漏回 → 不进分母
+		{Q: "q3", Facts: []string{"F"}, Got: "记忆块里确实有 F 的内容"},
+		// 行 4：没有 expect_facts → 不进分母
+		{Q: "q4", Got: "没有 expect_facts 的条目"},
 	}
 	yes, n, skipped, err := judgeInjectRows(rows, judge+" {in} {out}")
 	if err != nil {
 		t.Fatalf("判官非零退出但有结果文件时不该报错：%v", err)
 	}
-	if yes != 1 || n != 2 || skipped != 1 {
-		t.Fatalf("判官口径不对：yes=%d n=%d skipped=%d（应为 1/2/1）", yes, n, skipped)
+	if yes != 2 || n != 3 || skipped != 1 {
+		t.Fatalf("行口径不对：yes=%d n=%d skipped=%d（应为 2/3/1）", yes, n, skipped)
+	}
+	// fact 级诊断：行 0 的第一条 fact 是 NO、第二条是 YES —— 只判 Facts[0] 的实现会算成 NO
+	if len(rows[0].FactJudged) != 2 || rows[0].FactJudged[0].Verdict != "no" || rows[0].FactJudged[1].Verdict != "yes" {
+		t.Fatalf("逐 fact 诊断不对：%+v", rows[0].FactJudged)
+	}
+	if rows[2].FactJudged[0].Verdict != "yes" {
+		t.Fatalf("行 2 的第一条 fact 应判 YES：%+v", rows[2].FactJudged)
 	}
 }
 

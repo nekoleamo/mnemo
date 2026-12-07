@@ -578,4 +578,19 @@ func TestInjectJudgeRecordedAndGuarded(t *testing.T) {
 	if warnCalls != 0 || !strings.Contains(buf.String(), "判官换了") {
 		t.Fatalf("换判官不该报跌、应提示不可比：\n%s", buf.String())
 	}
+
+	// ④ 判官分母变了（免费档限流：58 条 → 37 条）：按条数比会报"掉 17 条"，必须走不可比分支
+	if err := db.SaveInjectRecord(store.InjectRecord{
+		Set: set, Tier: "pro", N: 58, SessionN: 58, SessionHit: 44,
+		FactN: 58, FactHit: 25, JudgeN: 37, JudgeHit: 24, JudgeSkipped: 21,
+		JudgeCmd: "free-batch.py --model aiping/Qwen3.5-Flash", AvgBytes: 1092,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	warnCalls = 0
+	injectFreshCheck(&buf, warn, okf, db)
+	if warnCalls != 0 || !strings.Contains(buf.String(), "判官分母变了") {
+		t.Fatalf("判官分母变了应走不可比分支（不报跌）：\n%s", buf.String())
+	}
 }

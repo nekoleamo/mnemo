@@ -234,6 +234,9 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 			// 语义口径单独一段（2026-12-07）：字面口径量的是逐字子串，卡摘要一改写就把
 			// "模型其实读到了"记成漏。两个数并列，谁掉了看谁。
 			line += fmt.Sprintf(" · 语义判官 %s", countPct(last.JudgeHit, last.JudgeN))
+			if last.JudgeSkipped > 0 {
+				line += fmt.Sprintf("（判官漏回 %d 条，未计入分母）", last.JudgeSkipped)
+			}
 		}
 		if last.Runs > 1 {
 			line += fmt.Sprintf("（%d 次中位）", last.Runs)
@@ -280,6 +283,14 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 		noise := 2
 		if last.Runs > 1 && prev.Runs > 1 {
 			noise = 1
+		}
+		// 判官分母变了 = 不可比（2026-12-08 审查 B4）：免费档限流会让 JudgeN 从 58 掉到 37，
+		// 41/58 → 24/37 按条数比就是"掉 17 条"的假退化。先判分母，再判涨跌。
+		if prev.JudgeN > 0 && last.JudgeN > 0 && prev.JudgeN != last.JudgeN {
+			ok("%s —— 判官分母变了（%d→%d），语义比率 %s → %s（不可按条数比）",
+				line, prev.JudgeN, last.JudgeN,
+				countPct(prev.JudgeHit, prev.JudgeN), countPct(last.JudgeHit, last.JudgeN))
+			continue
 		}
 		// 语义口径也守着（2026-12-07）：字面口径会被摘要改写"稳"住，语义掉了才是真掉了。
 		if prev.JudgeN > 0 && last.JudgeN > 0 && prev.JudgeHit-last.JudgeHit > noise {

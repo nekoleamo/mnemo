@@ -25,15 +25,16 @@ type InjectRecord struct {
 	// 语义判官口径（2026-12-07，`--judge-cmd` 跑过才有）：
 	// 字面口径量的是逐字子串，而注入块渲染的是改写摘要 —— 同一块字面 43% / 语义 71%，
 	// 前者会把"模型其实读到了"记成漏。两个数都留：谁变了都能在趋势里看见。
-	JudgeN     int     `json:"judge_n,omitempty"`   // 判官给了结论的条数（漏回的不计入分母）
-	JudgeHit   int     `json:"judge_hit,omitempty"` // 判官判 YES 的条数
-	JudgeCmd   string  `json:"judge_cmd,omitempty"` // 判官命令（截断）：换判官 = 换口径，别混着比
-	AvgBytes   int     `json:"avg_bytes"`
-	AvgItems   float64 `json:"avg_items"`
-	Budget     int     `json:"budget,omitempty"` // 注入字节预算：800 与 1200 的命中数不是同一件事
-	Empty      int     `json:"empty_blocks"`     // 空块或漏命中
-	SessionsAt int     `json:"sessions_at"`      // 跑的时候库里有几个会话
-	CreatedAt  int64   `json:"created_at"`
+	JudgeN       int     `json:"judge_n,omitempty"`       // 判官给了结论的条数（漏回的不计入分母）
+	JudgeHit     int     `json:"judge_hit,omitempty"`     // 判官判 YES 的条数
+	JudgeCmd     string  `json:"judge_cmd,omitempty"`     // 判官命令（截断）：换判官 = 换口径，别混着比
+	JudgeSkipped int     `json:"judge_skipped,omitempty"` // 判官没回的条数（限流时会出现）：分母已扣掉它们
+	AvgBytes     int     `json:"avg_bytes"`
+	AvgItems     float64 `json:"avg_items"`
+	Budget       int     `json:"budget,omitempty"` // 注入字节预算：800 与 1200 的命中数不是同一件事
+	Empty        int     `json:"empty_blocks"`     // 空块或漏命中
+	SessionsAt   int     `json:"sessions_at"`      // 跑的时候库里有几个会话
+	CreatedAt    int64   `json:"created_at"`
 }
 
 const (

@@ -253,7 +253,7 @@ func benchInjectCmd() *cobra.Command {
 					Set: setPath, N: len(rows), Runs: nRuns, Tier: effectiveTierOf(wdb),
 					SessionN: nSess, SessionHit: hitSess,
 					FactN: nFacts, FactHit: hitFacts,
-					JudgeN: judgeN, JudgeHit: judgeYes, JudgeCmd: oneLine(judgeCmd, 120),
+					JudgeN: judgeN, JudgeHit: judgeYes, JudgeSkipped: judgeSkipped, JudgeCmd: oneLine(judgeCmd, 120),
 					AvgBytes: totalBytes / len(rows), AvgItems: float64(totalItems) / float64(len(rows)),
 					Budget: budget, Empty: len(fails), SessionsAt: sessionsAt,
 				}
@@ -343,6 +343,15 @@ type injectRow struct {
 	Items    int      `json:"items"`
 	HitSess  bool     `json:"hit_session"`
 	HitFacts int      `json:"hit_facts"`
+	// FactJudged 判官逐 fact 的结论（`--judge-cmd` 跑过才有）：白送诊断粒度 ——
+	// 行口径只看"任一 fact 命中"，但排查时要知道是哪一句没被读到。
+	FactJudged []factVerdict `json:"fact_judged,omitempty"`
+}
+
+// factVerdict 判官对一条 fact 的结论（"没回" 也记，便于看出是判官掉线还是真没命中）。
+type factVerdict struct {
+	Fact    string `json:"fact"`
+	Verdict string `json:"verdict"` // yes | no | skipped
 }
 
 // judgePrompt 判官看到的问法（固定模板，别让调用方自己编：不固定的提问等于每次换一把尺）。
@@ -419,14 +428,21 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 		return 0, 0, 0, err
 	}
 	w := bufio.NewWriter(f)
+	// 逐 (行, fact) 出一条：字面口径判的是"任一 fact 命中"，判官也必须判每一条 ——
+	// 只判 Facts[0] 是两把尺（2026-12-08 审查 B5；inject-notes 一行 2 条、slices 一行 2 条）。
 	for i, r := range rows {
 		if len(r.Facts) == 0 {
 			continue // 这条集没有 expect_facts：判官无事可做
 		}
-		payload := fmt.Sprintf(judgePrompt, r.Facts[0], clipRunes(r.Got, 1400))
-		line, _ := json.Marshal(map[string]any{"i": i, "payload": payload})
-		w.Write(line)
-		w.WriteByte('\n')
+		for k, fact := range r.Facts {
+			if strings.TrimSpace(fact) == "" {
+				continue
+			}
+			payload := fmt.Sprintf(judgePrompt, fact, clipRunes(r.Got, 1400))
+			line, _ := json.Marshal(map[string]any{"i": i, "k": k, "payload": payload})
+			w.Write(line)
+			w.WriteByte('\n')
+		}
 	}
 	if err := w.Flush(); err != nil {
 		f.Close()
@@ -452,7 +468,8 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 	defer of.Close()
 	sc := bufio.NewScanner(of)
 	sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
-	verdict := map[int]bool{}
+	type ik struct{ i, k int }
+	verdict := map[ik]bool{}
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -460,6 +477,7 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 		}
 		var row struct {
 			I   *int   `json:"i"`
+			K   *int   `json:"k"`
 			Out string `json:"out"`
 			OK  *bool  `json:"ok"`
 		}
@@ -469,24 +487,48 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 		if row.OK != nil && !*row.OK {
 			continue
 		}
+		k := 0
+		if row.K != nil {
+			k = *row.K
+		}
 		if v, ok := judgeVerdict(row.Out); ok {
-			verdict[*row.I] = v
+			verdict[ik{*row.I, k}] = v
 		}
 	}
 	if err := sc.Err(); err != nil {
 		return 0, 0, 0, err
 	}
-	for i, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		if len(r.Facts) == 0 {
 			continue
 		}
-		v, ok := verdict[i]
-		if !ok {
+		rowYes, missing := false, false
+		r.FactJudged = make([]factVerdict, 0, len(r.Facts))
+		for k, fact := range r.Facts {
+			if strings.TrimSpace(fact) == "" {
+				continue
+			}
+			v, ok := verdict[ik{i, k}]
+			switch {
+			case !ok:
+				missing = true
+				r.FactJudged = append(r.FactJudged, factVerdict{Fact: fact, Verdict: "skipped"})
+			case v:
+				rowYes = true
+				r.FactJudged = append(r.FactJudged, factVerdict{Fact: fact, Verdict: "yes"})
+			default:
+				r.FactJudged = append(r.FactJudged, factVerdict{Fact: fact, Verdict: "no"})
+			}
+		}
+		// 任一条 fact 没回 → 整行算 skipped：行口径既然要求"任一命中"，
+		// 缺一条就无法判定（把缺的当 NO 会把命中率往下拽成假数）。
+		if missing {
 			failed++
-			continue // 判官漏回这条：不计入分母（宁可少一条，也不把它算成 NO）
+			continue
 		}
 		n++
-		if v {
+		if rowYes {
 			yes++
 		}
 	}
