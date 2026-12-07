@@ -19,7 +19,7 @@
 ## 1. 决策树（agent 照这个顺序判断）
 
 ```
-① mnemo version？                 → 没有：按 README §五「安装与上手」装（curl/iwr），或问用户要不要装
+① mnemo version？                 → 没有：按 README §四「安装与上手」装（curl/iwr），或问用户要不要装
 ② mnemo status --json？           → 失败:「找不到库」→ 走 ③；成功: 有 sources 吗？
 ③ mnemo setup --json             → 一次搞定：探测源 + 首索引 + 写 MCP 配置 + 装钩子/技能
 ④ 会话数 = 0？                    → 是：问用户 harness 会话目录在哪 → init --pi-root/--claude-root <目录>
