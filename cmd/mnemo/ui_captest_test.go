@@ -291,7 +291,8 @@ func TestUIMaintainConfirmSaysWhatItWillDo(t *testing.T) {
 		t.Fatalf("bench schedule: %v\n%s", err, out)
 	}
 	body = doUI(t, h, "GET", "/maintain/confirm", uiTestHost).Body.String()
-	if !strings.Contains(body, "后台跑一次 bench eval") {
-		t.Fatalf("登记了定期评测应写明会后台跑：\n%s", body)
+	// 文案随多集登记改了：现在要说清"到期几套、按顺序跑"（以前只可能有一套）
+	if !strings.Contains(body, "评测到期") || !strings.Contains(body, "后台按顺序跑") {
+		t.Fatalf("登记了定期评测应写明会后台按顺序跑：\n%s", body)
 	}
 }

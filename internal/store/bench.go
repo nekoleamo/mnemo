@@ -29,7 +29,14 @@ type BenchResult struct {
 	R8Set bool    `json:"r8_set"`
 	// Project 这次评测用的笔记偏置口径（v17）：线上是 cwd 的目录名，旧 bench 是空串。
 	// 空串与"老的、没记过的行"不可区分 —— 显示时只在非空时打出来。
-	Project    string `json:"project,omitempty"`
+	Project string `json:"project,omitempty"`
+	// v20 成绩归因四列：空串 = v20 之前的旧行（不可归因、不作地板）。
+	// 为什么必须有它们（2026-12-06 复核）：成绩不可归因时，"库里的数是旧版本跑的"
+	// 这件事只能靠人去记；而文档、库内、真机三套数就是这么分叉的。
+	Version    string `json:"mnemo_version,omitempty"` // 跑评测的二进制版本（git describe / release tag）
+	Commit     string `json:"build_commit,omitempty"`  // 该二进制的构建 commit
+	BinPath    string `json:"bin_path,omitempty"`      // 实际被评测的那个二进制路径
+	Snapshot   string `json:"db_snapshot,omitempty"`   // 跑评测用的库（快照路径；活库也记，但 doctor 另有口径）
 	Tier       string `json:"tier"`
 	Mode       string `json:"mode,omitempty"`
 	SessionsAt int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
@@ -41,7 +48,18 @@ type BenchResult struct {
 // 只留最新：这些数字的用途是"体检时和现状对照"，不是历史档案 ——
 // 历史另存一行到 $MNEMO_HOME/trend/bench.jsonl（`AppendBenchTrend`，每次 --save 追加）。
 // 留全量会让 doctor 读得越来越慢，而那点历史只有趋势页要。
-func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessionsAt int) error {
+// BenchProvenance 这次评测的"谁跑的、跑在哪"（v20 起随每行落库）。
+//
+// 三个都空 = 老行为；调用方应当总是填满 —— doctor 会把空版本的行标成"不可归因、不作地板"，
+// 而不是把它们混进"成绩是否过期"的判定。
+type BenchProvenance struct {
+	Version  string
+	Commit   string
+	BinPath  string
+	Snapshot string
+}
+
+func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessionsAt int, p BenchProvenance) error {
 	tx, err := d.w.Begin()
 	if err != nil {
 		return err
@@ -79,9 +97,11 @@ func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessio
 			r8 = r.R8
 		}
 		if _, err := tx.Exec(`INSERT INTO bench_results
-			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at, r8, project)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, now, r8, r.Project); err != nil {
+			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at,
+			 r8, project, mnemo_version, build_commit, bin_path, db_snapshot)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, now,
+			r8, r.Project, p.Version, p.Commit, p.BinPath, p.Snapshot); err != nil {
 			return err
 		}
 	}
@@ -105,6 +125,10 @@ type BenchTrend struct {
 	R8Set    bool    `json:"r8_set,omitempty"`  // 没有多真值条目时不写这个字段
 	Project  string  `json:"project,omitempty"` // v17：这次跑的 project 口径
 	Sessions int     `json:"sessions"`
+	// v20：版本 + 快照。有了它们，"这条火花线是不是同一批代码跑出来的"才有答案。
+	Version  string `json:"version,omitempty"`
+	Commit   string `json:"commit,omitempty"`
+	Snapshot string `json:"snapshot,omitempty"`
 }
 
 // AppendBenchTrend 往 $MNEMO_HOME/trend/bench.jsonl 追加一行（O_APPEND，崩溃最多留半行）。
@@ -132,7 +156,8 @@ func AppendBenchTrend(home string, t BenchTrend) error {
 // LatestBenchResults 每套集的最新一行（按 set 聚合，含"合计"行）。
 func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 	rows, err := d.r[0].Query(`SELECT set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms,
-		tier, COALESCE(mode,''), sessions_at, created_at, r8, COALESCE(project,'')
+		tier, COALESCE(mode,''), sessions_at, created_at, r8, COALESCE(project,''),
+		COALESCE(mnemo_version,''), COALESCE(build_commit,''), COALESCE(bin_path,''), COALESCE(db_snapshot,'')
 		FROM bench_results ORDER BY set_path, tier, kind`)
 	if err != nil {
 		return nil, err
@@ -143,7 +168,8 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		var r BenchResult
 		var r8 sql.NullFloat64
 		if err := rows.Scan(&r.Set, &r.Kind, &r.N, &r.Hit1, &r.Hit3, &r.Hit8, &r.MRR, &r.FP,
-			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt, &r8, &r.Project); err != nil {
+			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt, &r8, &r.Project,
+			&r.Version, &r.Commit, &r.BinPath, &r.Snapshot); err != nil {
 			return nil, err
 		}
 		if r8.Valid {

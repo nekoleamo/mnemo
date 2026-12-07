@@ -325,10 +325,19 @@ func conflictLines(h Hit) []string {
 }
 
 func refOf(h Hit) string {
+	ref := short(h.SessionID)
 	if h.Event.TurnIdx > 0 {
-		return fmt.Sprintf("%s#%d", short(h.SessionID), h.Event.TurnIdx)
+		ref = fmt.Sprintf("%s#%d", ref, h.Event.TurnIdx)
 	}
-	return short(h.SessionID)
+	// 机器自动接受的笔记打个"(待核)"（默认关：`MNEMO_NOTE_STATE_TAG=1` 打开）。
+	//
+	// 为什么默认关：它按定义不改变排序与命中（只多 7 个字节），而注入预算是硬上限 ——
+	// 2026-12-07 的 A/B（en-holdout + inject-notes × 两档）显示命中逐个不变、
+	// 字节 +0.4~1.3%，也就是说"现在的收益为零、代价是预算"。要开先在单机上量一轮。
+	if h.Provisional && NoteStateTagOn() {
+		ref += "(待核)"
+	}
+	return ref
 }
 
 func short(s string) string {
@@ -362,9 +371,9 @@ func firstLine(s string, n int) string {
 	return s
 }
 
-func firstBytes(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return trimBrokenTail(s[:n]) + "…"
-}
+// NoteStateTagOn `MNEMO_NOTE_STATE_TAG=1` 时给机器自动接受的笔记打"(待核)"。
+//
+// 导出出来是因为**注入块有自己的渲染器**（`cmd/mnemo/inject.go` 的 renderInject：
+// 笔记渲染成「正文 · 项目 · 短 id」，不走 refOf）。两处都要能问同一个开关 ——
+// 只改一处的结果是"recall 里看得见待核、注入里看不见"，而注入才是模型每轮真正读到的。
+func NoteStateTagOn() bool { return envInt("MNEMO_NOTE_STATE_TAG", 0) == 1 }

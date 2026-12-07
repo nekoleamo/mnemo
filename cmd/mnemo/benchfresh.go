@@ -29,6 +29,18 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 		return
 	}
 	now := time.Now().UnixMilli()
+	// v20：没有版本标记的行不可归因（不知道是哪个二进制跑的），只能作历史参考。
+	// 用 · info 而不是 ⚠：这些行在库里的存在是**既成事实**，天天亮红灯只会让人关掉体检。
+	var unattributed []string
+	for _, sc := range scores {
+		if sc.Tot.Version == "" {
+			unattributed = append(unattributed, sc.Name())
+		}
+	}
+	if len(unattributed) > 0 {
+		fmt.Fprintf(out, "· 评测成绩 %d/%d 组没有版本标记（v20 之前跑的）：不可归因、不作地板 → %s\n",
+			len(unattributed), len(scores), strings.Join(unattributed, " · "))
+	}
 	for _, sc := range scores {
 		score := sc.Line()
 		level, note := sc.Stale(total, gap, stale, now)
@@ -86,6 +98,10 @@ func (b benchScore) Line() string {
 	// 笔记类集在两个口径下差 2 条，所以成绩后面必须带上它，否则前后两次没法比。
 	if b.Tot.Project != "" {
 		s += " · project=" + b.Tot.Project
+	}
+	// v20：版本是"这分数还算不算数"的第一判据，有就一定要打出来。
+	if b.Tot.Version != "" {
+		s += " · " + b.Tot.Version
 	}
 	return s
 }
@@ -353,4 +369,75 @@ func evalManifestSets(dir string) (sets map[string]bool, known bool) {
 // 库里存的是绝对路径 `…/bench/golden/needles-950.jsonl`，两边要能对上。
 func setBaseName(p string) string {
 	return strings.TrimSuffix(filepath.Base(p), ".jsonl")
+}
+
+// checkEvalSnapshots 体检里的「临时目录里躺着多少评测快照」。
+//
+// 为什么要它（2026-12-06）：/tmp 下堆了 8 份 ~940 MB 的快照（约 7.5 GB，系统盘只剩 28 Gi），
+// 每份都带一张名片，看起来"库里有成绩、不过期"，而实际证据早就和现状脱钩。
+// 约定：评测快照一律用 `mnemo db backup --keep 3` 产出（它按保留数清理），不再手造。
+// 超过 7 天就提示清理 —— 不自动删：快照是别人正在跑的一次实验的证据。
+func checkEvalSnapshots(out io.Writer, warn, ok func(string, ...any)) {
+	// macOS 上 os.TempDir() 是 /var/folders/…，而人把快照放在 /tmp（同一块盘的另一条路径）。
+	// 两边都扫（按真实路径去重）—— 只扫 os.TempDir() 会漏掉真机上那 8 份 ~940 MB 的快照。
+	snap := evalSnapshots([]string{os.TempDir(), "/tmp"}, 7*24*time.Hour)
+	if snap.n == 0 {
+		return
+	}
+	if len(snap.stale) == 0 {
+		ok("评测快照 %d 份 · %s（都在 7 天内）", snap.n, humanBytes(snap.bytes))
+		return
+	}
+	warn("评测快照 %d 份共 %s，其中 %d 份超过 7 天：%s → 约定的做法是 mnemo db backup --keep 3（自动留最近 3 份）",
+		snap.n, humanBytes(snap.bytes), len(snap.stale), strings.Join(snap.stale, " · "))
+}
+
+// evalSnapshotSet 扫描结果（体检只打印，不删：快照是别人正在跑的一次实验的证据）。
+type evalSnapshotSet struct {
+	n     int
+	bytes int64
+	stale []string
+}
+
+// evalSnapshots 数一批目录里的评测快照（".db" + 同名 ".snapshot" 名片）。
+func evalSnapshots(dirs []string, olderThan time.Duration) evalSnapshotSet {
+	var out evalSnapshotSet
+	seen := map[string]bool{}
+	cutoff := time.Now().Add(-olderThan)
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasSuffix(name, ".db") {
+				continue
+			}
+			p := filepath.Join(dir, name)
+			real, err := filepath.EvalSymlinks(p)
+			if err != nil {
+				real = p
+			}
+			if seen[real] {
+				continue // /tmp 与 os.TempDir() 常常是同一个地方的两条路径
+			}
+			seen[real] = true
+			m, hasMark := readSnapshotMarker(p)
+			if !hasMark {
+				continue // 不是评测快照（临时小库、别人的文件），不碰
+			}
+			fi, err := os.Stat(p)
+			if err != nil {
+				continue
+			}
+			out.n++
+			out.bytes += fi.Size()
+			if time.UnixMilli(m.At).Before(cutoff) {
+				out.stale = append(out.stale, fmt.Sprintf("%s（%s，%s 冻结）", name,
+					humanBytes(fi.Size()), time.UnixMilli(m.At).Format("01-02 15:04")))
+			}
+		}
+	}
+	return out
 }

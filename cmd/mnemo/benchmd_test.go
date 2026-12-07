@@ -30,12 +30,12 @@ func TestModelLsFromBench(t *testing.T) {
 	// 造一次 paraphrase-60 的两档成绩
 	if err := db.SaveBenchResults("bench/golden/paraphrase-60.jsonl", "base", "", []store.BenchResult{
 		{N: 28, Hit1: 5, Hit3: 13, Hit8: 18},
-	}, 600); err != nil {
+	}, 600, store.BenchProvenance{Version: "test-build", Commit: "test"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SaveBenchResults("bench/golden/paraphrase-60.jsonl", "pro", "", []store.BenchResult{
 		{N: 28, Hit1: 10, Hit3: 21, Hit8: 27},
-	}, 600); err != nil {
+	}, 600, store.BenchProvenance{Version: "test-build", Commit: "test"}); err != nil {
 		t.Fatal(err)
 	}
 

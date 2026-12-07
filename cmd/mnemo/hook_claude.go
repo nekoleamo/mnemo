@@ -43,7 +43,10 @@ func claudeHookCommand(exe, dbPath string) string {
 	if abs, err := filepath.Abs(dbPath); err == nil {
 		dbPath = abs
 	}
-	return fmt.Sprintf("%s inject --db %s --budget %d --stdin-json prompt", exe, dbPath, DefaultInjectBudget)
+	// --hook per_turn：这条钩子挂在 UserPromptSubmit 上，每轮都触发（不是会话开头那一次）。
+	// 不传它，inject_log.hook 就恒为 session_start，"两种时机的采纳率"永远分不开。
+	return fmt.Sprintf("%s inject --db %s --budget %d --hook per_turn --stdin-json prompt",
+		exe, dbPath, DefaultInjectBudget)
 }
 
 // mergeClaudeHook 把注入钩子合并进 settings.json（幂等）。

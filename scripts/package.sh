@@ -12,8 +12,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ver="${1:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.0.1-dev)}"
-commit="$(git rev-parse --short HEAD 2>/dev/null || echo none)"
-stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# 版本 stamp 只有一个来源（scripts/ldflags.sh）：开发构建走 local/mnemo-dev.sh 也用它，
+# 两边拼法不同的话，doctor 的"入口版本对照"比的就是两个口径。
+ldflags="$(sh scripts/ldflags.sh "$ver")"
 out="dist/${ver}"
 
 rm -rf "$out"
@@ -29,8 +30,6 @@ targets=(
   "linux/arm64"
   "windows/amd64"
 )
-
-ldflags="-s -w -X main.version=${ver} -X main.commit=${commit} -X main.builtAt=${stamp}"
 
 for t in "${targets[@]}"; do
   os="${t%%/*}"

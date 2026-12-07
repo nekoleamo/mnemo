@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -472,6 +473,14 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 		// 评测成绩也当派生层看：它是"某时刻对某份语料"的快照，语料变了就不再代表现状
 		benchFreshCheck(w, warn, ok, db, int(counts.Sessions), derivedGap,
 			time.Duration(derivedStaleHours)*time.Hour)
+		// 快照卫生：临时目录里躺着的评测快照（>7 天就该清，因为"库里有成绩"可能是假象）
+		checkEvalSnapshots(w, warn, ok)
+		// 文档里的基线表必须与库逐格一致（它是"数字口径唯一出处"，漂了就是第二套数）
+		checkBaselineDoc(w, warn, ok, db)
+		// 父子边 + 每个非内置源的库增重（"已启用"这三个字不算信息）
+		checkSessionTree(w, warn, ok, db)
+		// 周回归的"上次成功时间"（trend/weekly.jsonl）：没有它，停摆只能靠人发现
+		checkWeeklyRun(w, warn, ok)
 		// 域包 ↔ 评测集成对（§5.8 第一条失败模式：换域后没人量）
 		domainFreshCheck(w, warn, ok, db)
 		// 注入质量趋势：每轮都付的成本，改好改坏靠这两条命中率才能看见
@@ -602,7 +611,8 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	checkSchemaDrift(out, warn, db)
 	checkBinaryMismatch(out, warn, db)
 	if home, err := os.UserHomeDir(); err == nil {
-		checkInjectHook(out, warn, ok, home)
+		checkEntryChain(out, warn, ok, home, db.Path())
+		checkInjectHook(out, warn, ok, home, db.Path())
 		if exe, err := os.Executable(); err == nil {
 			checkClaudeHook(out, ok, home, db.Path(), exe)
 		}
@@ -1370,6 +1380,81 @@ func checkBinaryMismatch(out io.Writer, warn func(string, ...any), db *store.DB)
 		onPath, self)
 }
 
+// checkEntryChain 真机链路对照：钩子 / MCP 配置 / PATH / 安装位 / 本进程各指向哪个二进制、哪个版本。
+//
+// 为什么要它（2026-12-06 实测）：三个入口跑三个不同二进制 —— 安装位 ~/.local/bin/mnemo = v0.4.4
+// （落后 HEAD 36 个提交）、仓库 ./mnemo = dev、bin/mnemo = dev；MCP 的 command 与钩子各指一边。
+// 而 doctor 本来只能看到「本进程」这一格，于是「本地全绿、真机在跑旧版」这种偏差永远发现不了。
+// 开发构建（version 还是 0.0.1-dev）不参比：它本来就不该在真机链路上，只提示一句。
+func checkEntryChain(out io.Writer, warn func(string, ...any), ok func(string, ...any), home, dbPath string) {
+	self, _ := os.Executable()
+	type row struct{ label, bin, ver string }
+	var rows []row
+	idx := map[string]int{} // 同一路径只占一行：标签合并（PATH 与安装位常常就是同一个文件）
+	add := func(label, bin string) {
+		if bin == "" {
+			return
+		}
+		if i, ok := idx[bin]; ok {
+			rows[i].label += "/" + label
+			return
+		}
+		ver := binVersionLine(bin)
+		if self != "" && sameFile(bin, self) {
+			ver = selfVersionLine()
+		}
+		idx[bin] = len(rows)
+		rows = append(rows, row{label, bin, ver})
+	}
+	add("本进程", self)
+	if p, err := exec.LookPath("mnemo"); err == nil {
+		add("PATH", p)
+	}
+	add("安装位", resolveInstallBin(home))
+	if b, err := os.ReadFile(hookPath(home)); err == nil {
+		hook := string(b)
+		add("注入钩子", hookRenderedBin(hook))
+		// 库也要对得上：钩子查一个库、MCP/CLI 查另一个库，召回看着能用只是少了全部语料。
+		if hdb := hookRenderedConst(hook, "RENDERED_DB"); hdb != "" && !sameFile(hdb, dbPath) {
+			warn("注入钩子里的库是 %s，本次体检的库是 %s → 两边不一致（注入与 MCP/CLI 各查各的）→ mnemo setup --force-hook",
+				hdb, dbPath)
+		}
+	}
+	for _, m := range mcpCommands() {
+		add("MCP("+m.Label+")", m.Bin)
+	}
+
+	var b strings.Builder
+	for _, r := range rows {
+		ver := r.ver
+		if ver == "" {
+			ver = "版本取不到"
+		} else if i := strings.Index(ver, " ("); i > 0 {
+			ver = ver[:i] // 只显示版本号：schema 那一行由别的检查项负责，别在这里说两遍
+		}
+		fmt.Fprintf(&b, "· %s → %s（%s）\n", r.label, r.bin, ver)
+	}
+	if version == "0.0.1-dev" || version == "" {
+		fmt.Fprintf(out, "· 入口：当前跑的是开发构建（不在真机链路上）；真机入口 = %s\n",
+			resolveInstallBin(home))
+		fmt.Fprint(out, b.String())
+		return
+	}
+	var diff []string
+	for _, r := range rows {
+		if r.ver != "" && r.ver != selfVersionLine() {
+			diff = append(diff, r.label+"="+r.ver)
+		}
+	}
+	fmt.Fprint(out, b.String())
+	if len(diff) == 0 {
+		ok("入口一致：%d 处都指向 %s", len(rows), selfVersionLine())
+		return
+	}
+	warn("入口版本不一致（本进程 %s；%s）→ mnemo setup --force-hook 把钩子/MCP 指回安装位 %s，并确认那里的二进制是新构建",
+		selfVersionLine(), strings.Join(diff, " · "), resolveInstallBin(home))
+}
+
 // checkSchemaDrift schema.sql 声明、但库里缺失的对象（表/视图/索引/触发器）。
 //
 // 为什么单独一条（2026-11-26 的事故）：迁移链只升级**已有**对象，从不补 schema.sql 后来
@@ -1407,4 +1492,99 @@ func newestCardAt(db *store.DB, total int) int64 {
 	var at int64
 	_ = db.R().QueryRow(`SELECT COALESCE(MAX(built_at),0) FROM cards`).Scan(&at)
 	return at
+}
+
+// checkSessionTree 父子边覆盖 + 每个源的库增重。
+//
+// 为什么这两件事必须一起报（2026-12-06）：把 wf 的 405 个会话收进来之后，"库重了多少、
+// 有多少会话挂得上父边"才是判断这一步值不值的依据；只写"源 wf 已启用"等于什么都没说。
+func checkSessionTree(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	withParent, resolvable, total, err := db.ParentCoverage()
+	if err == nil && total > 0 {
+		switch {
+		case withParent == 0:
+			fmt.Fprintln(out, "· 父子边：0 条（父会话是在 dashboard/subagent 里起的才会有）")
+		case resolvable < withParent:
+			warn("父子边 %d 条，其中 %d 条解析不到父会话（父 id 写错了？沿链证据会接到不存在的会话）",
+				withParent, withParent-resolvable)
+		default:
+			ok("父子边：%d/%d 个会话有父（%d 条边全部能解析）",
+				withParent, total, resolvable)
+		}
+	}
+	// 非内置源的体量（内置三个按源码固定，不用报）
+	srcs, err := db.SourcesAll()
+	if err != nil {
+		return
+	}
+	for _, s := range srcs {
+		if s.ID == "pi" || s.ID == "claude" || s.ID == "codex" {
+			continue
+		}
+		n, events, bytes, err := db.SourceIngestStats(s.ID)
+		if err != nil || n == 0 {
+			continue
+		}
+		wp, _, _ := db.ParentCoverageOf(s.ID)
+		pct := 0
+		if n > 0 {
+			pct = wp * 100 / n
+		}
+		fmt.Fprintf(out, "· 源 %s：%d 会话 · %d 事件 · 文本 %.1f MB · 父边覆盖 %d%%（%s）\n",
+			s.ID, n, events, float64(bytes)/(1<<20), pct, oneLine(s.Root, 48))
+	}
+}
+
+// checkWeeklyRun 周回归自检留痕（`trend/weekly.jsonl` 最后一行）。
+//
+// 为什么要它（2026-12-07）：历史上"plist 没装 + 脚本引用已删文件"造成双重静默停摆，
+// trend 几个月没长而没人发现。周任务现在每轮写一行 {at, ok, sets, injects, snapshot}，
+// doctor 读最后一行：超过 8 天没成功、或上次直接失败，就在这里报出来。
+func checkWeeklyRun(out io.Writer, warn func(string, ...any), ok func(string, ...any)) {
+	path := filepath.Join(dataRoot(), "trend", "weekly.jsonl")
+	f, err := os.Open(path)
+	if err != nil {
+		fmt.Fprintf(out, "· 周任务：没有留痕（%s 不存在）→ 先跑一次 mnemo-weekly.sh（或 --dry 看会做什么）\n", path)
+		return
+	}
+	defer f.Close()
+	// 只读最后一行：文件很小（每周一行），但用 Seek 从尾部读也就不怕它长
+	if fi, err := f.Stat(); err == nil && fi.Size() > 64<<10 {
+		_, _ = f.Seek(fi.Size()-64<<10, io.SeekStart)
+	}
+	var last string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 8<<10), 64<<10)
+	for sc.Scan() {
+		if strings.TrimSpace(sc.Text()) != "" {
+			last = sc.Text()
+		}
+	}
+	if last == "" {
+		fmt.Fprintf(out, "· 周任务：留痕文件是空的（%s）\n", path)
+		return
+	}
+	var rec struct {
+		At       int64  `json:"at"`
+		OK       bool   `json:"ok"`
+		Sets     int    `json:"sets"`
+		Injects  int    `json:"injects"`
+		Snapshot string `json:"snapshot"`
+	}
+	if json.Unmarshal([]byte(last), &rec) != nil || rec.At <= 0 {
+		fmt.Fprintf(out, "· 周任务：留痕读不出来（最后一行不是合法 JSON）→ 看一下 %s\n", path)
+		return
+	}
+	age := time.Since(time.UnixMilli(rec.At))
+	switch {
+	case !rec.OK:
+		warn("周任务上次**失败**（%s 前，%s）：看 /tmp/mnemo-weekly-*.log → 跑一次 bash ~/.pi/agent/local/mnemo-weekly.sh 复现",
+			humanAge(age), time.UnixMilli(rec.At).Format("01-02 15:04"))
+	case age > 8*24*time.Hour:
+		warn("周任务 %s 没成功过了（上次是 %s）：检查 launchd（local.pi.mnemo-weekly）与脚本自检",
+			humanAge(age), time.UnixMilli(rec.At).Format("01-02 15:04"))
+	default:
+		ok("周任务上次成功 %s（召回 %d 套 · 注入 %d 套 · 快照 %s）", humanAge(age),
+			rec.Sets, rec.Injects, rec.Snapshot)
+	}
 }

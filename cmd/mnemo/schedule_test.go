@@ -29,8 +29,8 @@ func TestBenchSchedule(t *testing.T) {
 	defer db.Close()
 
 	// 没登记：不该跑
-	if _, due := evalDue(db); due {
-		t.Fatal("没登记就不该跑")
+	if due := evalDue(db); len(due) != 0 {
+		t.Fatalf("没登记就不该跑：%v", due)
 	}
 
 	// 登记一个不存在的文件：命令要报错（维护进程 cwd 不同，路径写错很常见）
@@ -45,32 +45,32 @@ func TestBenchSchedule(t *testing.T) {
 	if !strings.Contains(out, "已登记") {
 		t.Fatalf("应报登记成功：\n%s", out)
 	}
-	got, due := evalDue(db)
-	if !due || got != set {
-		t.Fatalf("登记后应立即到期：%q %v", got, due)
+	due := evalDue(db)
+	if len(due) != 1 || due[0] != set {
+		t.Fatalf("登记后应立即到期（且只这一套）：%v", due)
 	}
 
 	// 刚跑过 → 不到期
-	if err := db.SaveBenchResults(set, "base", "", []store.BenchResult{{Set: set, Kind: "合计", N: 1}}, 1); err != nil {
+	if err := db.SaveBenchResults(set, "base", "", []store.BenchResult{{Set: set, Kind: "合计", N: 1}}, 1, store.BenchProvenance{Version: "test-build", Commit: "test"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, due := evalDue(db); due {
-		t.Fatal("刚落库的评测不该再跑")
+	if due := evalDue(db); len(due) != 0 {
+		t.Fatalf("刚落库的评测不该再跑：%v", due)
 	}
 
 	// 把落库时间改老 → 到期
 	if _, err := db.W().Exec(`UPDATE bench_results SET created_at = ?1`, time.Now().Add(-5*24*time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if _, due := evalDue(db); !due {
-		t.Fatal("超过间隔应到期")
+	if due := evalDue(db); len(due) != 1 {
+		t.Fatalf("超过间隔应到期（拿到 %v）", due)
 	}
 
 	// --off 取消
 	if out, err := runCLI(t, "bench", "schedule", "--db", dbPath, "--off"); err != nil {
 		t.Fatalf("off: %v\n%s", err, out)
 	}
-	if _, due := evalDue(db); due {
+	if due := evalDue(db); len(due) != 0 {
 		t.Fatal("取消后不该跑")
 	}
 	_ = json.Marshal

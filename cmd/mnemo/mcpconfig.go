@@ -208,12 +208,13 @@ func mergeTOML(cfg harnessConfig, exe, dbPath string, dry bool) mcpMergeResult {
 	}
 	tablePath := strings.Join(cfg.Keys, ".")
 	servers := tableAt(parsed, cfg.Keys)
+	stale := false
 	if cur, ok := servers["mnemo"].(map[string]any); ok {
 		want := mcpEntry(exe, dbPath, cfg.Label)
 		if sameMCPServer(cur, want) {
 			return mcpMergeResult{Note: "已有 mnemo 条目，未改"}
 		}
-		return mcpMergeResult{Note: fmt.Sprintf("[%s.mnemo] 已存在但指向别的库/命令，未改动（请手动改）", tablePath)}
+		stale = true
 	}
 	if dry {
 		return mcpMergeResult{Changed: true}
@@ -221,6 +222,12 @@ func mergeTOML(cfg harnessConfig, exe, dbPath string, dry bool) mcpMergeResult {
 
 	block := renderTOMLBlock(tablePath, exe, dbPath)
 	body := string(raw)
+	if stale {
+		// 指向旧二进制/旧库 → 先摘掉旧的两张表再重写。
+		// 2026-12-06 之前这里只报一句「已存在但指向别的库/命令，未改动（请手动改）」，
+		// 于是 MCP 一直指着 v0.4.4，而 setup 每次都报成功。
+		body = stripTOMLTables(body, tablePath+".mnemo")
+	}
 	if len(body) > 0 && !strings.HasSuffix(body, "\n") {
 		body += "\n"
 	}
@@ -238,6 +245,61 @@ func mergeTOML(cfg harnessConfig, exe, dbPath string, dry bool) mcpMergeResult {
 		return mcpMergeResult{Err: fmt.Errorf("追加后没找到 [%s.mnemo]，未改动", tablePath)}
 	}
 	return writeAtomic(cfg.Path, []byte(body), raw)
+}
+
+// stripTOMLTables 删掉 `[prefix]` 与 `[prefix.xxx]` 这些表（含其下的键行）。
+//
+// 只按表头切段、不碰其它表：Codex 的 config.toml 是用户自己的全局配置（注释里常有 token 说明），
+// 整体重写会丢掉这些。调用方写完还会重新解析一次，解析不过就不落盘。
+func stripTOMLTables(body, prefix string) string {
+	var out []string
+	dropping := false
+	for _, line := range strings.Split(body, "\n") {
+		if t := strings.TrimSpace(line); strings.HasPrefix(t, "[") {
+			dropping = t == "["+prefix+"]" || strings.HasPrefix(t, "["+prefix+".")
+		}
+		if !dropping {
+			out = append(out, line)
+		}
+	}
+	return strings.TrimLeft(strings.Join(out, "\n"), "\n")
+}
+
+// mcpCommand 各 harness 配置里 mnemo 条目当前指向的命令（doctor 对照入口用，只读）。
+type mcpCommand struct {
+	Label string
+	Path  string
+	Bin   string
+}
+
+// mcpCommands 读出已装配置里的 mnemo command。
+//
+// 为什么要这条对照（2026-12-06）：MCP 那条 command 指着 v0.4.4，而钩子指向另一个路径，
+// 两边各说各话，而 doctor 只能看到「本进程」这一格 —— 这种偏差永远不会被报出来。
+func mcpCommands() []mcpCommand {
+	var out []mcpCommand
+	for _, cfg := range registry() {
+		raw, err := os.ReadFile(cfg.Path)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var root map[string]any
+		if cfg.Format == FormatTOML {
+			if _, err := toml.Decode(string(raw), &root); err != nil {
+				continue
+			}
+		} else if err := json.Unmarshal(raw, &root); err != nil {
+			continue
+		}
+		e, ok := tableAt(root, cfg.Keys)["mnemo"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if bin, _ := e["command"].(string); bin != "" {
+			out = append(out, mcpCommand{Label: cfg.Label, Path: cfg.Path, Bin: bin})
+		}
+	}
+	return out
 }
 
 // tableAt 取 TOML 里的表路径（不存在返回空 map）。

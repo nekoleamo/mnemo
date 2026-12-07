@@ -41,6 +41,9 @@ type SessionRow struct {
 	EndedAt   int64
 	Turns     int
 	Title     string
+	// ParentID 父会话 id（v22）：wf 的子会话挂在父会话下面。
+	// 空 = 顶层会话（或该 harness 不提供），覆盖率由 doctor 报。
+	ParentID string
 }
 
 // EventRow 事件行。Text 超过 InlineMax 时自动外置到 event_blobs（完整原文），只在 events 留前缀。
@@ -157,13 +160,44 @@ func (d *DB) UpsertSession(s SessionRow) error {
 	// 不归一的话 `--project mnemo` 筛不到会话，而笔记/事实已经归一一半，两边判断还不一致。
 	s.Project = project.Normalize(s.Project)
 	_, err := d.w.Exec(`INSERT INTO sessions
-		(id, source_id, harness, project, cwd, started_at, ended_at, turn_count, title)
-		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+		(id, source_id, harness, project, cwd, started_at, ended_at, turn_count, title, parent_id)
+		VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
 		ON CONFLICT(id) DO UPDATE SET
 			ended_at   = MAX(sessions.ended_at, excluded.ended_at),
 			turn_count = MAX(sessions.turn_count, excluded.turn_count),
-			title      = COALESCE(NULLIF(sessions.title, ''), excluded.title)`,
-		s.ID, s.SourceID, s.Harness, s.Project, s.Cwd, s.StartedAt, s.EndedAt, s.Turns, nullIfEmpty(s.Title))
+			title      = COALESCE(NULLIF(sessions.title, ''), excluded.title),
+			-- 父边只在"新值非空"时改写：续读/重跑时取不到头行，别把已有的边抹掉
+			parent_id  = COALESCE(NULLIF(excluded.parent_id, ''), sessions.parent_id)`,
+		s.ID, s.SourceID, s.Harness, s.Project, s.Cwd, s.StartedAt, s.EndedAt, s.Turns, nullIfEmpty(s.Title), s.ParentID)
+	if err != nil {
+		return err
+	}
+	return d.inheritProject(s.ID, s.ParentID)
+}
+
+// inheritProject 父子之间的项目归属（v22）。
+//
+// 为什么要这一步（2026-12-06）：wf 子会话的 cwd 常是 worktree 或临时目录，按 cwd 归一出来的
+// project 与父会话不同 —— 而 `--project` 过滤、笔记/事实的先验权重都按 project 算，
+// 于是同一轮工作被切成两个项目，两边都只看到一半证据。
+//
+// 两个方向都要做（索引顺序不确定）：
+//  1. 子会话刚到、父已存在 → 子继承父；
+//  2. 父刚到、子已存在 → 把父的 project 推给它的子（幂等）。
+func (d *DB) inheritProject(id, parentID string) error {
+	if parentID != "" {
+		if _, err := d.w.Exec(`UPDATE sessions
+			SET project = COALESCE((SELECT NULLIF(project,'') FROM sessions WHERE id = ?2), project)
+			WHERE id = ?1 AND project <> COALESCE((SELECT project FROM sessions WHERE id = ?2), project)`,
+			id, parentID); err != nil {
+			return err
+		}
+	}
+	// 这个 id 自己可能是别人的父：把它（现在已经归好的）project 推给子会话
+	_, err := d.w.Exec(`UPDATE sessions
+		SET project = (SELECT project FROM sessions WHERE id = ?1)
+		WHERE parent_id = ?1
+		  AND project <> (SELECT project FROM sessions WHERE id = ?1)`, id)
 	return err
 }
 
@@ -312,4 +346,161 @@ func (d *DB) SessionFiles(sid string, limit int) ([]string, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// ParentCoverage 父子边的覆盖与可解析率（doctor 用）。
+//
+// 为什么要单独报（2026-12-06）：wf 子会话入库后，"有多少会话挂了父边"决定
+// "上一轮定的验收条件"这类跨会话问题能不能答；而边写坏了（父 id 对不上）比没有边更糟 ——
+// 所以除了覆盖还要报"能解析到父会话的有几条"。
+func (d *DB) ParentCoverage() (withParent, resolvable, total int, err error) {
+	if err = d.r[0].QueryRow(`SELECT COUNT(*), COALESCE(SUM(parent_id <> ''),0) FROM sessions`).
+		Scan(&total, &withParent); err != nil {
+		return 0, 0, 0, err
+	}
+	err = d.r[0].QueryRow(`SELECT COUNT(*) FROM sessions c JOIN sessions p ON p.id = c.parent_id`).Scan(&resolvable)
+	return withParent, resolvable, total, err
+}
+
+// ParentCoverageOf 某个源内的父子边覆盖（doctor 按源报）。
+func (d *DB) ParentCoverageOf(sourceID string) (withParent, total int, err error) {
+	err = d.r[0].QueryRow(`SELECT COUNT(*), COALESCE(SUM(parent_id <> ''),0) FROM sessions WHERE source_id = ?1`,
+		sourceID).Scan(&total, &withParent)
+	return withParent, total, err
+}
+
+// SourceIngestStats 某个源在库里的体量（会话 / 事件 / 文本字节）：doctor 用它报"库增重"。
+//
+// 为什么不用库文件大小：整库 1 GB 里混着 pi/claude 的语料与派生层，说"涨了多少"没有意义；
+// 按源统计文本字节才能回答"把这个源收进来，库重了多少"。
+func (d *DB) SourceIngestStats(sourceID string) (sessions, events int, textBytes int64, err error) {
+	if err = d.r[0].QueryRow(`SELECT COUNT(*) FROM sessions WHERE source_id = ?1`, sourceID).Scan(&sessions); err != nil {
+		return 0, 0, 0, err
+	}
+	err = d.r[0].QueryRow(`SELECT COUNT(*), COALESCE(SUM(LENGTH(e.text)),0) FROM events e
+		JOIN sessions s ON s.id = e.session_id WHERE s.source_id = ?1`, sourceID).Scan(&events, &textBytes)
+	return sessions, events, textBytes, err
+}
+
+// SessionParent 父会话 id（空 = 顶层会话）。
+func (d *DB) SessionParent(id string) (string, error) {
+	var p string
+	err := d.r[0].QueryRow(`SELECT COALESCE(parent_id,'') FROM sessions WHERE id = ?1`, id).Scan(&p)
+	return p, err
+}
+
+// SessionChild 父子边上的另一端（给 `sessions show` 与 trail 的一跳用）。
+type SessionChild struct {
+	ID        string
+	Title     string
+	Project   string
+	StartedAt int64
+	Turns     int
+}
+
+// SessionChildren 这个会话的子会话（时间正序，最多 limit 个）。
+func (d *DB) SessionChildren(id string, limit int) ([]SessionChild, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := d.r[0].Query(`SELECT id, COALESCE(title,''), COALESCE(project,''), started_at, COALESCE(turn_count,0)
+		FROM sessions WHERE parent_id = ?1 AND deleted_at IS NULL ORDER BY started_at ASC LIMIT ?2`, id, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionChild
+	for rows.Next() {
+		var c SessionChild
+		if err := rows.Scan(&c.ID, &c.Title, &c.Project, &c.StartedAt, &c.Turns); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// SessionFamilyOf 每个入参会话的同族成员（父 / 子 / 兄弟各一跳；按时间正序；不含入参本身）。
+//
+// 为什么按「家族」而不是按方向取（2026-12-07）：wf 的子会话是同一个父会话下的分工
+// （各路审查/复核），只补父或只补子各漏一半 —— 而且父会话往往只留了「调用一次 subagent」
+// 这类派活记录，词法上根本匹配不上要问的东西（见 internal/retrieve/familyexpand.go）。
+// 所以先按入参解析出「家族根」（自己的父，没有父就是自己），再取该根下的全部会话。
+func (d *DB) SessionFamilyOf(ids []string) (map[string][]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := d.r[0].Query(`SELECT id, COALESCE(parent_id,'') FROM sessions WHERE id IN (`+ph+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	root := make(map[string]string, len(ids)) // 入参 → 家族根
+	for rows.Next() {
+		var id, parent string
+		if err := rows.Scan(&id, &parent); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if parent == "" {
+			parent = id
+		}
+		root[id] = parent
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(root) == 0 {
+		return nil, nil
+	}
+	roots := make([]any, 0, len(root))
+	seenRoot := make(map[string]struct{}, len(root))
+	for _, r := range root {
+		if _, ok := seenRoot[r]; ok {
+			continue
+		}
+		seenRoot[r] = struct{}{}
+		roots = append(roots, r)
+	}
+	rph := strings.TrimSuffix(strings.Repeat("?,", len(roots)), ",")
+	all := append(append([]any{}, roots...), roots...)
+	mrows, err := d.r[0].Query(`SELECT id, COALESCE(parent_id,'') FROM sessions
+		WHERE (id IN (`+rph+`) OR parent_id IN (`+rph+`)) AND deleted_at IS NULL
+		ORDER BY started_at ASC`, all...)
+	if err != nil {
+		return nil, err
+	}
+	defer mrows.Close()
+	byRoot := make(map[string][]string, len(roots))
+	for mrows.Next() {
+		var id, parent string
+		if err := mrows.Scan(&id, &parent); err != nil {
+			return nil, err
+		}
+		if parent == "" {
+			parent = id
+		}
+		byRoot[parent] = append(byRoot[parent], id)
+	}
+	if err := mrows.Err(); err != nil {
+		return nil, err
+	}
+	out := make(map[string][]string, len(root))
+	for seed, r := range root {
+		var members []string
+		for _, id := range byRoot[r] {
+			if id != seed {
+				members = append(members, id)
+			}
+		}
+		if len(members) > 0 {
+			out[seed] = members
+		}
+	}
+	return out, nil
 }

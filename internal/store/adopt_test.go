@@ -66,7 +66,7 @@ func TestAdoptStats(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := db.AdoptStatsOf(hourAgo-10_000, 0, 10)
+	st, err := db.AdoptStatsOf(hourAgo-10_000, 0, 10, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestAdoptStats(t *testing.T) {
 		VALUES('ad1', ?1, 'session_start', 90, '["ad1"]')`, hourAgo-4000); err != nil {
 		t.Fatal(err)
 	}
-	st2, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0)
+	st2, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestAdoptStatsSkipsNotIndexed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	st, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0)
+	st, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,5 +136,65 @@ func TestAdoptStatsSkipsNotIndexed(t *testing.T) {
 	// 分母只算进了索引的：adx 一条
 	if st.WithKeys != 1 || st.NoLater != 0 || st.Adopted != 1 {
 		t.Fatalf("未索引的不许进分母也不许算 NoLater: %+v", st)
+	}
+}
+
+// TestNormalizeHook 注入时机的合法值：拼错一律落回 session_start（不报错，但也不许静默串味）。
+func TestNormalizeHook(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"per_turn", HookPerTurn},
+		{"PER_TURN", HookPerTurn},
+		{" mcp ", HookMCP},
+		{"cli", HookCLI},
+		{"session_start", HookSessionStart},
+		{"", HookSessionStart},
+		{"per-turn", HookSessionStart}, // 拼错 → 默认，不当成新时机
+	} {
+		if got := NormalizeHook(c.in); got != c.want {
+			t.Fatalf("NormalizeHook(%q) = %q，期望 %q", c.in, got, c.want)
+		}
+	}
+}
+
+// TestAdoptStatsByHook 按注入时机切分：两种时机混算出来的采纳率没有行动含义。
+//
+// 会话开头那次注入本来就不该被"下一次回答"命中（模型还没看到任务），每轮注入才谈得上采纳。
+// 所以 AdoptStatsOf 必须能只统计某一类，且不传时不漏任何行。
+func TestAdoptStatsByHook(t *testing.T) {
+	db := openTest(t)
+	mustSession(t, db, "hk1")
+	now := NowMS()
+	t0 := now - 3600_000
+	items := `{"sids":["hk1"],"keys":["沙箱构建脚本总失败"]}`
+	if _, err := db.W().Exec(`INSERT INTO inject_log(session_id, ts, hook, bytes, items_json) VALUES
+		('hk1', ?1, 'session_start', 100, ?3),
+		('hk1', ?2, 'per_turn',      100, ?3)`,
+		t0+1000, t0-2000, items); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]EventRow{{SessionID: "hk1", TurnIdx: 1, TS: t0 - 500, Role: "assistant",
+		Kind: "turn", Text: "按记录，沙箱构建脚本总失败 是因为没用 tools/sandbox.sh"}}); err != nil {
+		t.Fatal(err)
+	}
+	all, err := db.AdoptStatsOf(t0-10_000, 0, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.Injects != 2 {
+		t.Fatalf("不传 hook 应统计全部注入（拿到 %d）", all.Injects)
+	}
+	per, err := db.AdoptStatsOf(t0-10_000, 0, 0, HookPerTurn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if per.Injects != 1 || per.WithKeys != 1 || per.Adopted != 1 {
+		t.Fatalf("per_turn 应只统计自己那一行：%+v", per)
+	}
+	start, err := db.AdoptStatsOf(t0-10_000, 0, 0, HookSessionStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if start.Injects != 1 || start.WithKeys != 1 || start.Adopted != 0 {
+		t.Fatalf("session_start 那一行应判不采纳：%+v", start)
 	}
 }

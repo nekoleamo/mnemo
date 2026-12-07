@@ -36,6 +36,7 @@ func injectCmd() *cobra.Command {
 		stdinJSON   string
 		exclFile    string
 		sessionID   string
+		injectHook  string
 		asJSON      bool
 	)
 	c := &cobra.Command{
@@ -113,7 +114,8 @@ func injectCmd() *cobra.Command {
 					Bytes: len(rendered), LatencyMS: r.LatencyMS, Sids: r.Sids,
 					// 会话归属 + 判别片段：这两个字段是"注入采纳率"的唯一依据（mnemo feedback adopt）。
 					// harness 不传 --session 时 session 为空，那条注入仍会记账，只是无法判采纳。
-					Session: sessionID, Keys: store.InjectKeys(rendered, 6),
+					Session: sessionID, Hook: store.NormalizeHook(injectHook),
+					Entrance: injectEntrance(injectHook), Keys: store.InjectKeys(rendered, 6),
 				})
 			}
 			out := cmd.OutOrStdout()
@@ -135,6 +137,8 @@ func injectCmd() *cobra.Command {
 	c.Flags().StringVar(&project, "project", "", "笔记排序偏向的项目（默认取当前目录名）")
 	c.Flags().StringVar(&exclFile, "exclude-sessions", "",
 		"评测用：排除这些会话（一行一个 id；空 = 不排除。出题会话里原样写着评测问题，不排掉会顶掉真值）")
+	c.Flags().StringVar(&injectHook, "hook", store.HookSessionStart,
+		"注入时机：session_start / per_turn / mcp / cli（钩子与 MCP 传真实值；采纳率按它分锅）")
 	c.Flags().StringVar(&sessionID, "session", "",
 		"当前 harness 会话 id（pi 的 ctx.sessionManager.getSessionId()）—— 记账用，`mnemo feedback adopt` 靠它对上\"后来发生了什么\"")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出结构化结果 `{empty,items,bytes,budget}`（脚本/探针用；文本路径不变）")
@@ -348,7 +352,13 @@ func renderInject(hits []retrieve.Hit, prefix string, cards, facts map[string]st
 	for i, h := range hits {
 		if isNote(h) {
 			// 笔记的"标题"就是从正文取的，再拼一次摘要就是同一句话两遍。
-			fmt.Fprintf(&b, "- %s · %s · %s\n", oneLine(h.Event.Text, 80), oneLine(h.Project, 24), shortSession(h.SessionID))
+			ref := shortSession(h.SessionID)
+			if h.Provisional && retrieve.NoteStateTagOn() {
+				// 机器自动接受的笔记标"(待核)"：模型读到"结论：X"时该知道它没人核过。
+				// 注入是唯一的每轮必读路径，所以这个标记必须在这里也生效（不只是 recall 的渲染）。
+				ref += "(待核)"
+			}
+			fmt.Fprintf(&b, "- %s · %s · %s\n", oneLine(h.Event.Text, 80), oneLine(h.Project, 24), ref)
 			// 声明为“结论相反”的对端（v15）：两条矛盾结论一起当依据会直接读错，
 			// 而判断谁对是人的事 —— 所以只提示，不删、不重排。
 			for _, c := range h.Conflicts {
@@ -664,4 +674,20 @@ func noteIDOf(pseudo string) (int64, bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+// injectEntrance 注入时机 → 查询入口（两条轴各自独立，但注入这条路上它们一一对应）：
+// 钩子触发的算 hook，MCP 工具的算 mcp，人手动敲的（没传 --hook）算 cli。
+func injectEntrance(hook string) string {
+	if strings.TrimSpace(hook) == "" {
+		return store.EntryCLI
+	}
+	switch store.NormalizeHook(hook) {
+	case store.HookMCP:
+		return store.EntryMCP
+	case store.HookCLI:
+		return store.EntryCLI
+	default: // per_turn / session_start：只可能由钩子触发
+		return store.EntryHook
+	}
 }

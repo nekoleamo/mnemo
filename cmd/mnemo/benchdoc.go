@@ -190,7 +190,8 @@ func benchDocCmd() *cobra.Command {
 				}
 				var sessionsAt int
 				_ = db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessionsAt)
-				if err := db.SaveBenchResults(setPath, effectiveTierOf(db), "", rows, sessionsAt); err != nil {
+				if err := db.SaveBenchResults(setPath, effectiveTierOf(db), "", rows, sessionsAt,
+					benchProvenance(dbPath)); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
 				} else {
 					fmt.Fprintf(out, "已落库：%s（kind=doc，tier=%s）\n", setPath, effectiveTierOf(db))
@@ -202,6 +203,10 @@ func benchDocCmd() *cobra.Command {
 						N:        tot.n,
 						MRR:      tot.mrr(),
 						Sessions: sessionsAt,
+						// v20：趋势行也带版本/快照，否则"这条火花线是不是同一批代码跑出来的"没答案
+						Version:  version,
+						Commit:   commit,
+						Snapshot: benchProvenance(dbPath).Snapshot,
 					}
 					if err := store.AppendBenchTrend(dataRoot(), tr); err != nil {
 						fmt.Fprintf(cmd.ErrOrStderr(), "趋势历史没写进去（不影响本次结果）：%v\n", err)

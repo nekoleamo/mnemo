@@ -40,6 +40,11 @@ type Spec struct {
 	Root    string `yaml:"root"`    // 默认根目录（支持 ~ 与 ${VAR:-默认}）
 	Env     string `yaml:"env"`     // 覆盖根目录的环境变量
 	Suffix  string `yaml:"suffix"`  // 文件名后缀（默认 .jsonl）
+	// Exclude 路径里含这些**目录名**的分支整枝跳过（v22）。
+	// 为什么需要（2026-12-06 实测）：wf 的会话树里混着 `subagent-artifacts/`（子代理的
+	// 输入/输出 JSON 转储，没有会话头），一张 glob 把 251 个垃圾"会话"也收进了库 ——
+	// 它们没有 cwd、project 会落成 "subagent-artifacts"，还会稀释覆盖率。
+	Exclude []string `yaml:"exclude"`
 
 	Session   Session          `yaml:"session"`
 	TS        []string         `yaml:"ts"`         // 行时间候选路径（ended_at 用）
@@ -59,6 +64,12 @@ type Session struct {
 	StartedAt  []string          `yaml:"started_at"`  // 开始时间候选路径
 	Cwd        []string          `yaml:"cwd"`         // 工作目录候选路径
 	FilenameID string            `yaml:"filename_id"` // id 取不到时从文件名匹配的正则（第 1 捕获组）
+	// Parent 父会话候选路径（v22）。pi 写的是**父会话文件的绝对路径**
+	// （`…/2026-08-30T13-35-33-919Z_01a052e1-…jsonl`），所以取值后还要用 FilenameID
+	// 从 basename 里抠出 uuid；取不到 uuid 就原样当 id 用（有的 harness 直接存 id）。
+	// 为什么要有它（2026-12-06）：wf 的子会话全挂在父会话下面，不建这条边，
+	// "上一轮规划阶段定了什么"这类跨会话问题永远只能靠时间邻近猜。
+	Parent []string `yaml:"parent"`
 }
 
 // Case 一类记录的映射规则（两种模式二选一）：
@@ -110,6 +121,22 @@ func LoadErrors() []error {
 func resetCache() {
 	loadOnce = sync.Once{}
 	loaded, loadErrs = nil, nil
+}
+
+// BuiltinYAML 内置源的 yaml 原文（`mnemo src add --base <id>` 用它复制映射规则）。
+//
+// 为什么暴露原文而不是结构体：用户要拿到的是一份**能改**的 yaml（注释、字段顺序都在），
+// 不是一次序列化出来的等价物。
+func BuiltinYAML(id string) (string, bool) {
+	switch id {
+	case "pi":
+		return piYAML, true
+	case "claude":
+		return claudeYAML, true
+	case "codex":
+		return codexYAML, true
+	}
+	return "", false
 }
 
 // Get 按 id 取源。

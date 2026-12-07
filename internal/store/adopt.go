@@ -139,14 +139,17 @@ type AdoptStats struct {
 
 // AdoptStatsOf 统计窗口内的注入采纳率。minAgeMS 用来跳过太快的新注入
 // （同一轮的 assistant 回复要一会儿才落盘，刚注入的行判"没采纳"是噪声）。
-func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int) (AdoptStats, error) {
+// hook 非空时只统计该注入时机的行（session_start / per_turn / …）：两种时机的"该不该被用"
+// 完全不是一回事，混在一起算采纳率会得出没有行动含义的数。
+func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int, hook string) (AdoptStats, error) {
 	st := AdoptStats{Since: since, ByKind: map[string][2]int{}}
 	cut := NowMS() - minAgeMS
 	// q 在 query_log 里（inject_log 没有这一列）：同一次注入两表各一行、ts 相同，按 ts 关联。
 	// 关联不上也没关系（老行 / 手工插入），q 只用于明细展示。
 	rows, err := d.R().Query(`SELECT i.ts, COALESCE(i.session_id,''), COALESCE(q2.q,''), COALESCE(i.items_json,'')
 		FROM inject_log i LEFT JOIN query_log q2 ON q2.ts = i.ts AND q2.mode = 'inject'
-		WHERE i.ts >= ?1 AND i.ts <= ?2 ORDER BY i.ts DESC`, since, cut)
+		WHERE i.ts >= ?1 AND i.ts <= ?2 AND (?3 = '' OR COALESCE(i.hook,'') = ?3)
+		ORDER BY i.ts DESC`, since, cut, hook)
 	if err != nil {
 		return st, err
 	}

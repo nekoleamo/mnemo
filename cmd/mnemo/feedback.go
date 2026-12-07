@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +69,18 @@ func feedbackCmd() *cobra.Command {
 				fmt.Fprintln(out, sum.OneLine())
 				fmt.Fprintln(out, "（提示：inject/recall 会追加 feedback.jsonl；mnemo maintain 或 feedback --drain 落库）")
 				return nil
+			}
+			// 入口分布放在最前面：不先看"谁在问"，"模型不爱主动查"这个结论就是猜的。
+			if len(sum.ByEntrance) > 0 {
+				var parts []string
+				for _, k := range []string{store.EntryCLI, store.EntryMCP, store.EntryHook, store.EntrySkill} {
+					if n := sum.ByEntrance[k]; n > 0 {
+						parts = append(parts, fmt.Sprintf("%s %d", k, n))
+					}
+				}
+				if len(parts) > 0 {
+					fmt.Fprintf(out, "按入口：%s\n", strings.Join(parts, " · "))
+				}
 			}
 			fmt.Fprintf(out, "近 %d 天：召回 %d 次（零命中 %d）· 注入 %d 次 · %d KB\n",
 				days, sum.Recalls, sum.ZeroHit, sum.Injects, sum.InjectedB/1024)
@@ -210,6 +223,7 @@ func evalSetQueries(dir string) ([]string, error) {
 // "注入后该会话没有任何新 assistant 事件"的行单独计数，它们结构上不可能被用到。
 func feedbackAdoptCmd(dbPath *string) *cobra.Command {
 	var days, detail int
+	var adoptHook string
 	var minAge time.Duration
 	var asJSON, drain bool
 	c := &cobra.Command{
@@ -237,7 +251,11 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 				_ = drain
 			}
 			since := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
-			st, err := db.AdoptStatsOf(since, minAge.Milliseconds(), detail)
+			hook := ""
+			if adoptHook != "" {
+				hook = store.NormalizeHook(adoptHook)
+			}
+			st, err := db.AdoptStatsOf(since, minAge.Milliseconds(), detail, hook)
 			if err != nil {
 				return err
 			}
@@ -250,21 +268,13 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 				fmt.Fprintf(out, "近 %d 天没有注入记录\n", days)
 				return nil
 			}
-			fmt.Fprintf(out, "近 %d 天注入 %d 次：带会话归属 %d 次 → 所在会话未进索引 %d 次（跳过）· 可判定 %d 次，其中带判别片段 %d 次\n",
-				days, st.Injects, st.WithSession, st.NotIndexed, st.WithSession-st.NotIndexed, st.WithKeys)
-			if st.NotIndexed > 0 {
-				fmt.Fprintf(out, "  （未进索引多为 workflow 子会话：transcript 在 `~/.pi/agent/local/wf/sessions/`，不是登记源根 —— 不进分母）\n")
+			if hook != "" {
+				fmt.Fprintf(out, "近 %d 天 · 注入时机 = %s\n\n", days, hook)
 			}
-			if st.WithKeys == 0 {
-				fmt.Fprintln(out, "\n没有可判定的注入 —— 需要 harness 传 `mnemo inject --session <id>`（pi 扩展 v4 起会传），且那个会话得先被索引过。")
-				return nil
-			}
-			judged := st.WithKeys - st.NoLater
-			if judged > 0 {
-				fmt.Fprintf(out, "可判定 %d 次（另 %d 次注入后该会话没有新的 assistant 事件）\n", judged, st.NoLater)
-				fmt.Fprintf(out, "**采纳 %d / %d = %.0f%%**\n", st.Adopted, judged, 100*float64(st.Adopted)/float64(judged))
-			} else {
-				fmt.Fprintf(out, "可判定 0 次（%d 次注入后该会话都没有新 assistant 事件）\n", st.NoLater)
+			printAdoptFunnel(out, st, days)
+			// 各时机对照：两种时机混算出来的采纳率没有行动含义（会话开头那次本来就不该马上被用）
+			if hook == "" {
+				printAdoptByHook(out, db, since, minAge.Milliseconds(), detail)
 			}
 			if len(st.ByKind) > 0 {
 				fmt.Fprintln(out, "\n按来源（笔记 vs 会话）：")
@@ -291,9 +301,92 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 	}
 	f := c.Flags()
 	f.IntVar(&days, "days", 14, "看最近几天")
+	f.StringVar(&adoptHook, "hook", "", "只统计某个注入时机：session_start / per_turn / mcp / cli（默认全部，另附各时机对照）")
 	f.IntVar(&detail, "detail", 0, "列出最近几条明细（0 = 不列）")
 	f.DurationVar(&minAge, "min-age", 2*time.Minute, "跳过这么新的注入（同一轮的回复还没落盘）")
 	f.BoolVar(&asJSON, "json", false, "JSON 输出")
 	f.BoolVar(&drain, "drain", false, "落库反馈日志（默认也会落，留这个开关只为显式表达）")
 	return c
+}
+
+// printAdoptFunnel 六级漏斗：注入 → 带归属 → 已索引 → 带片段 → 有新事件 → 采纳。
+//
+// 为什么非要分级（2026-12-06）：以前只有一行 "注入 124 · 带归属 44 · 不可判定 4 · 采纳 0/4"，
+// 读的人第一反应是"模型不用记忆"，而真因是**大部分注入结构上就判不了**（77% 的会话没进索引，
+// 钩子 v4 之前连 session 都不传）。每级写明掉多少、为什么掉，缺口才是可执行的。
+func printAdoptFunnel(out io.Writer, st store.AdoptStats, days int) {
+	l1 := st.Injects
+	l2 := st.WithSession
+	l3 := st.WithSession - st.NotIndexed
+	l4 := st.WithKeys
+	l5 := st.WithKeys - st.NoLater
+	l6 := st.Adopted
+	drop := func(from, to int) string {
+		if d := from - to; d > 0 {
+			return fmt.Sprintf("−%d", d)
+		}
+		return "—"
+	}
+	row := func(step, name string, n int, dropped, why string) {
+		fmt.Fprintf(out, "  %-2s %-12s %6d   %-6s %s\n", step, name, n, dropped, why)
+	}
+	fmt.Fprintf(out, "近 %d 天注入采纳漏斗（%d 行注入日志）：\n\n", days, l1)
+	fmt.Fprintf(out, "  %-2s %-12s %6s   %-6s %s\n", "级", "环节", "次数", "掉多少", "为什么掉")
+	row("1", "注入总数", l1, "—", "—")
+	row("2", "带会话归属", l2, drop(l1, l2), "钩子 v4 之前的记录没有 session（无法判采纳）")
+	row("3", "会话已索引", l3, drop(l2, l3), "会话不在库里（wf 子会话 transcript 不是登记源根）")
+	row("4", "带判别片段", l4, drop(l3, l4), "注入块没有 id 类片段（只能人工读）")
+	row("5", "有新事件", l5, drop(l4, l5), "注入后该会话没有新的 assistant 事件")
+	row("6", "采纳", l6, drop(l5, l6), "块里的判别片段没出现在后续回答里")
+	fmt.Fprintln(out)
+	// 覆盖率 KPI：单独一行。它不是"采纳率的分母"，但它是"为什么判不了"的主因。
+	if l2 > 0 {
+		fmt.Fprintf(out, "  KPI 覆盖率：带会话归属里 **未索引 %d/%d = %.0f%%**（这些会话的事件根本不在库里）\n",
+			st.NotIndexed, l2, 100*float64(st.NotIndexed)/float64(l2))
+	} else {
+		fmt.Fprintf(out, "  KPI 覆盖率：带会话归属 0/%d —— 钩子没传 `--session`，这条链现在完全测不到\n", l1)
+	}
+	if l5 > 0 {
+		fmt.Fprintf(out, "  **采纳率 %d / %d = %.0f%%**（分母=有判别片段且有新事件）\n", l6, l5, 100*float64(l6)/float64(l5))
+	} else {
+		fmt.Fprint(out, "  **采纳率 —**：可判定的注入是 0 次（上一级就掉光了，见上面的「为什么掉」）\n")
+	}
+	if l4 == 0 && l3 > 0 {
+		fmt.Fprintln(out, "  ⤷ 有会话却一个判别片段都没有：注入块里没有 id/路径类内容，adopt 结构上判不了。")
+	}
+}
+
+// printAdoptByHook 各注入时机的对照（只在不过滤时打印）。
+//
+// 会话开头那次注入天然难被"下次回答"命中（模型还没看任务），每轮注入才谈得上采纳 ——
+// 混在一起的采纳率既不能说明模型不爱用记忆，也不能说明注入没用。
+func printAdoptByHook(out io.Writer, db *store.DB, since, minAgeMS int64, detail int) {
+	type line struct {
+		hook              string
+		injects, judged   int
+		notIndexed, adopt int
+	}
+	var lines []line
+	for _, h := range store.HookNames {
+		st, err := db.AdoptStatsOf(since, minAgeMS, 0, h)
+		if err != nil {
+			return
+		}
+		if st.Injects == 0 {
+			continue
+		}
+		lines = append(lines, line{h, st.Injects, st.WithKeys - st.NoLater, st.NotIndexed, st.Adopted})
+	}
+	if len(lines) < 2 {
+		return
+	}
+	fmt.Fprintln(out, "\n按注入时机（`mnemo feedback adopt --hook <时机>` 可只看一个）：")
+	for _, l := range lines {
+		rate := "—"
+		if l.judged > 0 {
+			rate = fmt.Sprintf("%.0f%%", 100*float64(l.adopt)/float64(l.judged))
+		}
+		fmt.Fprintf(out, "  %-14s 注入 %5d · 可判定 %4d · 未索引 %4d · 采纳 %4d（%s）\n",
+			l.hook, l.injects, l.judged, l.notIndexed, l.adopt, rate)
+	}
 }

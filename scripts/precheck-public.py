@@ -160,17 +160,49 @@ def repo_owner():
     return parts[1] if len(parts) > 2 else ""
 
 
+def module_slug():
+    """`<host>/<owner>/<repo>` —— 优先取 git remote origin，取不到退回 go.mod 的 module 行。
+
+    为什么要 remote（2026-12-06 审查）：go.mod 的 module 行是本仓自己写的，remote 才是
+    "这份代码真正发布到哪"；两者不一致时，安装命令会指向一个不存在的模块。
+    以前这里只比 **owner 前缀**（`startswith("github.com/<owner>/")`），
+    `github.com/<owner>/<别的仓库>` 一样能过 —— 换了 fork 或改名就漏。
+    """
+    try:
+        url = git("remote", "get-url", "origin").strip()
+    except Exception:
+        url = ""
+    if url:
+        u = url.rstrip("/")
+        if u.endswith(".git"):
+            u = u[:-4]
+        u = u.replace(":", "/")  # git@github.com:a/b → git@github.com/a/b
+        parts = [p for p in u.split("/") if p]
+        if len(parts) >= 2:
+            slug = parts[-2] + "/" + parts[-1]
+            if "github.com" in u:
+                return "github.com/" + slug
+            host = parts[-3] if len(parts) >= 3 else ""
+            return (host + "/" + slug) if "." in host else slug
+    parts = module_path().split("/")
+    if len(parts) >= 3:
+        return "/".join(parts[-3:])
+    return ""
+
+
 def load_private_words():
-    """本机私有词表（一行一个，# 注释）。没有文件就返回空列表。"""
+    """本机私有词表（一行一个，# 注释）：两份文件**合并去重**，不是命中第一份就短路。
+
+    first-wins 的代价（2026-12-06 审查）：仓库内那份写了两三个词、机器级那份写了十几个，
+    于是机器级词表被静默丢弃 —— 门禁照样报"0 命中"，等于给自己发绿灯。
+    """
+    words = []
     for p in PRIVATE_WORDS_FILES:
-        words = []
         for ln in read_text(p).splitlines():
             ln = ln.split("#", 1)[0].strip()
             if ln and ln not in words:
                 words.append(ln)
-        if words:
-            return words
-    return []
+    return words
 
 
 def private_word_rx(words):
@@ -333,9 +365,11 @@ def check_legal(files, rep):
     rep.add("6b. 社区文件", BAD if missing else OK,
             f"缺：{missing}" if missing else "CONTRIBUTING / SECURITY / README 都在")
     mod = module_path()
-    owner = repo_owner()
-    want = f"github.com/{owner}/" if owner else ""
-    rep.add("6c. 模块路径", OK if want and mod.startswith(want) else WARN, mod or "读不到 go.mod")
+    want = module_slug()  # `github.com/<owner>/<repo>`：完整路径，不是 owner 前缀
+    ok_mod = bool(want) and (mod == want or mod.startswith(want + "/"))
+    rep.add("6c. 模块路径", OK if ok_mod else WARN,
+            (mod or "读不到 go.mod") if ok_mod
+            else f"{mod or '读不到 go.mod'}（远端是 {want or '读不到 git remote origin'}）")
 
 
 def check_eval_leak(rep):

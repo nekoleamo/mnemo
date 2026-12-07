@@ -2,7 +2,7 @@
 //
 // ⚠ 这个文件是 **mnemo setup 的内嵌模板**（`go test ./cmd/mnemo` 会校验它存在）；
 // 装到 `~/.pi/agent/extensions/mnemo-inject.ts`。改这里 = 改所有新装机器。
-// 版本标记（doctor 用它判断"装了但可能是手工旧版"）：mnemo-hook-version: 5
+// 版本标记（doctor 用它判断"装了但可能是手工旧版"）：mnemo-hook-version: 7
 // 三道闸（缺一条都会让这层变成负担）：
 //   1. MNEMO_INJECT=0 全局关（默认开，预算 1200 B ≈ 300 token）
 //   2. prompt 少于 6 个字符不注入（"继续"、"ok" 这类追问查不出东西）
@@ -16,22 +16,23 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const HOME = homedir();
-// ⚠ 二进制必须**与库的 schema 版本匹配**（2026-11-26 事故）：默认曾指向 ~/.local/bin/mnemo
-// （旧构建、schema v8），而库是由 Working/mnemo 的新构建建的（v5）。每轮用它 inject 时，
-// inject 会顺手 spawn maintain（写连接）→ 旧二进制的迁移链把库升到 v8、删掉 session_vectors、
-// 改写 meta.schema_version，pro 档英文/复述召回从 43/51/54 掉到 7/14/20 且 doctor 看不出来。
-// 现在优先用仓库里的新构建；fallback 才是 ~/.local/bin。要覆盖：export MNEMO_BIN=…
-// 解析顺序：MNEMO_BIN → 仓库构建（存在时）→ PATH 里的 mnemo。
-// 不要写死 ~/.local/bin：那样换台机器就是"装了一个和库不同 schema 的旧二进制在每轮跑"。
-const REPO_BIN = join(HOME, "Documents/Working/proj/bin/mnemo");
-const BIN = process.env.MNEMO_BIN || (existsSync(REPO_BIN) ? REPO_BIN : "mnemo");
-// 库路径：与 mcp-adapter.json 里登记的一致（真机语料在 Working/mnemo 下，
-// ~/.mnemo/mnemo.db 是空库）。两边必须指向同一个库，否则 MCP 召回与注入各说各话。
-const DB_CANDIDATES = [
-  join(HOME, "Documents/Working/proj/mnemo.db"),
-  join(HOME, ".mnemo/mnemo.db"),
-];
-const DB = process.env.MNEMO_DB || DB_CANDIDATES.find((p) => existsSync(p)) || DB_CANDIDATES[1];
+// 二进制与库路径**都由 `mnemo setup` 渲染成绝对路径**（占位符定义在 cmd/mnemo/hook.go）。
+// 仓库里这份是源模板，占位符原样保留；装到 pi 那边的那份已经是真路径。
+//
+// 解析顺序：MNEMO_BIN（显式覆盖）→ 渲染进来的安装位 → PATH 里的 mnemo。
+// 为什么不再写死某个仓库路径（2026-11-26 事故，2026-12-06 复核）：钩子曾指
+// `~/Documents/Working/<某项目>/bin/mnemo`（别的机器的布局，本机根本不存在）→ 静默退到
+// PATH 里的 v0.4.4 旧构建，而旧构建每轮 inject 会顺手 spawn maintain（写连接）→ 旧迁移链
+// 把库升到 v8、删掉 session_vectors。真机唯一入口只能是**安装位**；仓库构建要靠显式
+// `export MNEMO_BIN` 才生效（开发期自测），绝不进真机配置。
+// 未渲染的占位符按空串处理 —— 否则会把字面量 "__MNEMO_DB__" 当成路径去 stat。
+const RENDERED_BIN = "__MNEMO_BIN__";
+const RENDERED_DB = "__MNEMO_DB__";
+const live = (v: string) => (v.startsWith("__MNEMO_") ? "" : v);
+const BIN = process.env.MNEMO_BIN || live(RENDERED_BIN) || "mnemo";
+// 库路径与 mcp-adapter.json 里登记的那一个同源（都由 setup 渲染）：两边必须指向同一个库，
+// 否则 MCP 召回与注入各说各话。
+const DB = process.env.MNEMO_DB || live(RENDERED_DB) || join(HOME, ".mnemo", "mnemo.db");
 const BUDGET = process.env.MNEMO_INJECT_BUDGET || "1200";
 const TIMEOUT_MS = Number(process.env.MNEMO_INJECT_TIMEOUT_MS || "300");
 const MIN_PROMPT = 6;
@@ -40,7 +41,9 @@ const MIN_PROMPT = 6;
 // sessionId：当前 pi 会话 id，记账用 —— `mnemo feedback adopt` 靠它把"注入了什么"与
 // "后来那个会话里发生了什么"对上。拿不到就照旧不传（只是那条注入无法判采纳，不影响注入本身）。
 function recall(prompt: string, sessionId?: string): string {
-  const args = ["inject", "--db", DB, "--budget", BUDGET];
+  // --hook per_turn：pi 的 before_agent_start 每轮都触发。不传它，注入日志里所有行
+  // 都记成 session_start，"会话开头那次"与"每轮那次"的采纳率就永远分不开。
+  const args = ["inject", "--db", DB, "--budget", BUDGET, "--hook", "per_turn"];
   if (sessionId) args.push("--session", sessionId);
   try {
     return execFileSync(BIN, args, {

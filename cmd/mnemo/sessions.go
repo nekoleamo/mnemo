@@ -181,10 +181,11 @@ func sessionsShowCmd(dbPath *string) *cobra.Command {
 				return err
 			}
 			var meta sessionRow
+			var parentID string
 			err = db.R().QueryRow(`SELECT id, COALESCE(project,''), COALESCE(harness,''), COALESCE(title,''),
-				started_at, COALESCE(turn_count,0)
+				started_at, COALESCE(turn_count,0), COALESCE(parent_id,'')
 				FROM sessions WHERE id = ?`, sid).
-				Scan(&meta.ID, &meta.Project, &meta.Harness, &meta.Title, &meta.StartedAt, &meta.Turns)
+				Scan(&meta.ID, &meta.Project, &meta.Harness, &meta.Title, &meta.StartedAt, &meta.Turns, &parentID)
 			if err != nil {
 				return fmt.Errorf("找不到会话 %s：%w", args[0], err)
 			}
@@ -231,16 +232,49 @@ func sessionsShowCmd(dbPath *string) *cobra.Command {
 			rows.Close()
 			meta.Events = len(evs)
 
+			// 父子边（v22）：wf/subagent 的一轮工作常被切成多个会话，
+			// 看一个会话时必须能一步跳到它的父与会话，否则"上一轮定了什么"只能靠时间猜。
+			var parent *store.SessionChild
+			if parentID != "" {
+				var p store.SessionChild
+				if err := db.R().QueryRow(`SELECT id, COALESCE(title,''), COALESCE(project,''), started_at, COALESCE(turn_count,0)
+					FROM sessions WHERE id = ?`, parentID).
+					Scan(&p.ID, &p.Title, &p.Project, &p.StartedAt, &p.Turns); err == nil {
+					parent = &p
+				}
+			}
+			children, _ := db.SessionChildren(sid, 10)
+
 			w := cmd.OutOrStdout()
 			if jsonOut {
 				enc := json.NewEncoder(w)
 				enc.SetIndent("", "  ")
 				files, _ := db.SessionFiles(sid, 50)
-				return enc.Encode(map[string]any{"session": meta, "files": files, "events": evs})
+				return enc.Encode(map[string]any{"session": meta, "parent": parent, "children": children,
+					"files": files, "events": evs})
 			}
 			fmt.Fprintf(w, "%s  %s · %s · %s\n", meta.Short, meta.When, meta.Project, meta.Harness)
 			if meta.Title != "" {
 				fmt.Fprintf(w, "标题：%s\n", meta.Title)
+			}
+			if parent != nil {
+				// wf 的会话 id 是同一前缀下连续分配的（父 01a00000-cd6a / 子 01a00000-709a），
+				// 8 位短 id 会撞在一起，读的人会以为"父会话就是自己"。撞了就打全长 id。
+				if shortSession(parent.ID) == shortSession(meta.ID) {
+					fmt.Fprintf(w, "父会话：%s（与该会话同前缀，用全长 id）  %s  %s\n",
+						parent.ID, oneLine(parent.Title, 40), projectName(parent.Project))
+				} else {
+					fmt.Fprintf(w, "父会话：%s  %s  %s（mnemo sessions show %s）\n", shortSession(parent.ID),
+						oneLine(parent.Title, 40), projectName(parent.Project), shortSession(parent.ID))
+				}
+			} else if parentID != "" {
+				fmt.Fprintf(w, "父会话：%s（库里没有这一行 —— 索引顺序问题或父边写错）\n", shortSession(parentID))
+			}
+			if len(children) > 0 {
+				fmt.Fprintf(w, "子会话 %d 个：\n", len(children))
+				for _, c := range children {
+					fmt.Fprintf(w, "  %s  %-6s %s\n", shortSession(c.ID), agoText(c.StartedAt), oneLine(c.Title, 50))
+				}
 			}
 			fmt.Fprintf(w, "事件 %d 条（本次显示 %d）\n", meta.Events, len(evs))
 			for _, e := range evs {
@@ -272,11 +306,32 @@ func sessionsShowCmd(dbPath *string) *cobra.Command {
 
 // resolveSession 支持 8 位前缀（人不会去敲 36 位 uuid）。
 func resolveSession(db *store.DB, prefix string) (string, error) {
-	var id string
-	err := db.R().QueryRow(`SELECT id FROM sessions WHERE id = ? OR id LIKE ? ORDER BY started_at DESC LIMIT 1`,
-		prefix, prefix+"%").Scan(&id)
-	if err != nil {
-		return "", fmt.Errorf("找不到会话 %q（mnemo sessions ls 看可用列表）", prefix)
+	// 精确命中优先；否则按前缀取候选。
+	var exact string
+	if err := db.R().QueryRow(`SELECT id FROM sessions WHERE id = ?`, prefix).Scan(&exact); err == nil {
+		return exact, nil
 	}
-	return id, nil
+	rows, err := db.R().Query(`SELECT id FROM sessions WHERE id LIKE ? ORDER BY started_at DESC LIMIT 5`,
+		prefix+"%")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	switch len(ids) {
+	case 0:
+		return "", fmt.Errorf("找不到会话 %q（mnemo sessions ls 看可用列表）", prefix)
+	case 1:
+		return ids[0], nil
+	}
+	// 前缀撞车不是罕见情况：wf 的会话 id 是同一前缀下连续分配的（01a00000-aaaa / 01a00000-bbbb），
+	// 以前会静默挑"最近的那个"，于是 `sessions show <父>` 有可能打开子会话 —— 看的人不会发现。
+	return "", fmt.Errorf("前缀 %q 命中 %d 个会话，请给更长的前缀：\n  %s",
+		prefix, len(ids), strings.Join(ids, "\n  "))
 }

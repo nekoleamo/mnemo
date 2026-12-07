@@ -137,9 +137,14 @@ func setupCmd() *cobra.Command {
 			embedNote := setupEmbedNote(db, dry)
 
 			// 3) MCP 配置（幂等合并 + 备份）
-			exe, _ := os.Executable()
-			if exe == "" {
-				exe = "mnemo"
+			//
+			// 写进去的 command 必须是**安装位**，不是本进程路径（2026-12-06）：仓库里的 dev 构建
+			// 跑一次 setup 就把自己的路径钉进真机配置，仓库一挪/一删记忆链路全断 —— MCP 至今
+			// 指 v0.4.4 正是当年这么写下的。开发期要换构建：export MNEMO_BIN=<仓库>/bin/mnemo。
+			home, _ := os.UserHomeDir()
+			exe := resolveInstallBin(home)
+			if self, err := os.Executable(); err == nil && self != "" && !sameFile(self, exe) {
+				fmt.Fprintf(out, "入口：MCP 配置与钩子写安装位 %s（当前进程 %s 是开发构建，不进真机链路）\n", exe, self)
 			}
 			if noMCP {
 				fmt.Fprintln(out, "跳过 MCP 配置（--no-mcp）")
@@ -163,34 +168,30 @@ func setupCmd() *cobra.Command {
 				}
 			}
 
-			// 3.5) 注入钩子（pi）："不叫也会来"的形态，必须随二进制走而不是手工搬
+			// 3.5) 注入钩子（pi）：“不叫也会来”的形态，必须随二进制走而不是手工搬
 			if noHook {
 				fmt.Fprintln(out, "跳过注入钩子（--no-hook）")
 			} else {
-				home, _ := os.UserHomeDir()
-				if err := installInjectHook(out, home, dry, forceHook); err != nil {
+				if err := installInjectHook(out, home, dbPath, dry, forceHook); err != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("注入钩子: %v", err))
 					fmt.Fprintf(out, "⚠ 注入钩子未安装：%v\n", err)
 				}
 				// 3.6) Claude Code 的钩子：那一边没有 extensions 目录，只有 settings.json 里的
 				//      hooks（shell 命令 + stdin JSON）。早先那套系统退役后这里一直是空的 ——
-				//      也就是"在 Claude Code 里记忆不会自动来"。
-				exe, _ := os.Executable()
+				//      也就是“在 Claude Code 里记忆不会自动来”。
 				if err := installClaudeHook(out, home, dbPath, exe, dry); err != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("Claude Code 钩子: %v", err))
 					fmt.Fprintf(out, "⚠ Claude Code 注入钩子未安装：%v\n", err)
 				}
 			}
 
-			// 3.7) 技能：工具描述只说得清"有这个工具"，说不清"什么时候该用"。
+			// 3.7) 技能：工具描述只说得清“有这个工具”，说不清“什么时候该用”。
 			//      早先那套记忆系统靠两个技能补这一块，退役时一起删了 —— 现在随二进制发布。
-			//      它与钩子**不是一回事**：`--no-hook` 只该跳过"每轮自动注入"，不该连
-			//      "什么时候该查历史"的说明也不装（2026-11-29：技能升级因此跑不动）。
-			if home, err := os.UserHomeDir(); err == nil {
-				if err := installSkill(out, home, dry, forceHook); err != nil {
-					rep.Warnings = append(rep.Warnings, fmt.Sprintf("技能: %v", err))
-					fmt.Fprintf(out, "⚠ mnemo 技能未安装：%v\n", err)
-				}
+			//      它与钩子**不是一回事**：`--no-hook` 只该跳过“每轮自动注入”，不该连
+			//      “什么时候该查历史”的说明也不装（2026-11-29：技能升级因此跑不动）。
+			if err := installSkill(out, home, dry, forceHook); err != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("技能: %v", err))
+				fmt.Fprintf(out, "⚠ mnemo 技能未安装：%v\n", err)
 			}
 
 			// 4) 体检结论（与 doctor 口径一致：数一遍库里的东西）

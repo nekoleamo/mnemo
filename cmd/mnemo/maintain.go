@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -281,16 +282,14 @@ func maintainCmd() *cobra.Command {
 			// 7.5) 定期评测：`mnemo bench schedule --set X` 登记过才跑（每 N 天一次）。
 			//      为什么要自动化：评测成绩落库之后 doctor 才能说"成绩过期了没有"，
 			//      而"每周手动跑一次"是会忘的（§41 的教训）。杀进后台，不等它。
-			if set, due := evalDue(db); due {
-				// 登记的是目录就跑整个目录（全量评测集），否则只跑那一套
-				var ok bool
-				if isDir(set) {
-					ok = spawnSelf("bench", "sweep", "--db", dbPath, "--dir", set, "--save", "--quiet")
-				} else {
-					ok = spawnSelf("bench", "eval", "--db", dbPath, "--set", set, "--save")
-				}
-				if ok {
-					notes = append(notes, "评测已在后台跑："+filepath.Base(set))
+			if due := evalDue(db); len(due) > 0 {
+				// 一个子进程按顺序跑完所有过期的集：并发起 N 个子进程会互相抢同一个库 + 同一份重排服务。
+				if spawnSelf("bench", "sweep", "--db", dbPath, "--files", strings.Join(due, ","), "--save", "--quiet") {
+					names := make([]string, 0, len(due))
+					for _, f := range due {
+						names = append(names, filepath.Base(f))
+					}
+					notes = append(notes, fmt.Sprintf("评测已在后台跑 %d 套：%s", len(due), strings.Join(names, " ")))
 				}
 			}
 
@@ -539,46 +538,42 @@ func pagesDue(db *store.DB) bool {
 //
 // 单独一个函数是为了能被测试直接钉住 —— 起子进程那条路在测试里跑不了
 // （os.Executable() 是测试二进制），所以"该不该跑"必须与"怎么跑"分离。
-func evalDue(db *store.DB) (string, bool) {
-	set, days := evalSchedule(db)
-	if set == "" {
-		return "", false
-	}
-	info, err := os.Stat(set)
-	if err != nil {
-		return "", false
+// 返回值是**过期的那几套**（空 = 都不用跑）。登记成目录时先展开成文件清单。
+func evalDue(db *store.DB) []string {
+	sets, days := evalSchedule(db)
+	if len(sets) == 0 {
+		return nil
 	}
 	limit := int64(days) * 24 * 3600 * 1000
-	if info.IsDir() {
-		// 目录：任何一套**从没跑过**或**最旧的那套**超过间隔，就算到期。
-		// 用"最旧"而不是"最新"：一套刚跑完不该把另外七套的到期时间也推后。
-		files, err := sweepSets(set)
-		if err != nil || len(files) == 0 {
-			return "", false
+	var due []string
+	seen := map[string]bool{}
+	for _, set := range sets {
+		info, err := os.Stat(set)
+		if err != nil {
+			continue // 集没了（被删/搬走）不算到期：假装跑一遍只会产出一个 0 条的空成绩
 		}
-		oldest := int64(-1)
+		files := []string{set}
+		if info.IsDir() {
+			files, err = sweepSets(set)
+			if err != nil {
+				continue
+			}
+		}
 		for _, f := range files {
+			if seen[f] {
+				continue
+			}
+			seen[f] = true
 			age, err := db.BenchResultAge(f)
 			if err != nil {
-				return "", false
+				continue
 			}
-			if age < 0 {
-				return set, true
-			}
-			if oldest < 0 || age > oldest {
-				oldest = age
+			if age < 0 || age > limit { // 从没跑过，或超过间隔
+				due = append(due, f)
 			}
 		}
-		return set, oldest > limit
 	}
-	age, err := db.BenchResultAge(set)
-	if err != nil {
-		return "", false
-	}
-	if age < 0 {
-		return set, true // 从没跑过
-	}
-	return set, age > limit
+	return due
 }
 
 // isDir 路径是不是目录（登记成目录 = 每周跑整个目录）。
@@ -587,21 +582,32 @@ func isDir(p string) bool {
 	return err == nil && info.IsDir()
 }
 
-// evalSchedule 读"定期评测"的登记（meta: eval_set / eval_days）。没登记返回空。
-func evalSchedule(db *store.DB) (string, int) {
-	set, _ := db.MetaGet("eval_set")
-	if set == "" {
-		return "", 0
+// evalSchedule 读"定期评测"的登记（meta: eval_sets 数组 / eval_days，兼容老的单集 eval_set）。
+//
+// 为什么改成数组（2026-12-07）：登记只能放**一套**（或一个目录），于是"14 套集里常年 2 套成绩
+// 过期只告警不补跑" —— 因为它们压根没被登记进去。现在一条登记能带多套，`--all <目录>` 一次登记完，
+// 到期时谁过期跑谁（不是"最旧的那套过期就全跑"，那样会把刚跑过的也重跑一遍）。
+func evalSchedule(db *store.DB) ([]string, int) {
+	var sets []string
+	if v, err := db.MetaGet("eval_sets"); err == nil && v != "" {
+		_ = json.Unmarshal([]byte(v), &sets)
+	}
+	if len(sets) == 0 {
+		// 兼容老登记：单个路径（可能是目录）
+		if set, _ := db.MetaGet("eval_set"); set != "" {
+			sets = []string{set}
+		}
+	}
+	if len(sets) == 0 {
+		return nil, 0
 	}
 	days := envIntDefault("MNEMO_EVAL_DAYS", 7)
 	if v, err := db.MetaGet("eval_days"); err == nil && v != "" {
-		if n := envIntDefault("MNEMO_EVAL_DAYS", 7); n > 0 && v != "" {
-			if k := strconvItoi(v); k > 0 {
-				days = k
-			}
+		if k := strconvItoi(v); k > 0 {
+			days = k
 		}
 	}
-	return set, days
+	return sets, days
 }
 
 // strconvItoi 极简字符串转整数（失败返回 0），避免为这一处引 strconv。

@@ -92,8 +92,20 @@ func sessionsTrailCmd(dbPath *string) *cobra.Command {
 			}
 			fmt.Fprintf(out, "%s：%d 个会话碰过（时间正序）\n", args[0], len(rows))
 			for _, r := range rows {
-				fmt.Fprintf(out, "  %s  %-3d 次  %s  %s\n", shortID(r.SessionID), r.Events,
-					oneLine(r.Title, 46), projectName(r.Project))
+				via := ""
+				switch r.Via {
+				case "parent":
+					via = "  ↳ 同一轮工作的父会话"
+				case "child":
+					via = "  ↳ 同一轮工作的子会话"
+				}
+				// 一跳来的邻居常常"没直接碰过"这个文件（父会话只提要求）：照实说，不假装它改过。
+				hits := fmt.Sprintf("%-3d 次", r.Events)
+				if r.Via != "" && r.Events == 0 {
+					hits = "未直接碰过"
+				}
+				fmt.Fprintf(out, "  %s  %s  %s  %s%s\n", shortID(r.SessionID), hits,
+					oneLine(r.Title, 46), projectName(r.Project), via)
 			}
 			return nil
 		},

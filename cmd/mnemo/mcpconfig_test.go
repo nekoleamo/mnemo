@@ -149,23 +149,34 @@ trust_level = "trusted"
 		}
 	})
 
-	t.Run("toml/已存在但指向别的库", func(t *testing.T) {
+	// Codex 那边以前只报"已存在但指向别的库，未改动（请手动改）" —— 于是 MCP 一直指着
+	// v0.4.4，而 setup 每次都报成功（2026-12-06）。现在覆盖掉那两张表，其它表与注释保留。
+	t.Run("toml/已存在但指向别的库则覆盖", func(t *testing.T) {
 		dir := t.TempDir()
 		cfg := harnessConfig{Label: "Codex CLI", Format: FormatTOML, Keys: []string{"mcp_servers"},
 			Path: filepath.Join(dir, "config.toml")}
-		orig := "[mcp_servers.mnemo]\ncommand = \"/old/mnemo\"\nargs = [\"mcp\", \"--db\", \"/old.db\"]\n"
+		orig := "model = \"gpt-5\"\n\n[mcp_servers.mnemo]\ncommand = \"/old/mnemo\"\nargs = [\"mcp\", \"--db\", \"/old.db\"]\n\n[mcp_servers.dbx]\ncommand = \"/usr/bin/dbx\"\n"
 		if err := os.WriteFile(cfg.Path, []byte(orig), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		res := mergeMCPConfig(cfg, exe, dbPath, false)
-		if res.Err != nil || res.Changed {
-			t.Fatalf("已存在的表不该被改（也不该报错）：%+v", res)
+		if res.Err != nil || !res.Changed {
+			t.Fatalf("旧条目应被覆盖：%+v", res)
 		}
-		if !strings.Contains(res.Note, "手动改") {
-			t.Fatalf("应提示手动改：%q", res.Note)
+		after, _ := os.ReadFile(cfg.Path)
+		got := string(after)
+		if strings.Contains(got, "/old/mnemo") || strings.Contains(got, "/old.db") {
+			t.Fatalf("旧 command/库还在：\n%s", got)
 		}
-		if after, _ := os.ReadFile(cfg.Path); string(after) != orig {
-			t.Fatal("文件被改了")
+		if !strings.Contains(got, exe) || !strings.Contains(got, dbPath) {
+			t.Fatalf("没写进新的 command/库：\n%s", got)
+		}
+		if !strings.Contains(got, "model = \"gpt-5\"") || !strings.Contains(got, "[mcp_servers.dbx]") {
+			t.Fatalf("不该动别的表/键：\n%s", got)
+		}
+		// 覆盖之后必须幂等（连续两次 setup 不该每次都说"改了"）
+		if res := mergeMCPConfig(cfg, exe, dbPath, false); res.Changed || res.Err != nil {
+			t.Fatalf("覆盖后应幂等：%+v", res)
 		}
 	})
 

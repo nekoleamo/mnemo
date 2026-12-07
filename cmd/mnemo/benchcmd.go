@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -72,7 +73,8 @@ func benchCmd() *cobra.Command {
 	}
 	c.AddCommand(calibrateCmd(), benchVerifyCmd(), contaminateCmd(), benchNeedlesCmd(), benchEvalCmd(), benchMemoryCmd(), benchMemoryGenCmd(),
 		benchDocCmd(), benchDeepCmd(), benchDistillCmd(), benchTitlefitCmd(), benchScheduleCmd(), benchSweepCmd(),
-		benchInjectCmd(), benchRelSetCmd(), benchLabelCmd(), benchFactlaneCmd(), benchReflectCmd())
+		benchInjectCmd(), benchRelSetCmd(), benchLabelCmd(), benchFactlaneCmd(), benchReflectCmd(),
+		benchBaselineCmd(), benchPreflightCmd())
 	return c
 }
 
@@ -424,6 +426,16 @@ func benchEvalCmd() *cobra.Command {
 			if err := guardLiveDB(cmd, dbPath, allowLive); err != nil {
 				return err
 			}
+			// 三条纪律的代码版：库是快照 / 重排口径 / 机器忙不忙 / 有没有并发评测。
+			// 硬项不过就不跑（跑出来的数不可归因），软项只警告。
+			// 锁要持有到评测结束（defer），否则第二个评测会等第一个刚过闸就挤进来。
+			unlock, err := preflightGate(cmd, dbPath, allowLive, true, false)
+			if err != nil {
+				return err
+			}
+			if unlock != nil {
+				defer unlock()
+			}
 			db, err := store.Open(dbPath)
 			if err != nil {
 				return err
@@ -723,13 +735,15 @@ func benchEvalCmd() *cobra.Command {
 				}
 				var sessionsAt int
 				_ = db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessionsAt)
+				prov := benchProvenance(dbPath)
 				// set_path 统一成绝对路径：历史记录就是这么存的（早期一直是绝对路径），
 				// 混着存会让同一套集在 doctor / 趋势页里变成两行（同名、互为“旧成绩”）。
 				absSet := setPath
 				if p, aerr := filepath.Abs(setPath); aerr == nil {
 					absSet = p
 				}
-				if err := db.SaveBenchResults(absSet, effectiveTierOf(db), mode, rowsToSave, sessionsAt); err != nil {
+				if err := db.SaveBenchResults(absSet, effectiveTierOf(db), mode, rowsToSave, sessionsAt,
+					prov); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
 				} else {
 					fmt.Fprintf(cmd.OutOrStdout(), "已落库：%s（tier=%s）\n", setPath, effectiveTierOf(db))
@@ -771,6 +785,9 @@ func benchEvalCmd() *cobra.Command {
 							R8Set:    tot.nR8 > 0,
 							Project:  project,
 							Sessions: sessionsAt,
+							Version:  version,
+							Commit:   commit,
+							Snapshot: prov.Snapshot,
 						}
 						if err := store.AppendBenchTrend(dataRoot(), tr); err != nil {
 							fmt.Fprintf(cmd.ErrOrStderr(), "趋势历史没写进去（不影响本次结果）：%v\n", err)
@@ -852,18 +869,26 @@ var _ = sql.ErrNoRows
 // 为什么不装定时任务：本项目零常驻、零系统计划任务（见 docs/保鲜自动化.md）。
 // 登记的是**意图**（哪套集、多久一次），执行挂在已有的保鲜入口上。
 func benchScheduleCmd() *cobra.Command {
-	var dbPath, setPath string
+	var dbPath string
+	var sets []string
+	var allDir string
+	var show bool
 	var days int
 	var off bool
 	c := &cobra.Command{
-		Use:   "schedule",
-		Short: "登记定期评测：每 N 天由 maintain 顺手跑一次并落库（--off 取消）",
+		Use:   "schedule [--set A --set B | --all <目录>] [--show]",
+		Short: "登记定期评测（可多套）：到期由 maintain 只补跑**过期的那几套**",
 		Long: `登记之后，` + "`mnemo maintain`" + `（inject/mcp 会顺带触发）在到期时**后台**跑一次
 ` + "`bench eval --save`" + `，成绩落库；doctor 会拿它和库现状对照，判断"成绩是否过期"。
 
-  mnemo bench schedule --set bench/golden/needles-950.jsonl   # 默认每 7 天
-  mnemo bench schedule --set … --days 14
-  mnemo bench schedule --off                                  # 取消
+  mnemo bench schedule --all "$PWD/bench/golden"          # 一次登记整个目录（推荐）
+  mnemo bench schedule --set A.jsonl --set B.jsonl        # 只登记几套
+  mnemo bench schedule --show                             # 看登记了什么、各套多久没跑了
+  mnemo bench schedule --off                              # 取消
+
+为什么改成多套（2026-12-07）：以前登记只能放一套（或一个目录），于是"14 套里常年 2 套成绩过期
+只告警不补跑" —— 它们压根没被登记进去。现在到期时**只补跑过期的那几套**（不是整个目录）：
+刚跑过的重跑一遍既费时间，又会让趋势里多出同一天的重复点。
 
 ⚠ 路径要写**绝对路径或相对当前目录的路径**（维护进程的 cwd 不一定是你现在的目录）。`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -874,49 +899,99 @@ func benchScheduleCmd() *cobra.Command {
 			defer db.Close()
 			out := cmd.OutOrStdout()
 			if off {
-				if err := db.MetaSet("eval_set", ""); err != nil {
+				if err := db.MetaSet("eval_sets", ""); err != nil {
 					return err
 				}
+				_ = db.MetaSet("eval_set", "") // 老键一起清，否则兼容读还会把它当登记
 				fmt.Fprintln(out, "已取消定期评测")
 				return nil
 			}
-			if setPath == "" {
-				return fmt.Errorf("要 --set <评测集路径>（或 --off 取消）")
+			switch {
+			case show:
+				registered, metaDays := evalSchedule(db)
+				if len(registered) == 0 {
+					fmt.Fprintln(out, "没有登记定期评测（mnemo bench schedule --all <目录>）")
+					return nil
+				}
+				fmt.Fprintf(out, "登记：每 %d 天跑一次（%d 条登记）\n", metaDays, len(registered))
+				limit := int64(metaDays) * 24 * 3600 * 1000
+				var files []string
+				for _, r := range registered {
+					if isDir(r) {
+						fs, _ := sweepSets(r)
+						fmt.Fprintf(out, "  %s（目录，展开 %d 套）\n", r, len(fs))
+						files = append(files, fs...)
+					} else {
+						files = append(files, r)
+					}
+				}
+				overdue := 0
+				for _, f := range files {
+					age, _ := db.BenchResultAge(f)
+					state := "从未跑过"
+					if age >= 0 {
+						if age > limit {
+							state = "过期"
+						} else {
+							state = "在期限内"
+						}
+						state += fmt.Sprintf("（%s前）", humanAge(time.Duration(age)*time.Millisecond))
+					}
+					if age < 0 || age > limit {
+						overdue++
+					}
+					fmt.Fprintf(out, "  - %-24s %s\n", filepath.Base(f), state)
+				}
+				fmt.Fprintf(out, "到期 %d/%d 套（maintain 会只补跑这些）\n", overdue, len(files))
+				return nil
+			case allDir != "":
+				abs, err := filepath.Abs(allDir)
+				if err != nil {
+					return err
+				}
+				fs, err := sweepSets(abs)
+				if err != nil || len(fs) == 0 {
+					return fmt.Errorf("%s 里没有 *.jsonl", abs)
+				}
+				sets = append(sets, fs...)
 			}
-			abs, err := filepath.Abs(setPath)
+			if len(sets) == 0 {
+				return fmt.Errorf("要 --set <集>（可重复）、--all <目录> 或 --show / --off")
+			}
+			var abs []string
+			for _, sp := range sets {
+				a, err := filepath.Abs(strings.TrimSpace(sp))
+				if err != nil {
+					return err
+				}
+				if _, err := os.Stat(a); err != nil {
+					return fmt.Errorf("评测集不存在：%s（用绝对路径，维护进程的 cwd 不一定和现在一样）", a)
+				}
+				abs = append(abs, a)
+			}
+			buf, err := json.Marshal(abs)
 			if err != nil {
 				return err
 			}
-			info, err := os.Stat(abs)
-			if err != nil {
-				return fmt.Errorf("评测集不存在：%s（用绝对路径，维护进程的 cwd 不一定和现在一样）", abs)
-			}
-			// 允许登记**目录**：weekly 一次跑完全量评测集（maintain 会用 bench sweep 展开）
-			kind := "这一套"
-			if info.IsDir() {
-				files, err := sweepSets(abs)
-				if err != nil || len(files) == 0 {
-					return fmt.Errorf("%s 里没有 *.jsonl", abs)
-				}
-				kind = fmt.Sprintf("这 %d 套", len(files))
-			}
-			if err := db.MetaSet("eval_set", abs); err != nil {
+			if err := db.MetaSet("eval_sets", string(buf)); err != nil {
 				return err
 			}
 			if err := db.MetaSet("eval_days", fmt.Sprint(days)); err != nil {
 				return err
 			}
-			if info.IsDir() {
-				fmt.Fprintf(out, "已登记：每 %d 天跑一次目录 %s（%s，由 maintain 顺带触发）\n", days, abs, kind)
-			} else {
-				fmt.Fprintf(out, "已登记：每 %d 天跑一次 %s（由 maintain 顺带触发）\n", days, abs)
+			_ = db.MetaSet("eval_set", "") // 老键清掉：否则兼容读会把旧的那套也算进登记
+			fmt.Fprintf(out, "已登记：每 %d 天跑一次，共 %d 套（由 maintain 顺带触发，只补跑过期的）\n", days, len(abs))
+			for _, a := range abs {
+				fmt.Fprintf(out, "  - %s\n", filepath.Base(a))
 			}
 			return nil
 		},
 	}
 	f := c.Flags()
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
-	f.StringVar(&setPath, "set", "", "评测集路径（建议绝对路径）")
+	f.StringArrayVar(&sets, "set", nil, "评测集路径（可重复；建议绝对路径）")
+	f.StringVar(&allDir, "all", "", "一次登记目录下的所有评测集")
+	f.BoolVar(&show, "show", false, "看当前登记与各套的时效")
 	f.IntVar(&days, "days", 7, "间隔天数")
 	f.BoolVar(&off, "off", false, "取消登记")
 	return c
@@ -932,7 +1007,7 @@ func benchScheduleCmd() *cobra.Command {
 // 用户/维护真正走的那条路（`bench eval` 的参数解析、--save、档位闸门都在里面）。
 // 代价：每集多一次进程启动（几十毫秒），一周一次，可以忽略。
 func benchSweepCmd() *cobra.Command {
-	var dbPath, dir string
+	var dbPath, dir, filesCSV string
 	var save bool
 	var quiet bool
 	c := &cobra.Command{
@@ -945,19 +1020,33 @@ func benchSweepCmd() *cobra.Command {
 
 每集走的是 ` + "`bench eval --set <文件> --save`" + ` 同一条路，它不是"另一种评测"。`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if dir == "" {
-				return fmt.Errorf("要 --dir <目录>（里面放 *.jsonl）")
+			if dir == "" && filesCSV == "" {
+				return fmt.Errorf("要 --dir <目录>（里面放 *.jsonl）或 --files <逗号分隔的集>")
 			}
-			abs, err := filepath.Abs(dir)
-			if err != nil {
-				return err
-			}
-			files, err := sweepSets(abs)
-			if err != nil {
-				return err
+			var abs string
+			var err error
+			var files []string
+			if filesCSV != "" {
+				// maintain 只跑"过期的那几套"：把刚跑过的也重跑一遍既费时间，又会让趋势里出现同一天重复点。
+				for _, f := range strings.Split(filesCSV, ",") {
+					if f = strings.TrimSpace(f); f != "" {
+						files = append(files, f)
+					}
+				}
+			} else {
+				if abs, err = filepath.Abs(dir); err != nil {
+					return err
+				}
+				if files, err = sweepSets(abs); err != nil {
+					return err
+				}
 			}
 			if len(files) == 0 {
 				return fmt.Errorf("%s 里没有 *.jsonl", abs)
+			}
+			// 前置校验（不拿并发锁：sweep 是串行跑子 eval，锁会让每个子评测把自己锁在门外）
+			if _, err := preflightGate(cmd, dbPath, false, false, quiet); err != nil {
+				return err
 			}
 			out := cmd.OutOrStdout()
 			// 先数一遍"真值不唯一"的条数：那种集的 hit@k 是坏的（分母里混着合法命中），
@@ -1009,6 +1098,7 @@ func benchSweepCmd() *cobra.Command {
 	f := c.Flags()
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	f.StringVar(&dir, "dir", "", "评测集目录（绝对或相对当前目录）")
+	f.StringVar(&filesCSV, "files", "", "只跑这几套（逗号分隔的完整路径；maintain 补跑过期集用）")
 	f.BoolVar(&save, "save", false, "把每套结果落库（doctor 与 /trend 用它）")
 	f.BoolVar(&quiet, "quiet", false, "只报错，不逐集打印合计")
 	return c
@@ -1107,4 +1197,464 @@ func containsStr(xs []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// benchProvenance 这次评测"谁跑的、跑在哪"（v20 的四列）。
+//
+// 版本取构建 stamp（`scripts/ldflags.sh` 注入的 -X main.version），commit 同源；
+// bin_path 取**当前进程**而不是安装位：要记的是"实际跑这次评测的那个二进制"。
+// 库路径记绝对路径（活库也照记）—— 它回答"跑在哪"，读的人再去和快照名片对照。
+func benchProvenance(dbPath string) store.BenchProvenance {
+	p := store.BenchProvenance{Version: version, Commit: commit}
+	if p.Version == "" {
+		p.Version = "unknown"
+	}
+	if bin, err := os.Executable(); err == nil {
+		p.BinPath = bin
+	}
+	if abs, err := filepath.Abs(dbPath); err == nil {
+		p.Snapshot = abs
+	} else {
+		p.Snapshot = dbPath
+	}
+	return p
+}
+
+// benchBaselineCmd 看地板：库内同版本（mnemo_version == 当前二进制）最新一条 kind='合计' 行。
+//
+// 为什么要它（2026-12-06）：A/B 之前得先知道"跟什么比"。文档里的三元组是当时那次实验，
+// 库里的行可能来自另一个二进制 —— 两边比出来的"进步"没有意义（实测：文档钉 688/633，
+// 库里最新同批次是 684/629，因为一个是 12-06 的 dev 构建、一个是 v0.4.4 时代的行）。
+// 地板口径固定三条：kind='合计' · 同版本 · 最新 created_at。没有版本标记的行只列出来，
+// 标"不可归因"，不参与地板。
+func benchBaselineCmd() *cobra.Command {
+	var dbPath, setPath, writeDoc, promote string
+	var asJSON, asMD bool
+	c := &cobra.Command{
+		Use:   "baseline",
+		Short: "看 A/B 的地板：库内同版本的最新成绩",
+		Long: `地板 = 库内 kind='合计' 行里 **同版本（mnemo_version == 当前二进制）** 最新的一条。
+没有版本标记的旧行（v0.5.x 之前跑的）只列出来并标「不可归因」，不参与比较 ——
+它们的分数可能来自另一个二进制、另一份语料，混进来只会让"提升"变成幻觉。
+
+只读：活库也能看，但它不是一次评测（不会改写任何行）。`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			db, err := store.Open(dbPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			if promote != "" {
+				n, err := promoteBaseline(db, promote)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "已把 %s 里 %d 行带版本印记的成绩搬进 %s\n", promote, n, db.Path())
+				return nil
+			}
+			all, err := db.LatestBenchResults()
+			if err != nil {
+				return err
+			}
+			// 每组 (集, 档位) 只留最新的"合计"行；顺带记下没好版本的那几组
+			type key struct{ set, tier string }
+			best := map[key]store.BenchResult{}
+			order := []key{}
+			for _, r := range all {
+				if r.Kind != "合计" {
+					continue
+				}
+				if setPath != "" && filepath.Base(r.Set) != filepath.Base(setPath) && r.Set != setPath {
+					continue
+				}
+				k := key{r.Set, r.Tier}
+				cur, ok := best[k]
+				if !ok {
+					order = append(order, k)
+				}
+				if !ok || r.CreatedAt > cur.CreatedAt {
+					best[k] = r
+				}
+			}
+			// --md / --write-doc：文档里那段表（只认同版本行 —— 不能把别的二进制的数写进"唯一出处"）
+			if asMD || writeDoc != "" {
+				rows := baselineRows(all, version, setPath)
+				if setPath == "" {
+					// 只写"还算数"的集：queries / queries-v2 已停用（2 字题面、真值不唯一），
+					// 放进"数字口径的唯一出处"只会让人拿它们的分母算比例。
+					rows = dropRetiredSets(rows)
+				}
+				block := baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"))
+				if writeDoc == "" {
+					fmt.Fprintln(cmd.OutOrStdout(), block)
+					return nil
+				}
+				if err := writeBaselineDoc(writeDoc, block); err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "已写入 %s 的标记区（版本 %s）\n", writeDoc, version)
+				return nil
+			}
+			if len(order) == 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "库里没有 kind='合计' 的成绩行（先跑 mnemo bench eval --set <集> --save）\n")
+				return nil
+			}
+			if asJSON {
+				out := make([]store.BenchResult, 0, len(order))
+				for _, k := range order {
+					out = append(out, best[k])
+				}
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
+					"mnemo_version": version, "rows": out,
+				})
+			}
+			w := cmd.OutOrStdout()
+			fmt.Fprintf(w, "地板口径：kind=合计 · mnemo_version == %s · 最新一条\n\n", version)
+			fmt.Fprintln(w, "| 集 | 档位 | 版本 | n | hit@1/3/8 | MRR | 快照 | 跑于 |")
+			fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|")
+			var unattributed int
+			for _, k := range order {
+				r := best[k]
+				ver := r.Version
+				if ver == "" {
+					ver = "不可归因"
+					unattributed++
+				} else if ver != version {
+					ver += "（非本版本）"
+				}
+				snap := "活库"
+				if r.Snapshot != "" {
+					snap = filepath.Base(r.Snapshot)
+					if m, ok := readSnapshotMarker(r.Snapshot); ok {
+						snap = fmt.Sprintf("%s（%s 冻结）", snap, time.UnixMilli(m.At).Format("01-02 15:04"))
+					}
+				}
+				mrr := "—"
+				if r.MRR > 0 {
+					mrr = fmt.Sprintf("%.2f", r.MRR)
+				}
+				fmt.Fprintf(w, "| %s | %s | %s | %d | %d/%d/%d | %s | %s | %s |\n",
+					filepath.Base(r.Set), r.Tier, ver, r.N, r.Hit1, r.Hit3, r.Hit8, mrr, snap,
+					time.UnixMilli(r.CreatedAt).Format("01-02 15:04"))
+			}
+			if unattributed > 0 {
+				fmt.Fprintf(w, "\n· %d 组没有版本标记（v20 之前跑的）：不可归因、不作地板 → 重跑 mnemo bench eval --set <集> --save\n",
+					unattributed)
+			}
+			return nil
+		},
+	}
+	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().StringVar(&setPath, "set", "", "只看某一套集（默认全部）")
+	c.Flags().BoolVar(&asJSON, "json", false, "JSON 输出（脚本/文档生成用）")
+	c.Flags().BoolVar(&asMD, "md", false, "打印可以贴进文档的 Markdown 块（带生成时间/版本/快照）")
+	c.Flags().StringVar(&writeDoc, "write-doc", "", "把 Markdown 块写进文档的标记区（docs/实测与基线.md）")
+	c.Flags().StringVar(&promote, "promote", "", "把**快照里带版本印记的成绩**搬进活库（周回归跑在快照上，活库看不到那些行）")
+	return c
+}
+
+// baselineDocMarkers 文档里被生成器接管的那一段。
+//
+// 用标记而不是"整页生成"：这一页除了表还有口径说明、负结果、纪律，那些是人写的；
+// 只有"这张表"必须与库逐格一致（不然又是一处"文档一套数、库内一套数"）。
+const (
+	baselineDocBegin = "<!-- mnemo:baseline:begin（由 mnemo bench baseline --write-doc 生成，别手改）-->"
+	baselineDocEnd   = "<!-- mnemo:baseline:end -->"
+)
+
+// baselineMatrix 把 (集,档位) 的成绩折成文档表需要的形状：一行一套集，两列两档。
+type baselineMatrix struct {
+	set    string
+	n      int
+	base   *store.BenchResult
+	pro    *store.BenchResult
+	others []store.BenchResult
+}
+
+// baselineRows 取"本版本最新一条合计行"，按套集折叠成矩阵（顺序跟 set 名排序，文档 dif 才是人读得懂的）。
+func baselineRows(all []store.BenchResult, wantVersion, setFilter string) []baselineMatrix {
+	type key struct{ set, tier string }
+	best := map[key]store.BenchResult{}
+	for _, r := range all {
+		if r.Kind != "合计" || r.Version != wantVersion {
+			continue
+		}
+		if setFilter != "" && filepath.Base(r.Set) != filepath.Base(setFilter) && r.Set != setFilter {
+			continue
+		}
+		k := key{r.Set, r.Tier}
+		if cur, ok := best[k]; !ok || r.CreatedAt > cur.CreatedAt {
+			best[k] = r
+		}
+	}
+	bySet := map[string]*baselineMatrix{}
+	var order []string
+	for k, r := range best {
+		m, ok := bySet[k.set]
+		if !ok {
+			m = &baselineMatrix{set: k.set}
+			bySet[k.set] = m
+			order = append(order, k.set)
+		}
+		rr := r
+		switch k.tier {
+		case "base":
+			m.base = &rr
+		case "pro":
+			m.pro = &rr
+		default:
+			m.others = append(m.others, rr)
+		}
+		if r.N > m.n {
+			m.n = r.N
+		}
+	}
+	sort.Slice(order, func(i, j int) bool { return filepath.Base(order[i]) < filepath.Base(order[j]) })
+	out := make([]baselineMatrix, 0, len(order))
+	for _, s := range order {
+		out = append(out, *bySet[s])
+	}
+	return out
+}
+
+// baselineCell 一格成绩：`633 / 638 / 640`，多证据集再带上 R@8。
+func baselineCell(r *store.BenchResult) string {
+	if r == nil {
+		return "—"
+	}
+	s := fmt.Sprintf("%d / %d / %d", r.Hit1, r.Hit3, r.Hit8)
+	if r.R8Set {
+		s += fmt.Sprintf(" · R@8 %.2f", r.R8)
+	}
+	return s
+}
+
+// baselineDocBlock 生成文档里那段 Markdown（含生成时间/版本/快照 —— 三者缺一个就不可归因）。
+func baselineDocBlock(rows []baselineMatrix, when string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "> 生成于 %s · 二进制 `mnemo %s` · schema v%d", when, version, store.SchemaVersion)
+	// 快照：所有行应当取自同一份；不一致就直说，别让读者以为是同一批。
+	snaps := map[string]bool{}
+	for _, m := range rows {
+		for _, r := range []*store.BenchResult{m.base, m.pro} {
+			if r != nil && r.Snapshot != "" {
+				snaps[filepath.Base(r.Snapshot)] = true
+			}
+		}
+	}
+	var names []string
+	for k := range snaps {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	switch {
+	case len(names) == 1:
+		fmt.Fprintf(&b, " · 快照 `%s`", names[0])
+	case len(names) > 1:
+		fmt.Fprintf(&b, " · 快照 %s（**不是同一份**，跨行比数要小心）", strings.Join(names, " / "))
+	default:
+		b.WriteString(" · 快照未记录（活库/旧行）")
+	}
+	b.WriteString("\n\n")
+	b.WriteString("| 集 | n | base hit@1 / @3 / @8 | pro hit@1 / @3 / @8 |\n")
+	b.WriteString("|---|---|---|---|\n")
+	for _, m := range rows {
+		fmt.Fprintf(&b, "| %s | %d | %s | %s |\n",
+			strings.TrimSuffix(filepath.Base(m.set), ".jsonl"), m.n, baselineCell(m.base), baselineCell(m.pro))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// writeBaselineDoc 把生成的表写进文档的标记区（只替换标记之间的内容）。
+//
+// 为什么只换标记区而不是整页生成：这一页还有口径说明、负结果与纪律，那些是人写的；
+// 越界重写会把它们冲掉。找不到标记就报错退出 —— 生成器不去猜"该往哪写"。
+func writeBaselineDoc(path, block string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	body := string(raw)
+	i := strings.Index(body, baselineDocBegin)
+	j := strings.Index(body, baselineDocEnd)
+	if i < 0 || j < i {
+		return fmt.Errorf("%s 里找不到标记 %q / %q（先手工加一对，生成器不猜位置）", path, baselineDocBegin, baselineDocEnd)
+	}
+	next := body[:i+len(baselineDocBegin)] + "\n\n" + block + "\n\n" + body[j:]
+	if next == body {
+		return nil // 内容没变就不碰文件（避免 mtime 抖动与无意义的 diff）
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(next), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// baselineTableOnly 只留表格行：比对时忽略"生成于 …"那一行（时间必然不同）。
+func baselineTableOnly(s string) string {
+	var out []string
+	for _, ln := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(ln); strings.HasPrefix(t, "|") {
+			out = append(out, t)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// baselineDocPath 找 docs/实测与基线.md（doctor 常在子目录里跑）。
+func baselineDocPath() string {
+	for _, p := range []string{"docs/实测与基线.md", "../docs/实测与基线.md", "../../docs/实测与基线.md"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// checkBaselineDoc 体检里的「文档里的基线表与库内同版本成绩是否逐格一致」。
+//
+// 为什么要它（2026-12-06）：docs/实测与基线.md 自称"数字口径的唯一出处"，而它钉的是
+// 688/633，库里最新批次是 684/629 —— 两边零交集，谁也不知道该信哪个。现在表由
+// `mnemo bench baseline --write-doc` 生成，doctor 负责在漂移时报出来（含修复命令）。
+func checkBaselineDoc(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	path := baselineDocPath()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	body := string(raw)
+	i := strings.Index(body, baselineDocBegin)
+	j := strings.Index(body, baselineDocEnd)
+	if i < 0 || j < i {
+		return // 这段还没被生成器接管：不算问题（但也就没人为它的一致性负责）
+	}
+	all, err := db.LatestBenchResults()
+	if err != nil {
+		return
+	}
+	// 与 --write-doc 同一口径：停用的集（queries / queries-v2）不进文档表，比对也不能要求它们在场。
+	rows := dropRetiredSets(baselineRows(all, version, ""))
+	// 开发构建（`v0.5.3-dirty`）跑 doctor 是常态：它和 `v0.5.3` 是同一批代码 + 本地未提交改动，
+	// 拿"没有本版本成绩"把体检搞红只会训练人忽略这条。退化到去掉 -dirty 的版本去核对，并把
+	// 这件事说出来（不是静默等价）。
+	used := version
+	if len(rows) == 0 {
+		base := strings.TrimSuffix(version, "-dirty")
+		if base != version {
+			rows = dropRetiredSets(baselineRows(all, base, ""))
+			used = base
+		}
+	}
+	if len(rows) == 0 {
+		fmt.Fprintf(out, "· 基线文档：库里没有本版本（%s）的成绩，%s 的表暂时无法核对 → mnemo bench eval --save\n", version, path)
+		return
+	}
+	got := baselineTableOnly(body[i+len(baselineDocBegin) : j])
+	want := baselineTableOnly(baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04")))
+	if got == want {
+		note := ""
+		if used != version {
+			note = fmt.Sprintf("；本进程是 %s，按 %s 的成绩核对", version, used)
+		}
+		ok("基线文档 %s 与库内成绩逐格一致（%d 套集 · %s%s）", filepath.Base(path), len(rows), used, note)
+		return
+	}
+	warn("基线文档 %s 与库内成绩不一致（文档是旧数，或库里有更新的一轮）：%s → mnemo bench baseline --write-doc %s",
+		filepath.Base(path), firstDiffLine(got, want), path)
+}
+
+// firstDiffLine 第一处差异的短说明（把整张表糊进体检没有意义）。
+func firstDiffLine(got, want string) string {
+	g := strings.Split(got, "\n")
+	w := strings.Split(want, "\n")
+	for k := 0; k < len(g) || k < len(w); k++ {
+		var a, b string
+		if k < len(g) {
+			a = g[k]
+		}
+		if k < len(w) {
+			b = w[k]
+		}
+		if a != b {
+			return fmt.Sprintf("第 %d 行 文档=%q 库内=%q", k+1, clipLine(a, 60), clipLine(b, 60))
+		}
+	}
+	return "行数不同"
+}
+
+func clipLine(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// promoteBaseline 把快照里"签过字"的成绩行搬进活库（只读快照，不在活库上跑评测）。
+//
+// 为什么需要这一步（2026-12-06）：周回归的评测一律跑在快照上（活库会被 maintain 重建页/卡、
+// 当前会话还在涨），而 `--save` 只写快照 —— 于是活库里永远看不到新成绩：doctor 对着一堆
+// 「不可归因」的 12-05 旧行，文档表也没法生成。promote 是两者之间唯一的桥，
+// 而且**只搬签字完整的行**（有版本、有快照路径）；活库自己不再跑评测。
+func promoteBaseline(live *store.DB, snapPath string) (int, error) {
+	snap, err := store.OpenRead(snapPath)
+	if err != nil {
+		return 0, err
+	}
+	defer snap.Close()
+	rows, err := snap.LatestBenchResults()
+	if err != nil {
+		return 0, err
+	}
+	type group struct {
+		set, tier, mode string
+		prov            store.BenchProvenance
+	}
+	groups := map[group][]store.BenchResult{}
+	var order []group
+	for _, r := range rows {
+		if r.Version == "" {
+			continue // 没签字的不搬：搬过去只是换一堆"不可归因"
+		}
+		g := group{r.Set, r.Tier, r.Mode, store.BenchProvenance{
+			Version: r.Version, Commit: r.Commit, BinPath: r.BinPath, Snapshot: r.Snapshot}}
+		if _, ok := groups[g]; !ok {
+			order = append(order, g)
+		}
+		groups[g] = append(groups[g], r)
+	}
+	var n int
+	for _, g := range order {
+		rs := groups[g]
+		if err := live.SaveBenchResults(g.set, g.tier, g.mode, rs, rs[0].SessionsAt, g.prov); err != nil {
+			return n, err
+		}
+		n += len(rs)
+	}
+	return n, nil
+}
+
+// dropRetiredSets 去掉不在 eval-sets.txt 白名单里的集。
+//
+// 白名单从行里的 set_path 同目录读（不依赖 cwd）：doctor 与文档生成走同一处判定，
+// 否则"体检说这套不算数、文档表里却还在"。
+func dropRetiredSets(rows []baselineMatrix) []baselineMatrix {
+	if len(rows) == 0 {
+		return rows
+	}
+	manifest, known := evalManifestSets(filepath.Dir(rows[0].set))
+	if !known {
+		return rows
+	}
+	out := rows[:0]
+	for _, m := range rows {
+		if manifest[setBaseName(m.set)] {
+			out = append(out, m)
+		}
+	}
+	return out
 }

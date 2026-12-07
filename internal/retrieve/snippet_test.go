@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/nekoleamo/mnemo/internal/store"
 )
@@ -82,29 +83,90 @@ func TestSnippetFillAndRender(t *testing.T) {
 }
 
 // TestSnippetDoesNotChangeRanking 正文补充只影响渲染，不许动排序/分数（否则评测口径会跟着变）。
+//
+// 2026-12-06 审查指出：这条以前走的是裸 `Recall`（它**不补正文**），而且新库里没有命中，
+// 于是循环一次都没跑、环境变量切换根本没穿透被测代码 —— 一条永远不可能失败的断言。
+// 现在：造一个带散文事件的会话 → 两轮都走 `SearchWith`（填充发生在这里）→
+// 先断言 on 轮**确实补到了正文**，再逐条比会话与分数。
 func TestSnippetDoesNotChangeRanking(t *testing.T) {
 	db := newDB(t)
-	r := New(db)
+	sid := "s-rank"
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES (?, 'pi','pi','/tmp/p',1,'正文补充与排序',5)`, sid); err != nil {
+		t.Fatal(err)
+	}
+	// 注意长度门槛：recentProse 的 SQL 里是 `length(text) >= 120`，而 SQLite 的 length()
+	// 对 TEXT 数的是**字符**（不是字节）—— 中文短句容易差几个字，测试会静默变成空循环。
+	prose := "结论：沙箱里跑构建脚本总失败，是因为 PATH 里的 go 版本不对；改成绝对路径调用后一次通过，" +
+		"并且在 CI 上也复现过两轮。" +
+		"顺带把 set -e 补上，免得下次又是一半失败一半成功还看不出是哪一步挂的，这一轮就先这样吧。" +
+		"另外把超时从 60 秒提到 120 秒，实测不再误杀慢 CI。"
+	for i, ts := range []int64{1, 2} {
+		if _, err := db.InsertEvents([]store.EventRow{{SessionID: sid, TurnIdx: i, TS: ts, Role: "assistant", Kind: "turn", Text: prose}}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	q := "沙箱里跑构建脚本总失败"
 
 	t.Setenv("MNEMO_SNIPPET_EVENTS", "0")
-	off, _, err := r.Recall(context.Background(), q, Options{Limit: 5})
+	off, err := New(db).SearchWith(context.Background(), q, ModeRecall, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MNEMO_SNIPPET_EVENTS", "2")
-	r2 := New(db)
-	on, _, err := r2.Recall(context.Background(), q, Options{Limit: 5})
+	on, err := New(db).SearchWith(context.Background(), q, ModeRecall, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(off) != len(on) {
-		t.Fatalf("条数变了：%d → %d", len(off), len(on))
+	if len(on.Hits) == 0 {
+		t.Fatal("没有命中：这条测试又变成空循环了（生成器/分词变了？）")
 	}
-	for i := range off {
-		if off[i].SessionID != on[i].SessionID || off[i].Score != on[i].Score {
-			t.Fatalf("第 %d 条的会话/分数被正文补充改动了：%v/%v → %v/%v",
-				i, off[i].SessionID, off[i].Score, on[i].SessionID, on[i].Score)
+	filled := false
+	for _, h := range on.Hits {
+		if h.Body != "" {
+			filled = true
 		}
+	}
+	if !filled {
+		t.Fatal("MNEMO_SNIPPET_EVENTS=2 时一条正文都没补：环境变量没穿透到填充路径，断言等于没跑")
+	}
+	if len(off.Hits) != len(on.Hits) {
+		t.Fatalf("条数变了：%d → %d", len(off.Hits), len(on.Hits))
+	}
+	for i := range off.Hits {
+		if off.Hits[i].SessionID != on.Hits[i].SessionID || off.Hits[i].Score != on.Hits[i].Score {
+			t.Fatalf("第 %d 条的会话/分数被正文补充改动了：%v/%v → %v/%v",
+				i, off.Hits[i].SessionID, off.Hits[i].Score, on.Hits[i].SessionID, on.Hits[i].Score)
+		}
+	}
+}
+
+// TestSnippetBytesClamp MNEMO_SNIPPET_BYTES 超过 SQL 侧上限时不能静默失效/漏非法 UTF-8。
+//
+// 2026-12-06 审查：原来 per 不钳（SQL 只取 snippetMaxBytes 字节），而 clipBytesLine 只在
+// "超长"分支里修 UTF-8 —— per 调到 ≥ 实际长度后，被 substr 从中间切开的尾部会原样输出。
+func TestSnippetBytesClamp(t *testing.T) {
+	db := newDB(t)
+	sid := "s-clamp"
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES (?, 'pi','pi','/tmp/p',1,'超长正文',5)`, sid); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("结论：沙箱构建失败是因为导出符号缺失。", 200) // 足够长，必被 SQL 上限截断
+	if _, err := db.InsertEvents([]store.EventRow{{SessionID: sid, TurnIdx: 1, TS: 1, Role: "assistant", Kind: "turn", Text: long}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_SNIPPET_EVENTS", "1")
+	t.Setenv("MNEMO_SNIPPET_BYTES", "99999") // 远超 SQL 侧上限
+	hits := []Hit{{SessionID: sid, Title: "超长正文"}}
+	New(db).fillSnippets(hits)
+	if hits[0].Body == "" {
+		t.Fatal("应补到正文")
+	}
+	if n := len(hits[0].Body); n > snippetMaxBytes {
+		t.Fatalf("正文 %d B 超过 SQL 侧上限 %d B（钳制失效）", n, snippetMaxBytes)
+	}
+	if !utf8.ValidString(hits[0].Body) {
+		t.Fatal("正文尾部漏出了半个 UTF-8 字符")
 	}
 }

@@ -45,7 +45,7 @@ import (
 //
 // v17（2026-12-01）：bench_results 加 project —— 记下这次评测用的是哪个 project 口径
 // （线上 CLI/MCP/inject 用 cwd 的目录名，旧 bench 用空串；实测 notes-20 hit@1 差 2 条）。
-const SchemaVersion = 19
+const SchemaVersion = 22
 
 // schemaSQL 建库脚本（唯一完整基线；空库直接应用它，存量库靠 ensureColumns 对齐）。
 //
@@ -243,6 +243,18 @@ func columnSteps() []columnStep {
 		{"notes", "verified_at", `ALTER TABLE notes ADD COLUMN verified_at INTEGER NOT NULL DEFAULT 0`},
 		// v19
 		{"notes", "source_foreign", `ALTER TABLE notes ADD COLUMN source_foreign INTEGER NOT NULL DEFAULT 0`},
+		// v20 —— 成绩归因：没有这四列，成绩单只说"多少"不说"谁跑的、跑在哪"，
+		// 而 2026-12-06 复核时正是靠这三个问题才发现"文档一套数、库内一套数、真机一套行为"。
+		{"bench_results", "mnemo_version", `ALTER TABLE bench_results ADD COLUMN mnemo_version TEXT NOT NULL DEFAULT ''`},
+		{"bench_results", "build_commit", `ALTER TABLE bench_results ADD COLUMN build_commit TEXT NOT NULL DEFAULT ''`},
+		{"bench_results", "bin_path", `ALTER TABLE bench_results ADD COLUMN bin_path TEXT NOT NULL DEFAULT ''`},
+		{"bench_results", "db_snapshot", `ALTER TABLE bench_results ADD COLUMN db_snapshot TEXT NOT NULL DEFAULT ''`},
+		// v21 —— 查询入口（cli / mcp / hook / skill）：没有这一列，"模型从不主动查"与
+		// "主动查的都走 MCP、只是没记"永远分不开（本机实测 767 次注入 vs 22 次主动查询）。
+		{"query_log", "entrance", `ALTER TABLE query_log ADD COLUMN entrance TEXT NOT NULL DEFAULT ''`},
+		// v22 —— 父会话：wf 子会话的 transcript 在 ~/.pi/agent/local/wf/sessions/**，
+		// 它们的 cwd 常是 worktree/临时目录，不建父子边就既归不了项目、也沿不了链。
+		{"sessions", "parent_id", `ALTER TABLE sessions ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''`},
 	}
 }
 

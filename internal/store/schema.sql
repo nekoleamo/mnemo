@@ -41,13 +41,17 @@ CREATE TABLE sessions (
   turn_count   INTEGER NOT NULL DEFAULT 0,
   title        TEXT,                       -- 首轮 user 意图（截断 120 字）
   deleted_at   INTEGER,                    -- soft delete；重建索引不复现
-  facts_at     INTEGER NOT NULL DEFAULT 0  -- v13：事实层"这轮跑过了"（抽出 0 条也算，防队列空转）
+  facts_at     INTEGER NOT NULL DEFAULT 0, -- v13：事实层"这轮跑过了"（抽出 0 条也算，防队列空转）
+  -- v22：父会话（wf 子会话 / pi 的 subagent 会话都挂在这里）。空 = 顶层会话。
+  -- 有了这条边，"上一轮规划阶段定了什么"才能跨会话取证据；没有它只能靠时间邻近猜。
+  parent_id    TEXT NOT NULL DEFAULT ''
 );
 -- 2026-11-25 删掉 abstract / files_json / outcome / tokens_est / git_rev 五列：
 -- 从来没有代码写过它们（真机库 484 会话全 NULL）；摘要已有 cards.digest，
 -- 文件集合 = SELECT DISTINCT path FROM events。
 CREATE INDEX ix_sessions_project_time ON sessions(project, started_at DESC);
 CREATE INDEX ix_sessions_source ON sessions(source_id, started_at DESC);
+CREATE INDEX ix_sessions_parent ON sessions(parent_id);
 
 CREATE TABLE events (
   id         INTEGER PRIMARY KEY,
@@ -220,7 +224,11 @@ CREATE TABLE query_log (
   bytes      INTEGER,
   latency_ms INTEGER,
   score_json TEXT,                          -- 三路原始分数与 RRF 排名（GUI 分解视图）
-  picked_ids TEXT
+  picked_ids TEXT,
+  -- v21：这次查询从哪儿进来（cli / mcp / hook / skill）。空串 = v21 之前的行。
+  -- 为什么必须记（2026-12-06）：近 14 天 inject 767 次 vs recall 22 次，看着像"模型从不主动查"，
+  -- 但 MCP 与 skill 都走同一条 recall 路径 —— 不记入口，"没人用"和"没用对人"分不开。
+  entrance   TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE pages (
@@ -518,7 +526,13 @@ CREATE TABLE IF NOT EXISTS bench_results (
   sessions_at INTEGER NOT NULL,
   created_at  INTEGER NOT NULL,
   r8          REAL, -- v16：多证据覆盖率；单真值集为 NULL（分母 0 不是 0 分）
-  project     TEXT NOT NULL DEFAULT '' -- v17：跑评测时的 project 口径（线上= cwd 名；空 = 旧 bench 口径）
+  project     TEXT NOT NULL DEFAULT '', -- v17：跑评测时的 project 口径（线上= cwd 名；空 = 旧 bench 口径）
+  -- v20：成绩归因三件套。空串 = v20 之前的旧行（不可归因、不作地板），
+  -- 复盘时这三列回答的是"谁跑的（版本/commit）· 跑在哪（快照）· 存在哪一行（bin_path）"。
+  mnemo_version TEXT NOT NULL DEFAULT '',
+  build_commit  TEXT NOT NULL DEFAULT '',
+  bin_path      TEXT NOT NULL DEFAULT '',
+  db_snapshot   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_bench_results_set ON bench_results(set_path, tier);
 
@@ -645,9 +659,9 @@ CREATE TABLE IF NOT EXISTS relations (
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
 -- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
-PRAGMA user_version = 19;
+PRAGMA user_version = 22;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '19'),
+  ('schema_version', '22'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

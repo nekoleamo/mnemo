@@ -182,3 +182,46 @@ func TestNoteHitsAndPromote(t *testing.T) {
 		t.Fatalf("provisional 应已清空：%d", len(prov))
 	}
 }
+
+// TestByEntrance v21：query_log 的入口分布必须能出数，且老行（entrance 空）归到 cli 一档。
+//
+// 没有这条轴之前，"近 14 天注入 767 次 vs 主动查询 22 次"只能读成"模型从不主动查"，
+// 而 MCP 与 skill 走的是同一条 recall 路径 —— 到底是"没人用"还是"用了没记"，分不开。
+func TestByEntrance(t *testing.T) {
+	db := openTest(t)
+	now := NowMS()
+	for _, r := range [][2]any{
+		{EntryCLI, 3}, {EntryMCP, 5}, {EntryHook, 2}, {"", 7}, // 空串 = v21 之前的老行
+	} {
+		entry, n := r[0].(string), r[1].(int)
+		for i := 0; i < n; i++ {
+			if _, err := db.W().Exec(`INSERT INTO query_log(ts, mode, q, result_n, entrance) VALUES(?,?,?,?,?)`,
+				now-int64(i), "recall", "沙箱构建", 1, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sum, err := db.FeedbackSummaryOf(now-86400_000, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.ByEntrance[EntryMCP] != 5 || sum.ByEntrance[EntryHook] != 2 {
+		t.Fatalf("入口分布不对：%+v", sum.ByEntrance)
+	}
+	// 老行归 cli 一档（3 + 7），否则报表会多出一行空 key
+	if sum.ByEntrance[EntryCLI] != 10 {
+		t.Fatalf("空 entrance 应归到 cli（期望 10，拿到 %d）：%+v", sum.ByEntrance[EntryCLI], sum.ByEntrance)
+	}
+}
+
+// TestNormalizeEntry 入口名归一：未知值落 cli（唯一默认会写日志的手动路径）。
+func TestNormalizeEntry(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"mcp", EntryMCP}, {"MCP", EntryMCP}, {" hook ", EntryHook},
+		{"skill", EntrySkill}, {"cli", EntryCLI}, {"", EntryCLI}, {"mcp-tool", EntryCLI},
+	} {
+		if got := NormalizeEntry(c.in); got != c.want {
+			t.Fatalf("NormalizeEntry(%q) = %q，期望 %q", c.in, got, c.want)
+		}
+	}
+}

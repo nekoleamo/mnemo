@@ -845,8 +845,13 @@ func (s *uiServer) maintainConfirmVM() uiConfirm {
 			steps = append(steps, "向量增量（本机/线上 embedding，每轮限量 30 个会话）")
 		}
 	}
-	if set, due := evalDue(s.db); due {
-		steps = append(steps, "评测到期：后台跑一次 bench eval（"+filepath.Base(set)+"，不等结果）")
+	if due := evalDue(s.db); len(due) > 0 {
+		names := make([]string, 0, len(due))
+		for _, f := range due {
+			names = append(names, filepath.Base(f))
+		}
+		steps = append(steps, fmt.Sprintf("评测到期 %d 套：后台按顺序跑（%s，不等结果）",
+			len(due), strings.Join(names, " ")))
 	}
 	return uiConfirm{
 		Action:  "maintain",

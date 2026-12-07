@@ -218,12 +218,12 @@ func (r *Recaller) expandByRelations(raw map[int64]float64, out map[string]float
 	if w <= 0 || len(raw) == 0 {
 		return
 	}
-	// "只在词法饿着时开"这套门（onehop 也用它）**判据是坏的**，2026-11-30 实测：
-	// st.Cands 里的 fts/cjk 是**截断后的候选池大小**（各 200），只要有任意一个词命中就是 200，
-	// 于是 36 题里 32 题都"不饿"，门永远拦住 —— 这也是 onehop 的 gate=1 档几乎从不触发的原因。
+	// "只在词法饿着时开"这套门**判据是坏的**（2026-11-30 实测）：词法候选是截断后的池大小
+	// （各 200），只要任意一个词命中就是 200，于是 36 题里 32 题都"不饿"，门永远拦住。
 	// 所以默认不 gate（0），改用 **cap 控风险**（对端分数不超最高分的 CAP 倍）；
-	// `MNEMO_NOTE_REL_GATE=1` 保留旧行为给人对比用。
-	if envInt("MNEMO_NOTE_REL_GATE", 0) == 1 && lexicalCands >= envInt("MNEMO_ONEHOP_WEAK", 5) {
+	// `MNEMO_NOTE_REL_GATE=1` 保留旧行为给人对比用（阈值写死 5：原来的 MNEMO_ONEHOP_WEAK
+	// 随 1-hop 一起删了，那条门本来就是坏的，不值得再留一个旋钮）。
+	if envInt("MNEMO_NOTE_REL_GATE", 0) == 1 && lexicalCands >= 5 {
 		return
 	}
 	cap := envFloat("MNEMO_NOTE_REL_CAP", 0.9)
@@ -455,11 +455,12 @@ func (r *Recaller) hydrateNotes(ctx context.Context, ids []int64, snippet int) (
 			text = trimBrokenTail(text[:snippet])
 		}
 		h := Hit{
-			SessionID: NoteSessionID(id),
-			Project:   n.Project,
-			Title:     noteTitle(n.Text),
-			StartedAt: n.CreatedAt,
-			Event:     EventHit{Kind: "note", Text: text},
+			SessionID:   NoteSessionID(id),
+			Project:     n.Project,
+			Title:       noteTitle(n.Text),
+			StartedAt:   n.CreatedAt,
+			Provisional: n.State == "provisional",
+			Event:       EventHit{Kind: "note", Text: text},
 		}
 		for _, c := range conflicts[id] {
 			h.Conflicts = append(h.Conflicts, ConflictRef{NoteID: c.NoteID, Text: c.Text, Evidence: c.Evidence})

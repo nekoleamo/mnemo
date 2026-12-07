@@ -1,12 +1,18 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
+
+	"github.com/nekoleamo/mnemo/internal/store"
 )
 
 // hookTemplate pi 的注入钩子（每轮把 mnemo 召回压成 ≤1200 B 塞进上下文）。
@@ -27,11 +33,96 @@ var hookTemplate string
 // 旧副本永远留在用户机器上 —— 后果是注入日志 441 条里只有 1 条带 session，
 // "注入采纳率"（D1）因此根本没法测。内容变了而版本没变，等于给自己造第二个假开关。
 // 除了升号，installInjectHook 还会比对**内容**（见下），两道一起兜。
-const hookVersion = "mnemo-hook-version: 5"
+//
+// v6（2026-12-06）：二进制/库路径不再写死某个仓库布局，改由 setup 渲染成安装位绝对路径。
+// v7（2026-12-06）：注入时传 `--hook per_turn`（不传的话 inject_log.hook 恒为 session_start，
+// "会话开头那次"与"每轮那次"的采纳率就永远分不开）。
+const hookVersion = "mnemo-hook-version: 7"
+
+// 模板里的两个占位符：setup 渲染时替换成安装位的绝对路径。
+//
+// 为什么要渲染而不是让钩子自己猜（2026-12-06 实测）：模板里曾写死
+// `~/Documents/Working/<某项目>/bin/mnemo`（别的机器的布局）→ 本机不存在 → 退到 PATH 里的
+// v0.4.4 旧构建 → 三个入口跑三个不同二进制，而测量全在 dev 构建上跑。
+const (
+	hookBinPlaceholder = "__MNEMO_BIN__"
+	hookDBPlaceholder  = "__MNEMO_DB__"
+)
 
 // hookPath pi 的扩展目录（不存在 = 这台机器没装 pi）。
 func hookPath(home string) string {
 	return filepath.Join(home, ".pi", "agent", "extensions", "mnemo-inject.ts")
+}
+
+// resolveInstallBin 真机唯一入口 = 安装位。
+//
+// 解析顺序：PATH 里的 mnemo → ~/.local/bin/mnemo → 本进程（os.Executable 兜底）。
+// 为什么不直接 os.Executable（2026-12-06 实测的坑）：仓库里的 dev 构建跑一次 setup 就会
+// 把自己的路径写进钩子与 MCP 配置，MCP 至今指 v0.4.4 就是这么来的 —— 之后真机每轮注入
+// 用的是仓库路径，仓库一挪/一删，记忆链路当轮全断。
+// 开发期要用仓库构建，正确姿势是显式 `export MNEMO_BIN=<仓库>/bin/mnemo`，不改真机配置。
+func resolveInstallBin(home string) string {
+	if p, err := exec.LookPath("mnemo"); err == nil {
+		if abs, aerr := filepath.Abs(p); aerr == nil {
+			return abs
+		}
+		return p
+	}
+	local := filepath.Join(home, ".local", "bin", "mnemo")
+	if st, err := os.Stat(local); err == nil && !st.IsDir() {
+		return local
+	}
+	if self, err := os.Executable(); err == nil && self != "" {
+		return self
+	}
+	return "mnemo"
+}
+
+// renderHookTemplate 把模板里的占位符换成安装位/库的绝对路径（Go 侧唯一注入点）。
+//
+// 路径统一转成 `/`：Node 的 fs 在 Windows 上也吃正斜杠，这样 JS 字符串里不会出现
+// 反斜杠转义 —— 渲染出来的内容因此可逆、可逐字比较（doctor 要靠这个判断"是不是最新"）。
+func renderHookTemplate(bin, dbPath string) string {
+	return strings.NewReplacer(
+		hookBinPlaceholder, strings.ReplaceAll(filepath.ToSlash(bin), `"`, `\"`),
+		hookDBPlaceholder, strings.ReplaceAll(filepath.ToSlash(dbPath), `"`, `\"`),
+	).Replace(hookTemplate)
+}
+
+// hookRenderedConst 从未装的钩子里读出渲染进去的常量（RENDERED_BIN / RENDERED_DB）；
+// 未渲染/解析不到返回空串。
+func hookRenderedConst(content, name string) string {
+	re := regexp.MustCompile(`(?m)^const ` + name + ` = "([^"]*)";?\s*$`)
+	if m := re.FindStringSubmatch(content); len(m) == 2 && !strings.HasPrefix(m[1], "__") {
+		return m[1]
+	}
+	return ""
+}
+
+// hookRenderedBin 取已装钩子里的二进制路径（doctor 对照用）。
+func hookRenderedBin(content string) string { return hookRenderedConst(content, "RENDERED_BIN") }
+
+// selfVersionLine 本进程的版本行（与 `mnemo version` 首行同格式）。
+func selfVersionLine() string {
+	return fmt.Sprintf("mnemo %s (schema v%d)", version, store.SchemaVersion)
+}
+
+// binVersionLine 跑一次 `<bin> version` 拿首行；不存在/不可执行返回空串。
+//
+// 有超时：要问的是"这个路径上跑的是哪个版本"，不是"这个二进制能不能卡住我"。
+func binVersionLine(bin string) string {
+	if bin == "" || !strings.ContainsAny(bin, `/\`) {
+		return "" // 裸名字不探（会在 PATH 上问一圈，答案与 PATH 那一格重复）
+	}
+	// 5 秒而不是 2 秒：机器在跑评测（或 launchd 抢 CPU）时，一次 shell 脚本启动就能超 2 秒，
+	// 而这条只影响"告警里说不说得清版本"，宁可等一下也不要在体检里编一个"版本取不到"。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "version").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0])
 }
 
 // installInjectHook 把钩子装进 pi 的 extensions 目录。
@@ -41,19 +132,24 @@ func hookPath(home string) string {
 //  2. 已存在且**带版本标记** → 不覆盖（用户的改动不该被 setup 悄悄抹掉），只报告；
 //  3. 已存在但**没有版本标记**（手工搬的旧版）→ 提示用 --force-hook 覆盖，
 //     因为那种副本正是"指向旧二进制"的来源。
-func installInjectHook(out io.Writer, home string, dry, force bool) error {
+func installInjectHook(out io.Writer, home, dbPath string, dry, force bool) error {
 	piDir := filepath.Join(home, ".pi", "agent")
 	if st, err := os.Stat(piDir); err != nil || !st.IsDir() {
 		fmt.Fprintln(out, "注入钩子：未检测到 pi（跳过；其它 harness 用 MCP 工具 mnemo(mode=recall)）")
 		return nil
 	}
+	if abs, err := filepath.Abs(dbPath); err == nil {
+		dbPath = abs
+	}
+	bin := resolveInstallBin(home)
+	body := renderHookTemplate(bin, dbPath)
 	target := hookPath(home)
 	cur, err := os.ReadFile(target)
 	switch {
 	case err == nil && !force:
 		// 两道判据：标记对 **且** 内容与随包模板一致。
 		// 只认标记的那一版出过事故（见 hookVersion 注释）：模板改了没升号 → 永远判"最新"。
-		if strings.TrimSpace(string(cur)) == strings.TrimSpace(hookTemplate) {
+		if strings.TrimSpace(string(cur)) == strings.TrimSpace(body) {
 			fmt.Fprintf(out, "注入钩子：%s 已是最新（%s）\n", target, hookVersion)
 			return nil
 		}
@@ -69,22 +165,22 @@ func installInjectHook(out io.Writer, home string, dry, force bool) error {
 		return err
 	}
 	if dry {
-		fmt.Fprintf(out, "（dry）会写入注入钩子 %s（%s）\n", target, hookVersion)
+		fmt.Fprintf(out, "（dry）会写入注入钩子 %s（%s · 二进制 %s）\n", target, hookVersion, bin)
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(target, []byte(hookTemplate), 0o644); err != nil {
+	if err := os.WriteFile(target, []byte(body), 0o644); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "注入钩子：已写入 %s（每轮自动注入，MNEMO_INJECT=0 关）\n", target)
-	fmt.Fprintln(out, "  ⤷ 钩子里的二进制解析：MNEMO_BIN → 仓库/安装路径 → PATH 里的 mnemo（必须与库同 schema）")
+	fmt.Fprintf(out, "  ⤷ 钩子里的二进制：%s（安装位；MNEMO_BIN 可临时覆盖）· 库 %s\n", bin, dbPath)
 	return nil
 }
 
-// checkInjectHook doctor 用：pi 在、但钩子没装或是旧手工版时提示。
-func checkInjectHook(out io.Writer, warn func(string, ...any), ok func(string, ...any), home string) {
+// checkInjectHook doctor 用：pi 在、但钩子没装 / 是旧手工版 / 里面的二进制与当前版本不一致时提示。
+func checkInjectHook(out io.Writer, warn func(string, ...any), ok func(string, ...any), home, dbPath string) {
 	piDir := filepath.Join(home, ".pi", "agent")
 	if st, err := os.Stat(piDir); err != nil || !st.IsDir() {
 		return
@@ -103,5 +199,16 @@ func checkInjectHook(out io.Writer, warn func(string, ...any), ok func(string, .
 			target, hookVersion)
 		return
 	}
-	ok("注入钩子已安装（%s）", hookVersion)
+	// 版本标记对，不代表里面跑的二进制对（v6 之前模板写死的是仓库路径）。
+	hb := hookRenderedBin(string(b))
+	if hb == "" {
+		warn("注入钩子 %s 里没有渲染好的二进制路径 → mnemo setup --force-hook", target)
+		return
+	}
+	if got, want := binVersionLine(hb), selfVersionLine(); got != "" && got != want {
+		warn("注入钩子跑的二进制 %s 是 %q，当前运行的是 %q → mnemo setup --force-hook（或把安装位换成对应版本）",
+			hb, got, want)
+		return
+	}
+	ok("注入钩子已安装（%s · 二进制 %s）", hookVersion, hb)
 }

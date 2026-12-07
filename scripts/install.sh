@@ -7,6 +7,11 @@
 #   --version <vX.Y.Z>   装指定版本（默认 GitHub 上的 latest）
 #   --prefix  <目录>     装到哪（默认 /usr/local/bin 可写就用它，否则 ~/.local/bin）
 #   --repo    <a/b>      换仓库（fork 用）
+#   --from    <目录>     从本地 dist/vX.Y.Z 目录装（不走网络；发布前本机验一遍用）
+#
+# 装完会自动跑一次 `mnemo setup`：把注入钩子与各 harness 的 MCP command 指到**这个安装位**。
+# 这一步不是客套 —— 2026-12-06 实测三处入口跑三个不同二进制（安装位 v0.4.4 / 仓库 dev /
+# bin/mnemo），MCP 指的还是 v0.4.4，而真机每轮注入走的正是它。
 #
 # 为什么不用 `go install`：这个仓库的发布守门之一是"二进制 ≤20 MB"（`-tags nofips`），
 # 而 `go install` 走默认 tags，装出来的产物与 release 不是同一个东西。
@@ -15,16 +20,19 @@ set -eu
 REPO="${MNEMO_REPO:-nekoleamo/mnemo}"
 VERSION="${MNEMO_VERSION:-}"
 PREFIX="${MNEMO_PREFIX:-}"
+FROM="${MNEMO_FROM:-}"
 
 usage() {
 	cat <<'EOF'
-用法：install.sh [--version vX.Y.Z] [--prefix 目录] [--repo a/b]
+用法：install.sh [--version vX.Y.Z] [--prefix 目录] [--repo a/b] [--from 目录]
 
   --version vX.Y.Z   装指定版本（默认 GitHub 上的 latest）
   --prefix 目录      装到哪（默认 /usr/local/bin 可写就用它，否则 ~/.local/bin）
   --repo a/b         换仓库（fork 用）
+  --from 目录        从本地 dist/vX.Y.Z 装（不走网络；版本默认取目录名）
 
-也可以用环境变量：MNEMO_VERSION / MNEMO_PREFIX / MNEMO_REPO / MNEMO_BASE（镜像地址）。
+也可以用环境变量：MNEMO_VERSION / MNEMO_PREFIX / MNEMO_REPO / MNEMO_BASE（镜像地址）/
+MNEMO_FROM（同 --from）/ MNEMO_NO_SETUP=1（装完不跑 setup）。
 EOF
 	exit 0
 }
@@ -34,6 +42,7 @@ while [ $# -gt 0 ]; do
 	--version | -v) VERSION="${2:?--version 需要值}"; shift 2 ;;
 	--prefix | -p) PREFIX="${2:?--prefix 需要值}"; shift 2 ;;
 	--repo) REPO="${2:?--repo 需要值}"; shift 2 ;;
+	--from) FROM="${2:?--from 需要值}"; shift 2 ;;
 	--help | -h) usage ;;
 	*) echo "未知参数：$1（--help 看用法）" >&2; exit 2 ;;
 	esac
@@ -81,8 +90,20 @@ else
 	exit 1
 fi
 
+# ---- 本地产物模式（--from）------------------------------------------------
+# 发布前在本机验一遍"装 + 重接入口"：不碰网络，sha256 校验照跑（本地也要验，否则验的是
+# 另一份文件）。版本默认取目录名（dist/v0.5.3 → v0.5.3）。
+if [ -n "$FROM" ]; then
+	[ -d "$FROM" ] || { echo "✗ --from 目录不存在：$FROM" >&2; exit 1; }
+	fetch() { cp "$1" "$2"; }
+	fetch_stdout() { cat "$1"; }
+	if [ -z "$VERSION" ]; then
+		VERSION="$(cd "$FROM" && pwd | sed 's|.*/||')"
+	fi
+fi
+
 # ---- 版本 ----------------------------------------------------------------
-if [ -z "$VERSION" ]; then
+if [ -z "$VERSION" ] && [ -z "$FROM" ]; then
 	# 先问 API（拿得到 tag_name），被限流时退回重定向地址（不花配额）
 	VERSION="$(fetch_stdout "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null |
 		sed -n 's/.*"tag_name" *: *"\([^"]*\)".*/\1/p' | head -1)" || true
@@ -102,6 +123,9 @@ esac
 name="mnemo_${VERSION}_${os}_${arch}"
 # 产物下载根：默认 GitHub Release。MNEMO_BASE 是给镜像/内网用的（也方便本地验脚本）。
 base="${MNEMO_BASE:-https://github.com/${REPO}/releases/download/${VERSION}}"
+if [ -n "$FROM" ]; then
+	base="$FROM"
+fi
 
 # ---- 下载 + 校验 ---------------------------------------------------------
 tmp="$(mktemp -d)"
@@ -146,6 +170,16 @@ case ":$PATH:" in
 *":$PREFIX:"*) ;;
 *) echo "⚠ $PREFIX 不在 PATH 里，加一句：export PATH=\"$PREFIX:\$PATH\"" >&2 ;;
 esac
+
+# ---- 重接入口 ------------------------------------------------------------
+# 装完必须把钩子与各 harness 的 MCP command 指到**这个安装位**：真机唯一入口是安装位，
+# 否则会出现"装了新版本，注入还在跑旧二进制"（2026-12-06 实测：落后 36 个提交）。
+if [ "${MNEMO_NO_SETUP:-0}" = "1" ]; then
+	echo "（跳过 mnemo setup：MNEMO_NO_SETUP=1）"
+else
+	echo "→ mnemo setup（把注入钩子与 MCP 配置指到 $PREFIX/mnemo）"
+	"$PREFIX/mnemo" setup || echo "⚠ setup 没跑通（安装已完成）：稍后手动跑 $PREFIX/mnemo setup" >&2
+fi
 
 cat <<EOF
 

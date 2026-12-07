@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nekoleamo/mnemo/internal/store"
 )
 
 // TestInjectWritesFeedback 注入要记账（追加 feedback.jsonl，不碰库）。
@@ -70,5 +72,37 @@ func TestFeedbackCommand(t *testing.T) {
 	}
 	if !strings.Contains(out, "库里根本没有的事") {
 		t.Fatalf("应列出零命中查询：\n%s", out)
+	}
+}
+
+// TestAdoptFunnelShape 六级漏斗必须六级都在，且每级写明"掉多少/为什么掉"。
+//
+// 这条守的是 2026-12-06 的可读性问题：以前只有一行 "注入 124 · 带归属 44 · 不可判定 4"，
+// 读的人会以为"模型不用记忆"，而真因是大部分注入结构上判不了（会话没进索引 / 没判别片段）。
+func TestAdoptFunnelShape(t *testing.T) {
+	st := store.AdoptStats{
+		Injects: 124, WithSession: 44, NotIndexed: 27, WithKeys: 12, NoLater: 4, Adopted: 0,
+	}
+	var buf strings.Builder
+	printAdoptFunnel(&buf, st, 7)
+	out := buf.String()
+	for _, want := range []string{
+		"注入总数", "带会话归属", "会话已索引", "带判别片段", "有新事件", "采纳",
+		"124", "44", "17", "12", "8", "0",
+		"KPI 覆盖率", "未索引 27/44 = 61%", "采纳率 0 / 8 = 0%",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("漏斗缺 %q：\n%s", want, out)
+		}
+	}
+	// 每级都要有"为什么掉"的说明，不能只给数字
+	if strings.Count(out, "—") < 2 && !strings.Contains(out, "钩子 v4 之前") {
+		t.Fatalf("每级应写明掉的原因：\n%s", out)
+	}
+	// 分母为 0 时不许出 NaN/0/0
+	var zero strings.Builder
+	printAdoptFunnel(&zero, store.AdoptStats{Injects: 5, WithSession: 0}, 7)
+	if strings.Contains(zero.String(), "NaN") || strings.Contains(zero.String(), "%!") {
+		t.Fatalf("空数据不能打印 NaN/格式化错误：\n%s", zero.String())
 	}
 }

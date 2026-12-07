@@ -29,7 +29,7 @@ func writeBench(t *testing.T, dbPath, set, tier string, hit1, n, sessionsAt int)
 	}
 	defer db.Close()
 	rows := []store.BenchResult{{Kind: "合计", N: n, Hit1: hit1, Hit3: hit1 + 1, Hit8: n, MRR: 0.8, P50MS: 12, P95MS: 40}}
-	if err := db.SaveBenchResults(set, tier, "", rows, sessionsAt); err != nil {
+	if err := db.SaveBenchResults(set, tier, "", rows, sessionsAt, store.BenchProvenance{Version: "test-build", Commit: "test"}); err != nil {
 		t.Fatalf("SaveBenchResults: %v", err)
 	}
 }

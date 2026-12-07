@@ -6,12 +6,15 @@
 #   {
 #     "hooks": {
 #       "UserPromptSubmit": [{"hooks": [{"type": "command",
-#         "command": "~/Documents/Working/proj/scripts/hooks/claude-code.sh"}]}],
+#         "command": "<本仓库绝对路径>/scripts/hooks/claude-code.sh"}]}],
 #       "PostToolUse": [{"matcher": "Bash|Read|Edit|Write",
 #         "hooks": [{"type": "command",
-#         "command": "~/Documents/Working/proj/scripts/hooks/claude-code.sh"}]}]
+#         "command": "<本仓库绝对路径>/scripts/hooks/claude-code.sh"}]}]
 #     }
 #   }
+#
+# 注：不必手抄这段 —— `mnemo setup` 会把 UserPromptSubmit 钩子写进 settings.json（绝对路径），
+# 这里只给想自己挂的人一个参照。
 #
 # 设计取舍：
 #   - **不重写 transcript 解析**：mnemo 已经有 claude adapter（`mnemo index --source claude` 读

@@ -241,7 +241,7 @@ func (s *Server) logActive(mode, query string, hits []retrieve.Hit, bytes, laten
 	if len(hits) > 0 {
 		proj = hits[0].Project
 	}
-	store.LogActive(s.dbPath, mode, query, proj, resultN, bytes, latencyMS, sids)
+	store.LogActive(s.dbPath, mode, query, proj, store.EntryMCP, resultN, bytes, latencyMS, sids)
 }
 
 // callDeep 深挖重排这一路（MCP 的 `deep:true`）。

@@ -103,6 +103,12 @@ type Hit struct {
 	//   · 向量余弦 = 该会话与查询的余弦（向量路没跑或没命中则为 0）。
 	// 默认只暴露、不做任何过滤；`MNEMO_CONF_MIN` > 0 时才按它丢弃低置信命中（= 弃答）。
 	Confidence float64 `json:"confidence,omitempty"`
+	// Provisional 这条命中是**机器自动接受**的笔记（state=provisional，没被人核过）。
+	//
+	// 为什么要这个位（2026-12-07）：库里 provisional 占笔记召回语料的一半以上，
+	// 而渲染时它与 accepted 长得一模一样 —— 模型读到"结论：X"分不出这是人确认过的还是
+	// 抽出来的。`MNEMO_NOTE_STATE_TAG=1` 时渲染成"(待核)"。
+	Provisional bool `json:"provisional,omitempty"`
 	// Body 渲染用的正文（`MNEMO_SNIPPET_EVENTS` > 0 时才填）。
 	//
 	// 为什么需要它（2026-12-06 实测，bench-tuning §151）：`Event` 是**命中事件**，
@@ -530,15 +536,10 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 	// 会话分一次算完再排：以前把 sum() 放在比较器里，每次比较都复制并排序该会话的
 	// 分数切片、还顺带读一次环境变量 —— O(S log S) 次 O(K log K)，会话一多就是 CPU 热点。
 	topN := envInt("MNEMO_PER_SESSION_TOP", perSessionTop)
-	type rankRow struct {
-		sid    string
-		score  float64
-		bestTS int64
-	}
-	rows := make([]rankRow, 0, len(sids))
+	rows := make([]candRow, 0, len(sids))
 	for _, sid := range sids {
 		g := groups[sid]
-		rows = append(rows, rankRow{sid, g.sum(prs, topN), g.bestTS})
+		rows = append(rows, candRow{sid, g.sum(prs, topN), g.bestTS})
 	}
 	sortRows := func() {
 		sort.Slice(rows, func(a, b int) bool {
@@ -589,52 +590,25 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 	for _, r := range rows {
 		sids = append(sids, r.sid)
 	}
-	// 引用链 1-hop（默认关）：排名前 N 的会话 → 它们的笔记 → note_links 邻居 → 邻居所属会话，
-	// 按边权 × MNEMO_ONEHOP_W 加成。只加**已经在候选里**的会话（不引入新会话，见 onehop.go）。
-	oneHopAdd := map[string]float64{}
-	if r.oneHopGate(len(ids)) {
-		top := envInt("MNEMO_ONEHOP_TOP", 8)
-		if top > len(rows) {
-			top = len(rows)
-		}
-		seeds := make([]string, 0, top)
-		for _, row := range rows[:top] {
-			seeds = append(seeds, row.sid)
-		}
-		if bonus := r.oneHopBonus(ctx, seeds); len(bonus) > 0 {
-			w := envFloat("MNEMO_ONEHOP_W", 0.1)
-			for sid, b := range bonus {
-				g := groups[sid]
-				if g == nil {
-					continue // 没在候选里的不引入
-				}
-				oneHopAdd[sid] = b * w
-				g.lanes["onehop"] = struct{}{}
-				g.strong = true
-			}
-			if len(oneHopAdd) > 0 {
-				st.Cands["onehop"] = len(oneHopAdd)
-				for i := range rows {
-					if add, ok := oneHopAdd[rows[i].sid]; ok {
-						rows[i].score += add
-					}
-				}
-				sort.Slice(rows, func(a, b int) bool {
-					if rows[a].score != rows[b].score {
-						return rows[a].score > rows[b].score
-					}
-					if tieRecency && rows[a].bestTS != rows[b].bestTS {
-						return rows[a].bestTS > rows[b].bestTS
-					}
-					return rows[a].sid < rows[b].sid
-				})
-				sids = sids[:0]
-				for _, row := range rows {
-					sids = append(sids, row.sid)
-				}
+	// 家族通道（默认关，见 familyexpand.go）：把家族整块提到头部。
+	// **位置必须在“建 sids / 截断到 Limit”之前**：只在头部 8 条里找种子的话，
+	// 9~40 名里那批子会话永远补不进来（2026-12-07 实测只从 R@8 0.13 抬到 0.19）。
+	// 提升后的会员自己没有分（没被查询命中），借家族里名次最高那条的分打折；
+	// 分单独记在 famScore 里，不给它们造假 group。
+	var famScore map[string]float64
+	if familyExpandOn() && opt.Mode != string(ModeInject) {
+		if rows, famScore = r.familyExpandRows(rows, &st); len(famScore) > 0 {
+			sids = sids[:0]
+			for _, rr := range rows {
+				sids = append(sids, rr.sid)
 			}
 		}
 	}
+	// 引用链 1-hop 传播（`MNEMO_ONEHOP`）已判负并删除（2026-12-07）：
+	// 全量集上一字不变（w=0.1），权重抬到 1.0/3.0 反而 needles −8、notes-20 −2，
+	// 根因是链接图太稀（124 条笔记 32 条边）。结论与数字留在 docs/设计取舍.md §2 与
+	// docs/方法-评测与调参.md；重开的前提是**建边覆盖先上来**，那时按当时的账本重写，
+	// 而不是复活这段代码（它带着三个旋钮和一条"只在词法饿着时开"的坏闸门）。
 	// 标题伪文档通道（v9）：**排完再重排**，不参与上面的分数加总。
 	//
 	// 为什么不加权重：这条通道单独用是 20~22/60 @1（复述），比现状 12 好得多；
@@ -663,7 +637,9 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 
 	best := make(map[string]int64, len(sids))
 	for _, sid := range sids {
-		best[sid] = groups[sid].best
+		if g := groups[sid]; g != nil {
+			best[sid] = g.best
+		}
 	}
 	hits, err := r.hydrate(ctx, sids, best, opt.Snippet, query)
 	if err != nil {
@@ -671,9 +647,16 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 	}
 	for i := range hits {
 		g := groups[hits[i].SessionID]
-		sc := g.sum(prs, topN) + oneHopAdd[hits[i].SessionID]
+		if g == nil {
+			// 家族通道补进来的会话没被查询命中过，没有 group（也就没有分与 lane）。
+			g = &sessionAgg{lanes: map[string]struct{}{}}
+		}
+		sc := g.sum(prs, topN)
 		if f, ok := covFactors[hits[i].SessionID]; ok {
 			sc *= f // 名次与分数必须同源，否则 Hit.Score 与名次自相矛盾
+		}
+		if f, ok := famScore[hits[i].SessionID]; ok {
+			sc = f // 家族通道补进来的会话没有自己的分：用它在插入点借来的那个
 		}
 		hits[i].Score = sc
 		hits[i].Matches = g.n

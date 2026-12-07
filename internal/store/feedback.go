@@ -46,7 +46,8 @@ func FeedbackEnabled() bool {
 // 后果是"主动查询≈0 次"这个结论其实是**测量缺口**，不是使用缺口（见
 // `mnemo-实测记录/bench-tuning.md` §133）。JSONL 无锁、只读库也能写，再由
 // maintain / `feedback --drain` 批量落 query_log（mode=recall）。
-func LogActive(dbPath, mode, q, project string, resultN, bytes, latencyMS int, sids []string) {
+// entrance：cli / mcp / hook / skill（见 NormalizeEntry）。空串按 cli 记。
+func LogActive(dbPath, mode, q, project, entrance string, resultN, bytes, latencyMS int, sids []string) {
 	if dbPath == "" || !FeedbackEnabled() {
 		return
 	}
@@ -54,7 +55,7 @@ func LogActive(dbPath, mode, q, project string, resultN, bytes, latencyMS int, s
 		sids = sids[:5]
 	}
 	_ = AppendFeedback(FeedbackPath(dbPath), FeedbackRow{
-		Kind: "recall", Mode: mode, Q: q, Project: project,
+		Kind: "recall", Mode: mode, Q: q, Project: project, Entrance: NormalizeEntry(entrance),
 		ResultN: resultN, Bytes: bytes, LatencyMS: latencyMS, Sids: sids,
 	})
 }
@@ -77,6 +78,8 @@ type FeedbackRow struct {
 	// Keys 注入文本里的判别片段（见 InjectKeys）。存这里而不是存全文：一行 ≤6 段 ×40 字，
 	// 落库后能直接做子串匹配，且不把上下文原文再复制一份。
 	Keys []string `json:"keys,omitempty"`
+	// Entrance 这条记录从哪儿进来（v21）：cli / mcp / hook / skill。
+	Entrance string `json:"entrance,omitempty"`
 }
 
 // FeedbackPath 反馈日志路径（与库同目录，便于"整个数据目录备份/搬家"）。
@@ -145,16 +148,14 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 		if mode == "" {
 			mode = row.Kind
 		}
-		if _, err := tx.Exec(`INSERT INTO query_log(ts, mode, q, project, result_n, bytes, latency_ms, picked_ids)
-			VALUES(?1,?2,?3,?4,?5,?6,?7,?8)`, row.TS, mode, row.Q, nullIfEmpty(row.Project),
-			row.ResultN, row.Bytes, row.LatencyMS, nullIfEmpty(strings.Join(row.Sids, ","))); err != nil {
+		if _, err := tx.Exec(`INSERT INTO query_log(ts, mode, q, project, result_n, bytes, latency_ms, picked_ids, entrance)
+			VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)`, row.TS, mode, row.Q, nullIfEmpty(row.Project),
+			row.ResultN, row.Bytes, row.LatencyMS, nullIfEmpty(strings.Join(row.Sids, ",")),
+			NormalizeEntry(row.Entrance)); err != nil {
 			return 0, err
 		}
 		if row.Kind == "inject" {
-			hook := row.Hook
-			if hook == "" {
-				hook = "session_start"
-			}
+			hook := NormalizeHook(row.Hook)
 			// items_json 新格式 {sids,keys}；老行仍是纯数组，读侧两种都认（adopt.go: adoptItems）。
 			items, _ := json.Marshal(map[string]any{"sids": row.Sids, "keys": row.Keys})
 			var sid any
@@ -234,7 +235,10 @@ type FeedbackSummary struct {
 	RecallsPrompt int `json:"recalls_prompt"`
 	ZeroHitPrompt int `json:"zero_hit_prompt"`
 	// ShapeKnown=false 表示这库太老/窗口内没行，形状没算（别把 0 当结论）
-	ShapeKnown  bool           `json:"shape_known"`
+	ShapeKnown bool `json:"shape_known"`
+	// ByEntrance 按入口分：cli / mcp / hook / skill（v21 起才有值，旧行落进空串那一档，
+	// 这里归到 cli 一起报 —— 报表不该因为"老行没记"多出一行空 key）。
+	ByEntrance  map[string]int `json:"by_entrance,omitempty"`
 	ZeroQueries []FeedbackStat `json:"zero_queries,omitempty"`
 	Repeated    []FeedbackStat `json:"repeated,omitempty"`
 }
@@ -258,6 +262,20 @@ func (d *DB) FeedbackSummaryOf(sinceMS int64, top int) (FeedbackSummary, error) 
 		return sum, err
 	}
 	_ = d.r[0].QueryRow(`SELECT COALESCE(SUM(bytes),0) FROM inject_log WHERE ts >= ?1`, sinceMS).Scan(&sum.InjectedB)
+
+	// 入口分布（v21）：回答"模型为什么不主动查"之前，得先知道它到底从哪条路进来。
+	if rows, err := d.r[0].Query(`SELECT CASE WHEN COALESCE(entrance,'') = '' THEN 'cli' ELSE entrance END, COUNT(*)
+		FROM query_log WHERE ts >= ?1 GROUP BY 1 ORDER BY 2 DESC`, sinceMS); err == nil {
+		sum.ByEntrance = map[string]int{}
+		for rows.Next() {
+			var k string
+			var n int
+			if rows.Scan(&k, &n) == nil {
+				sum.ByEntrance[k] = n
+			}
+		}
+		rows.Close()
+	}
 
 	agg := func(where, having string) ([]FeedbackStat, error) {
 		rows, err := d.r[0].Query(`SELECT q, COUNT(*), COALESCE(SUM(result_n = 0),0), MAX(ts)
@@ -398,6 +416,35 @@ func (d *DB) PromoteNotes(hits map[int64]int, minHits int) (int, error) {
 	return promoted, nil
 }
 
+// ---- 查询入口（entrance 列）：这次查询是从哪儿进来的 ----
+//
+// 与下面那组 EntranceActive/Inject/All 是**两条轴**，别混：
+//   - 这里回答"谁在问"（cli / mcp / hook / skill），写进 query_log.entrance；
+//   - 那一组回答"报表看哪一侧"（主动查询 / 注入空块 / 全部），只出现在报表参数里。
+//
+// 为什么需要这条轴（2026-12-06）：近 14 天 inject 767 次 vs recall 22 次，看起来"模型从不主动查"，
+// 可 MCP 与 skill 其实都走同一条 recall 路径 —— 不记入口，"没人用"和"用了但没记"分不开。
+const (
+	EntryCLI   = "cli"   // 人手动跑 CLI
+	EntryMCP   = "mcp"   // 工具调用（pi / Claude / Codex...）
+	EntryHook  = "hook"  // 钩子自动触发（每轮注入等）
+	EntrySkill = "skill" // 技能里写明的调用（目前与 cli 同形，靠 MNEMO_ENTRY=skill 区分）
+)
+
+// NormalizeEntry 校验入口名（未知/空 → cli：CLI 是唯一默认会写日志的手动路径）。
+func NormalizeEntry(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case EntryMCP:
+		return EntryMCP
+	case EntryHook:
+		return EntryHook
+	case EntrySkill:
+		return EntrySkill
+	default:
+		return EntryCLI
+	}
+}
+
 // ---- 入口（entrance）：零命中清单必须先分「谁在问」 ----
 //
 // 2026-12-06 查出来的真 bug：`mnemo feedback gaps` 的 SQL **一条 mode 过滤都没有**，
@@ -411,6 +458,32 @@ const (
 	EntranceInject = "inject" // 注入侧空块
 	EntranceAll    = "all"    // 不分入口（旧口径，仅用于对照）
 )
+
+// ---- 注入时机（hook）：同一段注入在不同时机给，"有没有被用"的分布完全不同 ----
+//
+// 为什么必须区分（2026-12-06）：`inject_log.hook` 长期恒为默认值 —— `mnemo inject` 根本没有
+// `--hook` 参数，钩子/MCP 传不进来。于是"注入采纳率"把所有时机混成一锅：
+// 会话开头那次注入本来就不可能马上被用（模型还没看到任务），每轮注入才谈得上采纳。
+const (
+	HookSessionStart = "session_start" // 会话开始（默认，历史行为）
+	HookPerTurn      = "per_turn"      // 每轮提示前（pi / Claude Code 的钩子）
+	HookMCP          = "mcp"           // MCP 工具调用（模型主动查）
+	HookCLI          = "cli"           // 人手动 `mnemo inject`
+)
+
+// HookNames 合法取值（CLI 的 --hook 用它报错，别让拼错静默变成默认值）。
+var HookNames = []string{HookSessionStart, HookPerTurn, HookMCP, HookCLI}
+
+// NormalizeHook 校验注入时机（空/未知一律按 session_start —— 老行就是这么记的）。
+func NormalizeHook(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	for _, h := range HookNames {
+		if v == h {
+			return h
+		}
+	}
+	return HookSessionStart
+}
 
 // NormalizeEntrance 校验入口名（未知值按主动查询处理，不报错 —— 报表命令不该因拼错就罢工）。
 func NormalizeEntrance(s string) string {

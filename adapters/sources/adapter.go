@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/nekoleamo/mnemo/internal/capture"
@@ -62,13 +63,29 @@ func (a Adapter) ListFiles() ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || !strings.HasSuffix(p, a.Spec.Suffix) {
+		if d.IsDir() {
+			if a.excluded(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, a.Spec.Suffix) {
 			return nil
 		}
 		files = append(files, p)
 		return nil
 	})
 	return files, err
+}
+
+// excluded 这个目录名是否在 source 的 exclude 名单里（整枝跳过）。
+func (a Adapter) excluded(name string) bool {
+	for _, e := range a.Spec.Exclude {
+		if name == strings.TrimSpace(e) {
+			return true
+		}
+	}
+	return false
 }
 
 // Index 增量索引全部文件。游标由调用方读出/写回（store 侧负责落库）。
@@ -245,12 +262,48 @@ func (a Adapter) readHeader(path string) (string, store.SessionRow) {
 		row.StartedAt = firstTS(root, a.Spec.Session.StartedAt)
 		row.Cwd = firstStr(root, a.Spec.Session.Cwd)
 		row.Project = row.Cwd
+		row.ParentID = parentIDOf(root, a.Spec)
 	}
 	if row.Project == "" {
 		row.Project = filepath.Dir(path)
 	}
 	return id, row
 }
+
+// parentIDOf 从会话头取父会话 id。
+//
+// 两种来源都要认（`session.parent: [parentSession]`）：
+//   - 父会话**文件路径**（pi 的形状）：basename 里的 uuid 才是 id，用 filename_id 的正则抠；
+//   - 直接写 id（别的 harness / 以后换形状）：没有路径分隔符就原样用。
+//
+// 抠不出来就当没有 —— 宁可 parent_id 为空（doctor 会报覆盖率），也不要写一个对不上的 id：
+// 一个错的父边会把"沿链证据"接到别的主题上去，比没有边更糟。
+func parentIDOf(root map[string]any, spec Spec) string {
+	v := firstStr(root, spec.Session.Parent)
+	if v == "" {
+		return ""
+	}
+	if !strings.ContainsAny(v, "/\\") {
+		return v
+	}
+	base := filepath.Base(v)
+	if spec.Session.FilenameID != "" {
+		if m := spec.filenameRe().FindStringSubmatch(base); m != nil {
+			return m[1]
+		}
+	}
+	// 路径里**没有** uuid 文件名的情况（wf 的子会话就是这样：日志在
+	// `…/<父会话 uuid>/<runId>/run-0/session.jsonl`，uuid 是目录名不是文件名）。
+	// 取路径里**第一个** uuid：pi 的目录顺序是「父会话 → runId → run-0」，
+	// 第一个正好是父会话；取最后一个会拿到 runId，那是另一条边的名字。
+	if m := uuidAnywhere.FindStringSubmatch(v); m != nil {
+		return m[1]
+	}
+	return "" // 是路径但比不上任何 id 形状：不猜
+}
+
+// uuidAnywhere 路径里任意位置的 uuid（wf 子会话的父边靠它，见 parentIDOf）。
+var uuidAnywhere = regexp.MustCompile(`([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
 
 // tailRing 只记最近若干条消息的 timestamp，用于估算 ended_at（pi 的口径）。
 type tailRing struct {

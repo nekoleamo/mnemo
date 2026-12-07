@@ -14,6 +14,8 @@ session:
   id: [id]
   started_at: [timestamp]
   cwd: [cwd]
+  # v22：subagent / wf 子会话的父会话（值是父会话文件的绝对路径，adapter 会抠出 uuid）
+  parent: [parentSession]
   # 文件名形如 2026-09-01T00-00-00-000Z_<uuid>.jsonl
   filename_id: '([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$'
 

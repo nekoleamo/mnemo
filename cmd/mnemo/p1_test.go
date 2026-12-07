@@ -221,7 +221,7 @@ func TestBenchSaveAndDoctorFreshness(t *testing.T) {
 	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&total); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", rows, total); err != nil {
+	if err := db.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", rows, total, store.BenchProvenance{Version: "test-build", Commit: "test"}); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()

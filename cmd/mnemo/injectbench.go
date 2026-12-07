@@ -59,6 +59,10 @@ func benchInjectCmd() *cobra.Command {
 			if err := guardLiveDB(cmd, dbPath, allowLive); err != nil {
 				return err
 			}
+			// 三条纪律的代码版（注入基线同样是"跑在快照上的数"）
+			if _, err := preflightGate(cmd, dbPath, allowLive, false, asJSON); err != nil {
+				return err
+			}
 			// 只读打开：与线上 inject 同一种连接（不跑迁移、不抢写锁、query_log 记账退化为空操作）——
 			// 评测查询不该进 query_log（它会被当成"用户真的在问"，污染 feedback 的零命中分析）。
 			db, err := store.OpenRead(dbPath)

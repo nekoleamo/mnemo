@@ -8,6 +8,9 @@ import (
 	"testing"
 )
 
+// testHookDB 测试里渲染进钩子的库路径（真的落盘也不需要真库）。
+const testHookDB = "/tmp/mnemo-hook-test.db"
+
 // TestInstallInjectHook 注入钩子随二进制走：没 pi 就跳过、已是最新就报最新、手工旧版就提示 --force-hook。
 //
 // 守的是 2026-11-26 的事故：钩子在用户机器上是一份手工副本，默认指向旧二进制，
@@ -17,7 +20,7 @@ func TestInstallInjectHook(t *testing.T) {
 	var buf strings.Builder
 
 	// ① 没有 pi → 跳过，不建目录
-	if err := installInjectHook(&buf, home, false, false); err != nil {
+	if err := installInjectHook(&buf, home, testHookDB, false, false); err != nil {
 		t.Fatalf("没 pi 时不该报错：%v", err)
 	}
 	if !strings.Contains(buf.String(), "未检测到 pi") {
@@ -33,7 +36,7 @@ func TestInstallInjectHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf.Reset()
-	if err := installInjectHook(&buf, home, true, false); err != nil {
+	if err := installInjectHook(&buf, home, testHookDB, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(buf.String(), "（dry）") {
@@ -45,7 +48,7 @@ func TestInstallInjectHook(t *testing.T) {
 
 	// ③ 真装 → 内容带版本标记，且二进制解析不再写死 ~/.local/bin
 	buf.Reset()
-	if err := installInjectHook(&buf, home, false, false); err != nil {
+	if err := installInjectHook(&buf, home, testHookDB, false, false); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(hookPath(home))
@@ -55,8 +58,11 @@ func TestInstallInjectHook(t *testing.T) {
 	if !strings.Contains(string(b), hookVersion) {
 		t.Fatalf("钩子缺版本标记（doctor 靠它识别手工旧版）")
 	}
-	if strings.Contains(string(b), `join(HOME, ".local/bin/mnemo")`) && !strings.Contains(string(b), `: "mnemo"`) {
-		t.Fatal("钩子不该把 ~/.local/bin/mnemo 当默认（那是旧构建事故的来源）")
+	if strings.Contains(string(b), "Working/proj") {
+		t.Fatal("钩子不该写死任何仓库路径（那是 v5 及以前的事故来源）")
+	}
+	if hookRenderedBin(string(b)) == "" {
+		t.Fatal("钩子里的二进制应被渲染成安装位绝对路径")
 	}
 	if !strings.Contains(string(b), "mnemo-hook-version") {
 		t.Fatal("模板内容不对")
@@ -64,7 +70,7 @@ func TestInstallInjectHook(t *testing.T) {
 
 	// ④ 第二次 install：已是最新，不覆盖（保护用户改动）
 	buf.Reset()
-	if err := installInjectHook(&buf, home, false, false); err != nil {
+	if err := installInjectHook(&buf, home, testHookDB, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(buf.String(), "已是最新") {
@@ -76,7 +82,7 @@ func TestInstallInjectHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf.Reset()
-	if err := installInjectHook(&buf, home, false, false); err != nil {
+	if err := installInjectHook(&buf, home, testHookDB, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(buf.String(), "--force-hook") {
@@ -86,7 +92,7 @@ func TestInstallInjectHook(t *testing.T) {
 		t.Fatal("不带 --force-hook 不该覆盖用户的文件")
 	}
 	buf.Reset()
-	if err := installInjectHook(&buf, home, false, true); err != nil {
+	if err := installInjectHook(&buf, home, testHookDB, false, true); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(hookPath(home)); !strings.Contains(string(b), hookVersion) {
@@ -105,7 +111,7 @@ func TestCheckInjectHook(t *testing.T) {
 	warn := func(f string, a ...any) { warns++; buf.WriteString("WARN " + f + "\n") }
 	ok := func(f string, a ...any) { buf.WriteString("OK " + f + "\n") }
 
-	checkInjectHook(&buf, warn, ok, home)
+	checkInjectHook(&buf, warn, ok, home, testHookDB)
 	if !strings.Contains(buf.String(), "未安装") {
 		t.Fatalf("没装时应提示：\n%s", buf.String())
 	}
@@ -117,17 +123,23 @@ func TestCheckInjectHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf.Reset()
-	checkInjectHook(&buf, warn, ok, home)
+	checkInjectHook(&buf, warn, ok, home, testHookDB)
 	if warns == 0 {
 		t.Fatalf("手工旧版应告警：\n%s", buf.String())
 	}
 
-	if err := os.WriteFile(hookPath(home), []byte("// "+hookVersion+"\n"), 0o644); err != nil {
+	// 已是最新：必须是**渲染过**的内容（v6 起钩子里带绝对路径），且那个二进制版本与本进程一致。
+	fakeBin := filepath.Join(t.TempDir(), "mnemo")
+	script := "#!/bin/sh\necho \"" + selfVersionLine() + "\"\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookPath(home), []byte(renderHookTemplate(fakeBin, testHookDB)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	buf.Reset()
 	warns = 0
-	checkInjectHook(&buf, warn, ok, home)
+	checkInjectHook(&buf, warn, ok, home, testHookDB)
 	if warns != 0 || !strings.Contains(buf.String(), "OK") {
 		t.Fatalf("已装应报 ok：\n%s", buf.String())
 	}
@@ -190,7 +202,7 @@ func TestInstallInjectHookDetectsContentDrift(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf strings.Builder
-	if err := installInjectHook(&buf, home, false, false); err != nil {
+	if err := installInjectHook(&buf, home, testHookDB, false, false); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -202,11 +214,136 @@ func TestInstallInjectHookDetectsContentDrift(t *testing.T) {
 	}
 	// --force-hook 之后才真的覆盖
 	buf.Reset()
-	if err := installInjectHook(&buf, home, false, true); err != nil {
+	if err := installInjectHook(&buf, home, testHookDB, false, true); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(hookPath(home))
-	if string(got) != hookTemplate {
+	if string(got) != renderHookTemplate(resolveInstallBin(home), testHookDB) {
 		t.Fatal("--force-hook 应写回随包模板")
+	}
+}
+
+// TestHookRendersInstallBin 用仓库 dev 构建跑 setup 时，写进配置的必须是**安装位**路径。
+//
+// 守的是 2026-12-06 的实测：仓库 dev 构建跑一次 setup 就把自己的路径钉进钩子/MCP 配置，
+// 仓库一挪/一删，每轮注入当轮全断；MCP 至今指 v0.4.4 也源于此。
+func TestHookRendersInstallBin(t *testing.T) {
+	home := t.TempDir()
+	binDir := t.TempDir()
+	fake := filepath.Join(binDir, "mnemo")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	if got := resolveInstallBin(home); got != fake {
+		t.Fatalf("解析顺序应是 PATH 优先（拿到 %q，期望 %q）", got, fake)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	if err := installInjectHook(&buf, home, testHookDB, false, false); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(hookPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hookRenderedBin(string(b)); got != fake {
+		t.Fatalf("钩子里的二进制应是安装位 %q，实际 %q", fake, got)
+	}
+	if strings.Contains(string(b), "__MNEMO_BIN__") || strings.Contains(string(b), "__MNEMO_DB__") {
+		t.Fatal("装出去的钩子不该残留占位符")
+	}
+	if got := hookRenderedConst(string(b), "RENDERED_DB"); got != testHookDB {
+		t.Fatalf("库路径也应渲染（拿到 %q）", got)
+	}
+	// 未渲染的模板必须仍是合法 TS（占位符在字符串字面量里）：结构不能被渲染改动
+	if strings.Count(renderHookTemplate("/x/mnemo", "/x/a.db"), "\n") != strings.Count(hookTemplate, "\n") {
+		t.Fatal("渲染不该增删行")
+	}
+}
+
+// TestCheckInjectHookVersionDrift 钩子里跑的二进制版本与本进程不同 → doctor 必须报 ⚠。
+//
+// v6 之前模板写死的是仓库路径，钩子与 doctor 各看一边，版本漂移永远报不出来。
+func TestCheckInjectHookVersionDrift(t *testing.T) {
+	home := t.TempDir()
+	oldBinDir := t.TempDir()
+	oldBin := filepath.Join(oldBinDir, "mnemo")
+	script := "#!/bin/sh\necho \"mnemo v0.4.4 (schema v19)\"\n"
+	if err := os.WriteFile(oldBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent", "extensions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookPath(home), []byte(renderHookTemplate(oldBin, testHookDB)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	warns := 0
+	warn := func(f string, a ...any) { warns++; buf.WriteString("WARN " + fmt.Sprintf(f, a...) + "\n") }
+	ok := func(f string, a ...any) { buf.WriteString("OK " + fmt.Sprintf(f, a...) + "\n") }
+	checkInjectHook(&buf, warn, ok, home, testHookDB)
+	if warns == 0 {
+		t.Fatalf("钩子里的二进制版本与本进程不同时应告警：\n%s", buf.String())
+	}
+	if !strings.Contains(buf.String(), "v0.4.4") {
+		t.Fatalf("告警要写明钩子里跑的版本：\n%s", buf.String())
+	}
+}
+
+// TestCheckEntryChainTable doctor 的入口对照表：四处入口各一行，开发构建只提示不告警。
+//
+// 开发期跑 doctor 的是仓库构建（version=0.0.1-dev），它本来就不在真机链路上 ——
+// 这时比对版本只会天天报"不一致"，等于把体检变成"看一眼就关掉"。发版构建才比对。
+func TestCheckEntryChainTable(t *testing.T) {
+	home := t.TempDir()
+	binDir := t.TempDir()
+	fake := filepath.Join(binDir, "mnemo")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho \""+selfVersionLine()+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent", "extensions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookPath(home), []byte(renderHookTemplate(fake, testHookDB)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	warn := func(f string, a ...any) { buf.WriteString("WARN " + fmt.Sprintf(f, a...) + "\n") }
+	ok := func(f string, a ...any) { buf.WriteString("OK " + fmt.Sprintf(f, a...) + "\n") }
+
+	// ① 开发构建（测试进程本身）：只给表 + 一句提示，不算问题
+	checkEntryChain(&buf, warn, ok, home, testHookDB)
+	out := buf.String()
+	if strings.Contains(out, "WARN") {
+		t.Fatalf("开发构建不该计入问题数：\n%s", out)
+	}
+	if !strings.Contains(out, "开发构建") || !strings.Contains(out, "注入钩子") {
+		t.Fatalf("应打印入口对照表与开发构建提示：\n%s", out)
+	}
+
+	// ② 换成"发版构建"的版本号：钩子指 v0.4.4、本进程 v0.9.9 → 必须报 ⚠ 并给出修复命令
+	old := version
+	version = "v0.9.9"
+	defer func() { version = old }()
+	oldBin := filepath.Join(t.TempDir(), "mnemo")
+	if err := os.WriteFile(oldBin, []byte("#!/bin/sh\necho \"mnemo v0.4.4 (schema v19)\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookPath(home), []byte(renderHookTemplate(oldBin, testHookDB)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	checkEntryChain(&buf, warn, ok, home, testHookDB)
+	out = buf.String()
+	if !strings.Contains(out, "WARN") || !strings.Contains(out, "v0.4.4") {
+		t.Fatalf("入口版本不一致必须报 ⚠：\n%s", out)
+	}
+	if !strings.Contains(out, "mnemo setup --force-hook") {
+		t.Fatalf("要给出可执行的修复命令：\n%s", out)
 	}
 }

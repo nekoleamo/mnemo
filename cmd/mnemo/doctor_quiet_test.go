@@ -40,7 +40,7 @@ func TestBenchRetiredSetsDoNotWarn(t *testing.T) {
 		} else {
 			one = rows[:1]
 		}
-		if err := db.SaveBenchResults(set, "pro", "", one, 500); err != nil {
+		if err := db.SaveBenchResults(set, "pro", "", one, 500, store.BenchProvenance{Version: "test-build", Commit: "test"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -81,7 +81,7 @@ func TestBenchNoManifestKeepsAllLive(t *testing.T) {
 	}
 	defer db.Close()
 	if err := db.SaveBenchResults(dir+"/x.jsonl", "base", "", []store.BenchResult{
-		{Set: dir + "/x.jsonl", Kind: "合计", N: 3, Hit1: 3}}, 10); err != nil {
+		{Set: dir + "/x.jsonl", Kind: "合计", N: 3, Hit1: 3}}, 10, store.BenchProvenance{Version: "test-build", Commit: "test"}); err != nil {
 		t.Fatal(err)
 	}
 	scores, err := benchScores(db)

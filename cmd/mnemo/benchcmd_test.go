@@ -70,8 +70,8 @@ func TestBenchSweepAndScheduleDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenRead: %v", err)
 	}
-	if set, due := evalDue(db2); set != dir || due {
-		t.Fatalf("刚跑完不该到期：set=%q due=%v", set, due)
+	if due := evalDue(db2); len(due) != 0 {
+		t.Fatalf("刚跑完不该到期：%v", due)
 	}
 	db2.Close()
 
@@ -89,8 +89,8 @@ func TestBenchSweepAndScheduleDir(t *testing.T) {
 		t.Fatalf("OpenRead: %v", err)
 	}
 	defer db4.Close()
-	if _, due := evalDue(db4); !due {
-		t.Fatal("目录里有一套没成绩时应算到期")
+	if due := evalDue(db4); len(due) != 1 || !strings.HasSuffix(due[0], "b.jsonl") {
+		t.Fatalf("目录里有一套没成绩 → 只该补跑那一套（拿到 %v）", due)
 	}
 }
 
@@ -305,5 +305,130 @@ func TestGenMultiNeedles(t *testing.T) {
 				t.Fatalf("只有 s1 同时提两个词：%+v", n.ExpectSessions)
 			}
 		}
+	}
+}
+
+// TestBenchEvalSavesProvenance v20：一次 `bench eval --save` 必须把"谁跑的、跑在哪"落进四列。
+//
+// 2026-12-06 复核的前提就是这个：成绩不可归因时，"库里的数是旧版本跑的"只能靠人记，
+// 而文档、库内、真机三套数就是这么分叉的。
+func TestBenchEvalSavesProvenance(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	dir := t.TempDir()
+	set := filepath.Join(dir, "prov.jsonl")
+	exp := "01cli0000-aaaa-bbbb-cccc-dddddddddddd"
+	f, err := os.Create(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.NewEncoder(f).Encode(needle{Q: "沙箱里跑构建脚本", Kind: "path", Expect: exp}); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// 临时目录 = 快照/测试库的地盘，guardLiveDB 不拦
+	out, err := runCLI(t, "bench", "eval", "--db", dbPath, "--set", set, "--save")
+	if err != nil {
+		t.Fatalf("bench eval: %v\n%s", err, out)
+	}
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tot *store.BenchResult
+	for i := range rows {
+		if rows[i].Kind == "合计" {
+			tot = &rows[i]
+		}
+	}
+	if tot == nil {
+		t.Fatalf("没落成合计行：%+v", rows)
+	}
+	if tot.Version != version {
+		t.Fatalf("mnemo_version = %q，期望 %q", tot.Version, version)
+	}
+	if tot.Commit != commit {
+		t.Fatalf("build_commit = %q，期望 %q", tot.Commit, commit)
+	}
+	if tot.BinPath == "" {
+		t.Fatal("bin_path 不该为空（它回答「这份成绩是谁跑出来的」）")
+	}
+	if !filepath.IsAbs(tot.Snapshot) {
+		t.Fatalf("db_snapshot 应是绝对路径（拿到 %q）", tot.Snapshot)
+	}
+}
+
+// TestBenchBaselineShow `bench baseline --show`：地板只认同版本行，别版本的行标出来但不作地板。
+//
+// 注意存储语义：同一套集 + 档位只留最近一次（SaveBenchResults 覆盖式写）。所以"库里同时有
+// 两个版本的同套集成绩"这件事**不会发生** —— 真正会发生的是：装的是旧二进制、库里是新版本
+// 跑出来的行。这时地板必须说清"这行不是本版本跑的"，否则 A/B 拿两个二进制比。
+func TestBenchBaselineShow(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// ① 另一套集：旧版本跑的（真实场景里这是升级前留下的那行）
+	if err := db.SaveBenchResults("bench/golden/needles-950.jsonl", "pro", "", []store.BenchResult{
+		{Kind: "合计", N: 684, Hit1: 629, Hit3: 634, Hit8: 636, MRR: 0.71},
+	}, 680, store.BenchProvenance{Version: "v0.4.4", Commit: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	// ② 本版本：地板应该取这一行
+	if err := db.SaveBenchResults("bench/golden/paraphrase-60.jsonl", "pro", "", []store.BenchResult{
+		{Kind: "合计", N: 28, Hit1: 17, Hit3: 21, Hit8: 27, MRR: 0.72},
+	}, 678, store.BenchProvenance{Version: version, Commit: commit, BinPath: "/usr/local/bin/mnemo", Snapshot: "/tmp/snap.db"}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := db.Path()
+	db.Close()
+
+	out, err := runCLI(t, "bench", "baseline", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("bench baseline: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, version) || !strings.Contains(out, "17/21/27") {
+		t.Fatalf("应列出本版本那行：\n%s", out)
+	}
+	// 旧版本行也要列出（便于对照），但必须标"非本版本"
+	if !strings.Contains(out, "v0.4.4") || !strings.Contains(out, "非本版本") {
+		t.Fatalf("别版本行应可见并标注：\n%s", out)
+	}
+	if !strings.Contains(out, "snap.db") {
+		t.Fatalf("应显示快照名：\n%s", out)
+	}
+	// --set 过滤
+	out2, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--set", "bench/golden/paraphrase-60.jsonl")
+	if err != nil {
+		t.Fatalf("bench baseline --set: %v\n%s", err, out2)
+	}
+	if strings.Contains(out2, "needles-950") {
+		t.Fatalf("--set 应过滤掉别的集：\n%s", out2)
+	}
+}
+
+// TestBenchBaselineUnattributed 没有版本标记的旧行只能标"不可归因"，不能当地板。
+func TestBenchBaselineUnattributed(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("bench/golden/x.jsonl", "base", "", []store.BenchResult{
+		{Kind: "合计", N: 10, Hit1: 1, Hit3: 2, Hit8: 3},
+	}, 10, store.BenchProvenance{}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	out, err := runCLI(t, "bench", "baseline", "--db", db.Path())
+	if err != nil {
+		t.Fatalf("bench baseline: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "不可归因") {
+		t.Fatalf("空版本行应标「不可归因」：\n%s", out)
 	}
 }

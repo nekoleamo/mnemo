@@ -23,6 +23,9 @@ import (
 const (
 	snippetEventLimit = 600 // 一次最多看这个会话的多少条 candidate（走 session_id 索引）
 	snippetMaxRunes   = 600 // 单条事件最多取多少字符（再按字节上限裁）
+	// snippetMaxBytes SQL 侧一次最多取多少字节（= snippetMaxRunes 个 3 字节字符）。
+	// MNEMO_SNIPPET_BYTES 超过它不会生效，所以要显式钳制（见 snippetBytes）。
+	snippetMaxBytes = snippetMaxRunes * 3
 )
 
 // snippetEvents 每条命中给几条散文事件正文（0 = 关）。
@@ -32,11 +35,18 @@ const (
 // 想回到"只给命中事件"的旧形状：`MNEMO_SNIPPET_EVENTS=0`。
 func snippetEvents() int { return envInt("MNEMO_SNIPPET_EVENTS", 2) }
 
-// snippetBytes 单条事件正文的字节上限。
+// snippetBytes 单条事件正文的字节上限（钳在 [80, snippetMaxBytes]）。
+//
+// 上限钳制的理由（2026-12-06 审查）：SQL 里一次只取 snippetMaxBytes 字节，比它大的值**静默失效**；
+// 更糟的是被 substr 从中间切开的尾部会原样漏出去（那时的 clipBytesLine 只在"超长"分支里修剪
+// UTF-8，per 调大到 ≥ 实际长度后就不再修剪了）。现在两边都钳住。
 func snippetBytes() int {
 	n := envInt("MNEMO_SNIPPET_BYTES", 600)
 	if n < 80 {
 		n = 80
+	}
+	if n > snippetMaxBytes {
+		n = snippetMaxBytes
 	}
 	return n
 }
@@ -76,7 +86,7 @@ func (r *Recaller) recentProse(sid string, n, per int) []string {
 	}
 	rows, err := r.db.R().Query(`SELECT CAST(substr(CAST(text AS BLOB),1,?) AS TEXT) FROM events
 		WHERE session_id = ? AND kind = 'turn' AND role <> 'tool-output' AND length(text) >= 120
-		ORDER BY id DESC LIMIT ?`, snippetMaxRunes*3, sid, snippetEventLimit)
+		ORDER BY id DESC LIMIT ?`, snippetMaxBytes, sid, snippetEventLimit)
 	if err != nil {
 		return nil
 	}
@@ -103,12 +113,13 @@ func (r *Recaller) recentProse(sid string, n, per int) []string {
 // clipBytesLine 压成一行并裁到字节上限（不劈多字节字符）。
 func clipBytesLine(s string, per int) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if len(s) <= per {
-		return s
+	if len(s) > per {
+		s = s[:per]
 	}
-	b := []byte(s)[:per]
-	for len(b) > 0 && !utf8.Valid(b) {
-		b = b[:len(b)-1]
+	// 尾部 UTF-8 修剪**无条件执行**：短于 per 的串也可能以半个字符结尾
+	// （上游 SQL 用 substr 按字节切）。原来只在"超长"分支里修，per 调大后就会漏出非法字节。
+	for len(s) > 0 && !utf8.ValidString(s) {
+		s = s[:len(s)-1]
 	}
-	return string(b)
+	return s
 }

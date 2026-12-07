@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -95,6 +96,45 @@ type TrailRow struct {
 	Events    int    `json:"events"`
 	FirstTS   int64  `json:"first_ts"`
 	LastTS    int64  `json:"last_ts"`
+	// Via 这条证据是不是**一跳**来的（v22）："" 直接碰过；"parent" 是子会话碰过、父会话因此被带出来；
+	// "child" 反过来。为什么要这一列：wf 一轮工作被切成父 + 若干 subagent 会话，
+	// 只按"谁的文件事件里出现过这个路径"列，父子会被当成两个不相干的工作，问题
+	// "上一轮 wf-code 那次改的文件谁最后确认过"就答不了。
+	Via string `json:"via,omitempty"`
+	// ParentID 该会话的父（空 = 顶层）：调用方据此把父子渲染成一组。
+	ParentID string `json:"parent_id,omitempty"`
+}
+
+// trailPathCond 把"路径怎么匹配"抽成一处：绝对路径精确、相对路径后缀、基名后缀+全等。
+//
+// 抽出来是为了给一跳扩展复用（tail 里那句 SQL 与"这个邻居会话碰过没有"必须同一套口径，
+// 否则会出现"列出父会话但统计为 0 次"这种自相矛盾的行）。
+func trailPathCond(q string) (cond string, args []any) {
+	base := q
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 && i+1 < len(base) {
+		base = base[i+1:]
+	}
+	abs := strings.HasPrefix(q, "/") || strings.HasPrefix(q, "~") ||
+		(len(q) > 2 && q[1] == ':')
+	switch {
+	case abs:
+		return `e.path = ?`, []any{q}
+	case strings.ContainsAny(q, `/\`):
+		return `(e.path LIKE ? OR e.path LIKE ?)`, []any{"%/" + q, "%\\" + q}
+	default:
+		return `(e.path = ? OR e.path LIKE ? OR e.path LIKE ?)`, []any{base, "%/" + base, "%\\" + base}
+	}
+}
+
+// trailNeighborTouches 邻居会话（父或子）在这个文件上的命中（0 表示没碰过，不列）。
+func trailNeighborTouches(db *store.DB, q, sessionID string) (n int, first, last int64, err error) {
+	cond, args := trailPathCond(q)
+	// COUNT 为 0 时 MIN/MAX 是 NULL：不 COALESCE 会让 Scan 报错，而调用方会把"扫描失败"
+	// 当成"没碰过"静默跳过 —— 一跳就永远不生效（2026-12-07 踩到）。
+	err = db.R().QueryRow(`SELECT COUNT(*), COALESCE(MIN(e.ts),0), COALESCE(MAX(e.ts),0) FROM events e
+		WHERE e.session_id = ? AND e.path IS NOT NULL AND e.path <> '' AND `+cond,
+		append([]any{sessionID}, args...)...).Scan(&n, &first, &last)
+	return n, first, last, err
 }
 
 // Trail 一个文件被哪些会话碰过（时间正序），并可附上"提到它"的会话（path 列没记的情况）。
@@ -109,34 +149,17 @@ func Trail(db *store.DB, path string, limit int) ([]TrailRow, error) {
 	if q == "" {
 		return nil, fmt.Errorf("要问哪个文件？mnemo sessions trail <文件路径或基名>")
 	}
-	base := q
-	if i := strings.LastIndexAny(base, `/\\`); i >= 0 && i+1 < len(base) {
-		base = base[i+1:]
-	}
-	// 三种问法分开处理（混用会答错，两种都实测踩过）：
-	//   绝对路径 `/Users/x/a/b.go` → 精确匹配；否则查绝对路径会把同名文件一起拉进来；
-	//   相对路径 `internal/work/work.go` → 后缀匹配（库里存的是绝对路径，精确匹配等于查不到）；
-	//   基名 `work.go` → 后缀 + 全等。
+	// 匹配口径与一跳扩展共用一处（trailPathCond）：绝对路径精确、相对路径后缀、基名后缀+全等。
+	// 混用会答错，两种都实测踩过 —— 绝对路径按后缀匹配会把同名文件一起拉进来，
+	// 相对路径按全等匹配相当于查不到（库里存的是绝对路径）。
 	const sel = `SELECT e.session_id, COALESCE(s.title,''), COALESCE(s.project,''),
 		COUNT(*) AS n, MIN(e.ts), MAX(e.ts)
 		FROM events e LEFT JOIN sessions s ON s.id = e.session_id
-		WHERE s.deleted_at IS NULL AND e.path IS NOT NULL AND e.path <> ''`
-	var rows *sql.Rows
-	var err error
-	abs := strings.HasPrefix(q, "/") || strings.HasPrefix(q, "~") ||
-		(len(q) > 2 && q[1] == ':')
-	switch {
-	case abs:
-		rows, err = db.R().Query(sel+` AND e.path = ?1
-			GROUP BY e.session_id ORDER BY MAX(e.ts) ASC LIMIT ?2`, q, limit)
-	case strings.ContainsAny(q, `/\\`):
-		rows, err = db.R().Query(sel+` AND (e.path LIKE ?1 OR e.path LIKE ?2)
-			GROUP BY e.session_id ORDER BY MAX(e.ts) ASC LIMIT ?3`, "%/"+q, "%\\"+q, limit)
-	default:
-		rows, err = db.R().Query(sel+` AND (e.path = ?1 OR e.path LIKE ?2 OR e.path LIKE ?3)
-			GROUP BY e.session_id ORDER BY MAX(e.ts) ASC LIMIT ?4`,
-			base, "%/"+base, "%\\"+base, limit)
-	}
+		WHERE s.deleted_at IS NULL AND e.path IS NOT NULL AND e.path <> '' AND `
+	cond, condArgs := trailPathCond(q)
+	args := append(condArgs, limit)
+	rows, err := db.R().Query(sel+cond+`
+		GROUP BY e.session_id ORDER BY MAX(e.ts) ASC LIMIT ?`+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +172,63 @@ func Trail(db *store.DB, path string, limit int) ([]TrailRow, error) {
 		}
 		out = append(out, t)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	return trailOneHop(db, q, out, limit), nil
+}
+
+// trailOneHop 父子一跳扩展（v22）：把"同一轮工作的另一端"带进来，并标清楚是怎么来的。
+//
+// 为什么需要（2026-12-06）：wf 的一轮工作 = 父会话 + 若干 subagent 会话，文件事件分散在
+// 父子两边（父提要求、子真去改）。只列直接命中，读的人会以为这是两次不相干的工作。
+// 一跳足够回答"这一轮还有谁碰过它"；两跳以上会把整条链拉进来，反而看不出边界。
+func trailOneHop(db *store.DB, q string, rows []TrailRow, limit int) []TrailRow {
+	if len(rows) == 0 {
+		return rows
+	}
+	seen := map[string]bool{}
+	var ids []string
+	for _, r := range rows {
+		seen[r.SessionID] = true
+		ids = append(ids, r.SessionID)
+	}
+	// add 把邻居带进来。**碰没碰过都列**：父会话常常只提要求（File 事件为 0），
+	// 而"这一轮为了这个文件做了哪些事"里它恰恰是最该读的那条。Events=0 时由调用方标注
+	// "未直接碰过"，不假装它改过文件。
+	add := func(sid, via, parentOf string) {
+		if seen[sid] {
+			return
+		}
+		n, first, last, err := trailNeighborTouches(db, q, sid)
+		if err != nil {
+			seen[sid] = true
+			return
+		}
+		seen[sid] = true
+		var title, proj string
+		_ = db.R().QueryRow(`SELECT COALESCE(title,''), COALESCE(project,'') FROM sessions WHERE id = ?`, sid).
+			Scan(&title, &proj)
+		rows = append(rows, TrailRow{SessionID: sid, Title: title, Project: proj,
+			Events: n, FirstTS: first, LastTS: last, Via: via, ParentID: parentOf})
+	}
+	for _, id := range ids {
+		// 这条是谁的父 / 有没有父
+		if p, err := db.SessionParent(id); err == nil && p != "" && !seen[p] {
+			add(p, "parent", "")
+		}
+		if kids, err := db.SessionChildren(id, 8); err == nil {
+			for _, k := range kids {
+				if !seen[k.ID] {
+					add(k.ID, "child", id)
+				}
+			}
+		}
+		if len(rows) >= limit*2 { // 一跳最多把结果翻倍，再多人也不会读
+			break
+		}
+	}
+	return rows
 }
 
 // testsPatterns 测试/构建跑批的特征串（小写比）。宁可少列，也不要拿"go run"当测试。

@@ -259,6 +259,12 @@ func templatesFor(in templateInput, perSession int) []string {
 	if p := strings.TrimSpace(in.Project); p != "" {
 		add(projectName(p) + " 里" + head + "怎么处理")
 	}
+	// 5.5) 复述类模板族：**2026-12-07 试过一次，判负并回滚**（别再重开）。
+	// 试的是五条通用复述问法（"当时是怎么处理的/最后定的是什么/为什么…/配置在哪里/后来改成了什么"），
+	// 期望补上查询侧的提问词；实测 base 档：paraphrase-60 5/12/15 → **5/11/14**（@3/@8 都掉）、
+	// needles 628 → 627、notes-20 8 → 7，只有 xling 不动。根因与 Doc2Query §78 同一条：
+	// 模板把"同一件事的多种说法"塞进索引，等于给 FTS 添了一层**稀释**，精确集与笔记集先掉。
+	// 重开前提：先把"加问句不稀释"这件事量出来（例如按会话数配额的动态上限），否则只会重演。
 	// 6) 英文标识符/路径型的标题补一条英文脚手架（开源用户的语料往往是英文）
 	if isMostlyASCII(head) {
 		add("how to fix " + head)

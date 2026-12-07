@@ -309,9 +309,11 @@ var unownedPrefixes = []struct{ Prefix, Why string }{
 	{"MNEMO_TITLE_", "标题通道（会话不在会话表里的兜底路，没有独立能力 key）"},
 	{"MNEMO_NOTE_REL_", "笔记边的调参：边由 note links 建，没有独立能力 key"},
 	{"MNEMO_NOTE_CONFLICT", "笔记矛盾标记（写法与 above 不同：0 = 不过滤）"},
-	{"MNEMO_ONEHOP", "引用链一跳传播：能力表里没有独立 key（README §二 判否，默认关）"},
+
 	{"MNEMO_CARD_", "会话卡通道：卡片由 card build 产出，没有独立能力 key（默认关）"},
+	{"MNEMO_FAMILY_EXPAND", "家族通道（父子边补头部，默认关）：`MNEMO_FAMILY_EXPAND=0` 就是关，但它不是一条 tier 能力 —— 零模型、不花模型配额，与 `MNEMO_CARD_` 同类；另外两个（_SEEDS/_MAX）是它的阈值，置 0 的语义是“一条也不补”而不是“关能力”"},
 	{"MNEMO_PRIOR_CARD", "会话卡的召回权重（同上：没有独立能力 key，默认 0）"},
+	{"MNEMO_NOTE_STATE_TAG", "渲染层开关：给 provisional 笔记加 `(待核)` 前缀。它不改排序/命中，只改「模型看到什么」——置 0 不是关一条能力，是「不加这个提示」"},
 	{"MNEMO_EMBED_", "embedding 目标（地址/模型/key）：这是配置项，开关是 MNEMO_VECTOR / MNEMO_DOC_VECTOR"},
 	{"MNEMO_SNIPPET_", "渲染层旋钮（MCP 响应里给几条正文、每条多少字节）：它只改「人/模型看到什么」，不改召回与排序 —— 默认 2（置 0 的语义是「回到只给命中事件的旧形状」），不是关一条能力"},
 	{"MNEMO_RERANK_REMOTE", "外发闸（不是 kill switch）：置 0 不关重排 —— 本机地址照常重排，它只决定\"请求能不能出机器\"。真正的开关是 MNEMO_RERANK_URL（留空即关）"},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -70,7 +71,8 @@ func recallCmd() *cobra.Command {
 				if len(hits) > 0 {
 					proj = hits[0].Project
 				}
-				store.LogActive(dbPath, modeName, q, proj, resultN, bytes, latencyMS, sids)
+				// 入口：技能里写明的调用靠 MNEMO_ENTRY=skill 区分，其余是人在敲 CLI。
+				store.LogActive(dbPath, modeName, q, proj, entryOf(os.Getenv("MNEMO_ENTRY")), resultN, bytes, latencyMS, sids)
 			}
 			out := cmd.OutOrStdout()
 
@@ -212,3 +214,9 @@ func oneLine(s string, n int) string {
 	}
 	return s
 }
+
+// entryOf 把环境变量 MNEMO_ENTRY 归一成入口名（空/未知 → cli）。
+//
+// 为什么用环境变量而不是加一个 --entrance 参数：技能与 CLI 是**同一条命令**（`mnemo recall`），
+// 唯一的区别是"谁按下了它"。让技能在调用前 export MNEMO_ENTRY=skill，命令面就不用再长一个旋钮。
+func entryOf(v string) string { return store.NormalizeEntry(v) }
