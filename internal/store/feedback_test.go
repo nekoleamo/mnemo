@@ -201,9 +201,20 @@ func TestByEntrance(t *testing.T) {
 			}
 		}
 	}
+	// 注入行也带 entrance，但它是**另一条通路**（2026-12-08 审查 B1）：以前不过滤 mode，
+	// 于是"注入 767 次"会被读成"模型主动查了 767 次"，结论正好相反。这里造 4 条注入行。
+	for i := 0; i < 4; i++ {
+		if _, err := db.W().Exec(`INSERT INTO query_log(ts, mode, q, result_n, entrance) VALUES(?,?,?,?,?)`,
+			now-int64(i), "inject", "沙箱构建", 1, EntryHook); err != nil {
+			t.Fatal(err)
+		}
+	}
 	sum, err := db.FeedbackSummaryOf(now-86400_000, 3)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sum.ByEntrance[EntryHook] != 2 {
+		t.Fatalf("注入行不该进入口分布（期望 hook=2，拿到 %d）：%+v", sum.ByEntrance[EntryHook], sum.ByEntrance)
 	}
 	if sum.ByEntrance[EntryMCP] != 5 || sum.ByEntrance[EntryHook] != 2 {
 		t.Fatalf("入口分布不对：%+v", sum.ByEntrance)

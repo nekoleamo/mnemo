@@ -194,10 +194,13 @@ func (d *DB) inheritProject(id, parentID string) error {
 		}
 	}
 	// 这个 id 自己可能是别人的父：把它（现在已经归好的）project 推给子会话
+	// 父的 project 为空时**不要推下去**（2026-12-08 审查 B2）：`--reread-headers` 会对每个
+	// 带父边的文件各跑一次，父会话没有 project（老会话头里没 cwd）就会把子会话真实的
+	// project 一并抹成空串 —— 上面那条（子 → 父）有 NULLIF 保护，这条漏了。
 	_, err := d.w.Exec(`UPDATE sessions
-		SET project = (SELECT project FROM sessions WHERE id = ?1)
+		SET project = (SELECT NULLIF(project,'') FROM sessions WHERE id = ?1)
 		WHERE parent_id = ?1
-		  AND project <> (SELECT project FROM sessions WHERE id = ?1)`, id)
+		  AND COALESCE((SELECT NULLIF(project,'') FROM sessions WHERE id = ?1), project) <> project`, id)
 	return err
 }
 

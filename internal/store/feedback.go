@@ -264,8 +264,10 @@ func (d *DB) FeedbackSummaryOf(sinceMS int64, top int) (FeedbackSummary, error) 
 	_ = d.r[0].QueryRow(`SELECT COALESCE(SUM(bytes),0) FROM inject_log WHERE ts >= ?1`, sinceMS).Scan(&sum.InjectedB)
 
 	// 入口分布（v21）：回答"模型为什么不主动查"之前，得先知道它到底从哪条路进来。
+	// mode 过滤与上面的口径对齐（2026-12-08 审查 B1）：注入行也带 entrance=hook/mcp/cli，
+	// 不过滤就会把"注入 767 次"算进"模型主动查了 767 次"的入口分布里 —— 那个结论直接反了。
 	if rows, err := d.r[0].Query(`SELECT CASE WHEN COALESCE(entrance,'') = '' THEN 'cli' ELSE entrance END, COUNT(*)
-		FROM query_log WHERE ts >= ?1 GROUP BY 1 ORDER BY 2 DESC`, sinceMS); err == nil {
+		FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','doc','ent') GROUP BY 1 ORDER BY 2 DESC`, sinceMS); err == nil {
 		sum.ByEntrance = map[string]int{}
 		for rows.Next() {
 			var k string
