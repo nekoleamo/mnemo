@@ -253,13 +253,18 @@ func benchInjectCmd() *cobra.Command {
 					Set: setPath, N: len(rows), Runs: nRuns, Tier: effectiveTierOf(wdb),
 					SessionN: nSess, SessionHit: hitSess,
 					FactN: nFacts, FactHit: hitFacts,
+					JudgeN: judgeN, JudgeHit: judgeYes, JudgeCmd: oneLine(judgeCmd, 120),
 					AvgBytes: totalBytes / len(rows), AvgItems: float64(totalItems) / float64(len(rows)),
 					Budget: budget, Empty: len(fails), SessionsAt: sessionsAt,
 				}
 				if err := wdb.SaveInjectRecord(rec); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
 				} else {
-					fmt.Fprintf(cmd.OutOrStdout(), "已落库：注入基线（meta.inject_baseline，留最近 %d 次）——比上次好还是差看 mnemo doctor\n", store.InjectKeep())
+					judged := ""
+					if judgeN > 0 {
+						judged = fmt.Sprintf("（含语义判官 %d/%d）", judgeYes, judgeN)
+					}
+					fmt.Fprintf(cmd.OutOrStdout(), "已落库：注入基线%s（meta.inject_baseline，留最近 %d 次）——比上次好还是差看 mnemo doctor\n", judged, store.InjectKeep())
 				}
 			}
 			if outPath != "" {

@@ -230,6 +230,11 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 			countPct(last.SessionHit, last.SessionN), countPct(last.FactHit, last.FactN),
 			float64(last.AvgBytes), last.AvgItems,
 			humanAge(time.Duration(time.Now().UnixMilli()-last.CreatedAt)*time.Millisecond))
+		if last.JudgeN > 0 {
+			// 语义口径单独一段（2026-12-07）：字面口径量的是逐字子串，卡摘要一改写就把
+			// "模型其实读到了"记成漏。两个数并列，谁掉了看谁。
+			line += fmt.Sprintf(" · 语义判官 %s", countPct(last.JudgeHit, last.JudgeN))
+		}
 		if last.Runs > 1 {
 			line += fmt.Sprintf("（%d 次中位）", last.Runs)
 		}
@@ -256,6 +261,11 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 				countPct(prev.SessionHit, prev.SessionN), countPct(last.SessionHit, last.SessionN))
 			continue
 		}
+		// 判官口径单独比：换判官（或从没有判官变成有）等于换了尺子，不能直接说涨跌。
+		if last.JudgeN > 0 && prev.JudgeN > 0 && last.JudgeCmd != prev.JudgeCmd {
+			ok("%s —— 判官换了（%s → %s），语义口径不可直接比", line, oneLine(prev.JudgeCmd, 40), oneLine(last.JudgeCmd, 40))
+			continue
+		}
 		// 预算变了同理：800 B 与 1200 B 里能装的条目数不同，命中数当然不同。
 		// 老记录没有 budget 字段（0）= 当年那个 800 B 的口径。
 		if b1, b2 := budgetOf(*prev), budgetOf(last); b1 != b2 {
@@ -270,6 +280,12 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 		noise := 2
 		if last.Runs > 1 && prev.Runs > 1 {
 			noise = 1
+		}
+		// 语义口径也守着（2026-12-07）：字面口径会被摘要改写"稳"住，语义掉了才是真掉了。
+		if prev.JudgeN > 0 && last.JudgeN > 0 && prev.JudgeHit-last.JudgeHit > noise {
+			warn("%s —— 语义判官比上次少 %d 条（上次 %s）", line, prev.JudgeHit-last.JudgeHit,
+				countPct(prev.JudgeHit, prev.JudgeN))
+			continue
 		}
 		if prev.FactN > 0 && last.FactN > 0 && prev.FactHit-last.FactHit > noise {
 			delta := float64(last.FactHit)/float64(last.FactN)*100 - float64(prev.FactHit)/float64(prev.FactN)*100

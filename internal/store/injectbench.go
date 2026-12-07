@@ -14,14 +14,20 @@ import (
 
 // InjectRecord 一次注入基线快照。
 type InjectRecord struct {
-	Set        string  `json:"set"`
-	N          int     `json:"n"`              // 查询条数
-	Runs       int     `json:"runs,omitempty"` // 取中位用了几次（>1 表示这只是中位，单条差异不该当信号）
-	Tier       string  `json:"tier,omitempty"` // 实际档位（base|pro）：两档数值差很远，趋势不能混着比
-	SessionN   int     `json:"session_n"`      // 有期望会话的条数
-	SessionHit int     `json:"session_hit"`    // 期望会话出现在注入块里的条数
-	FactN      int     `json:"fact_n"`         // 带 expect_facts 的条数
-	FactHit    int     `json:"fact_hit"`       // 至少命中一条事实的条数
+	Set        string `json:"set"`
+	N          int    `json:"n"`              // 查询条数
+	Runs       int    `json:"runs,omitempty"` // 取中位用了几次（>1 表示这只是中位，单条差异不该当信号）
+	Tier       string `json:"tier,omitempty"` // 实际档位（base|pro）：两档数值差很远，趋势不能混着比
+	SessionN   int    `json:"session_n"`      // 有期望会话的条数
+	SessionHit int    `json:"session_hit"`    // 期望会话出现在注入块里的条数
+	FactN      int    `json:"fact_n"`         // 带 expect_facts 的条数
+	FactHit    int    `json:"fact_hit"`       // 至少命中一条事实的条数
+	// 语义判官口径（2026-12-07，`--judge-cmd` 跑过才有）：
+	// 字面口径量的是逐字子串，而注入块渲染的是改写摘要 —— 同一块字面 43% / 语义 71%，
+	// 前者会把"模型其实读到了"记成漏。两个数都留：谁变了都能在趋势里看见。
+	JudgeN     int     `json:"judge_n,omitempty"`   // 判官给了结论的条数（漏回的不计入分母）
+	JudgeHit   int     `json:"judge_hit,omitempty"` // 判官判 YES 的条数
+	JudgeCmd   string  `json:"judge_cmd,omitempty"` // 判官命令（截断）：换判官 = 换口径，别混着比
 	AvgBytes   int     `json:"avg_bytes"`
 	AvgItems   float64 `json:"avg_items"`
 	Budget     int     `json:"budget,omitempty"` // 注入字节预算：800 与 1200 的命中数不是同一件事

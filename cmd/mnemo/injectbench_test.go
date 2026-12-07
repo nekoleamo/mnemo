@@ -519,3 +519,63 @@ func TestInjectJSONMatchesText(t *testing.T) {
 		t.Fatalf("empty 与 items 不一致: %+v", e)
 	}
 }
+
+// TestInjectJudgeRecordedAndGuarded 判官口径要落库、要被体检报出来、判官换尺子时不许直接比涨跌。
+//
+// 为什么单独一条（2026-12-07）：字面口径量的是逐字子串，卡摘要一改写就把"模型其实读到了"
+// 记成漏（同一块 43% vs 语义 71%）。两个数都进趋势，谁掉了都要能被抓到；而换判官
+// 等于换尺子 —— 直接报"跌了 X 条"是假警。
+func TestInjectJudgeRecordedAndGuarded(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const set = "bench/golden/en-facts-v2.jsonl"
+	// ① 落库带判官字段
+	if err := db.SaveInjectRecord(store.InjectRecord{
+		Set: set, Tier: "pro", N: 58, SessionN: 58, SessionHit: 44,
+		FactN: 58, FactHit: 25, JudgeN: 58, JudgeHit: 41,
+		JudgeCmd: "free-batch.py --model bailian/qwen3.8-flash", AvgBytes: 1092,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	warnCalls := 0
+	warn := func(f string, a ...any) { warnCalls++; fmt.Fprintf(&buf, "WARN "+f+"\n", a...) }
+	okf := func(f string, a ...any) { fmt.Fprintf(&buf, "OK "+f+"\n", a...) }
+	injectFreshCheck(&buf, warn, okf, db)
+	if !strings.Contains(buf.String(), "语义判官 41/58") {
+		t.Fatalf("体检应报语义判官：\n%s", buf.String())
+	}
+
+	// ② 同一把尺子、语义掉 3 条（> ±2 带宽）→ 必须报警
+	if err := db.SaveInjectRecord(store.InjectRecord{
+		Set: set, Tier: "pro", N: 58, SessionN: 58, SessionHit: 44,
+		FactN: 58, FactHit: 25, JudgeN: 58, JudgeHit: 38,
+		JudgeCmd: "free-batch.py --model bailian/qwen3.8-flash", AvgBytes: 1092,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	warnCalls = 0
+	injectFreshCheck(&buf, warn, okf, db)
+	if warnCalls == 0 || !strings.Contains(buf.String(), "语义判官比上次少 3 条") {
+		t.Fatalf("语义掉 3 条应报警：\n%s", buf.String())
+	}
+
+	// ③ 换了判官（尺子变了）→ 只提示不可比，不报跌
+	if err := db.SaveInjectRecord(store.InjectRecord{
+		Set: set, Tier: "pro", N: 58, SessionN: 58, SessionHit: 44,
+		FactN: 58, FactHit: 25, JudgeN: 58, JudgeHit: 20,
+		JudgeCmd: "free-batch.py --model aiping/Qwen3.5-Flash", AvgBytes: 1092,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	warnCalls = 0
+	injectFreshCheck(&buf, warn, okf, db)
+	if warnCalls != 0 || !strings.Contains(buf.String(), "判官换了") {
+		t.Fatalf("换判官不该报跌、应提示不可比：\n%s", buf.String())
+	}
+}
