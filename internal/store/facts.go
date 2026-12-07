@@ -120,6 +120,11 @@ type FactApplyStats struct {
 	Noop     int `json:"noop"`
 	Dropped  int `json:"dropped"`
 	Rejected int `json:"rejected"`
+	// Receipts 被判成"过程回执"而丢弃的条数（2026-12-07）。
+	// 与 Dropped 分开记：那不是模型没守模板，而是它把"已提交/本次范围"这类
+	// 几天后就过期的过程写成了事实 —— 提示词里明令禁止，但实测照样会发生，
+	// 所以必须在回写侧零模型拦一道（提示词拦不住的东西不能当已解决）。
+	Receipts int `json:"receipts"`
 }
 
 // ApplyFactChanges 按四种结局写一批事实变更（单事务、幂等友好）。

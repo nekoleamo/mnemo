@@ -387,6 +387,14 @@ func importFacts(db *store.DB, path, fromPath string, out io.Writer) (store.Fact
 				st.Dropped++
 				continue
 			}
+			// 过程回执（"已提交 / 本次范围 / 全绿"）不是事实：它们几天后就过期，
+			// 而事实层存的是"现在定成了什么"。提示词里明令禁止，实测照样产生
+			// （2026-12-07：20 个会话里大半是 subject「CLI 审查范围」这种）——
+			// 提示词拦不住的东西必须在回写侧零模型再拦一道。
+			if op != store.FactOpDelete && op != store.FactOpNoop && isProcessReceipt(fr.Subject, fr.Claim) {
+				st.Receipts++
+				continue
+			}
 			ch := store.FactChange{Project: project, Op: op, TargetID: fr.TargetID}
 			if op != store.FactOpDelete && op != store.FactOpNoop {
 				ch.Fact = store.Fact{
@@ -430,6 +438,9 @@ func importFacts(db *store.DB, path, fromPath string, out io.Writer) (store.Fact
 	}
 	if st.Dropped > 0 {
 		fmt.Fprintf(out, "丢弃 = 没守模板（op/claim/target_id 缺）或出处不属于本会话\n")
+	}
+	if st.Receipts > 0 {
+		fmt.Fprintf(out, "过程回执 %d 条已拦下（\"已提交/本次范围/全绿\" 这类几天后就过期的写法，不是事实）\n", st.Receipts)
 	}
 	return st, nil
 }
@@ -603,6 +614,30 @@ func sessionValidAt(db *store.DB, sid string) int64 {
 // 与老版 validFact 的差别：按结局分别校验 —— add 要 subject+claim，update 要 claim+target_id，
 // delete 要 target_id（claim 可空）。**四种结局都要求 event 属于本会话**：
 // 没出处的 update/delete 是"凭印象改库"，比没出处的新增危险得多（它会抹掉已有的东西）。
+// receiptTokens 过程回执的标记词：出现了就不是"当前状态"，是"这次干到哪了"。
+//
+// 为什么这类必须拦（2026-12-07 实测）：免费通道跑 20 个会话，模型抽出来的
+// subject 大半是「CLI 审查范围」「本轮改动」，claim 是"已提交/全绿/范围内"——
+// 格式全对、回写全过，但那条事实三天后就是假的，而事实层的判据是
+// "该召回的 recall 得到"（en-facts-v2 事实命中），过程回执只占召回名额不产证据。
+// 名单取窄：只放**明确的过程词**，宁可漏拦几条，也别把"已迁移到 X"这种真状态拦掉。
+var receiptTokens = []string{
+	"已提交", "已发布", "已合入", "已推送", "已修好", "已完成", "已实现", "已改完",
+	"本次", "本轮", "这次", "当前版本", "全绿", "测试通过", "构建通过", "全部通过",
+	"审查范围", "改动范围", "范围内", "待办", "下一步", "剩余工作",
+}
+
+// isProcessReceipt subject/claim 里出现过程回执标记词。
+func isProcessReceipt(subject, claim string) bool {
+	hay := subject + "\u0000" + claim
+	for _, t := range receiptTokens {
+		if strings.Contains(hay, t) {
+			return true
+		}
+	}
+	return false
+}
+
 func validChange(fr factRow, allowed map[int64]struct{}) (string, bool) {
 	sub := strings.TrimSpace(fr.Subject)
 	claim := strings.TrimSpace(fr.Claim)
