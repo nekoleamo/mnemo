@@ -25,6 +25,7 @@ func indexCmd() *cobra.Command {
 		dbPath  string
 		verbose bool
 		inline  int
+		reread  bool
 	)
 	c := &cobra.Command{
 		Use:   "index",
@@ -81,6 +82,17 @@ func indexCmd() *cobra.Command {
 			if st.Events > 0 && refreshDerived() {
 				refreshDerivedLayers(cmd, db)
 			}
+			// 重读头行：schema 加了派生列（如 v22 的 parent_id）之后，存量文件 offset==size
+			// 永远不会被重读，必须显式跑一次（2026-12-07 审查 high）。幂等、不碰事件与游标。
+			if reread {
+				start := time.Now()
+				hs, err := (sources.Adapter{Spec: spec, Root: root}).RefreshHeaders(db)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "重读头行：文件 %d，带父边 %d 条已回写（%s）\n",
+					hs.Files, hs.WithParent, time.Since(start).Round(time.Millisecond))
+			}
 			if verbose {
 				var ev, blobs, sess int
 				_ = db.R().QueryRow(`SELECT COUNT(*) FROM events`).Scan(&ev)
@@ -96,6 +108,7 @@ func indexCmd() *cobra.Command {
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "打印库内条数")
 	c.Flags().IntVar(&inline, "inline-max", store.InlineMax, "events.text 内联字节上限（进 FTS 的部分）")
+	c.Flags().BoolVar(&reread, "reread-headers", false, "重读已索引文件的头行，回写后来才加的派生列（如 v22 的 parent_id）；幂等")
 	return c
 }
 

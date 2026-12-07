@@ -432,3 +432,72 @@ func TestBenchBaselineUnattributed(t *testing.T) {
 		t.Fatalf("空版本行应标「不可归因」：\n%s", out)
 	}
 }
+
+// TestBenchBaselineWriteDocRefuses 文档表不许被"单集"或"空表"覆盖（2026-12-07 审查 medium）。
+//
+// 这条是当天真踩过的：拿一个没版本印记的 dev 二进制跑 `bench baseline --write-doc`，
+// 整张 8 套集的表被替换成 0 行，命令还打印"已写入"、exit 0 —— "数字口径的唯一出处"
+// 就这样被一条只读命令悄悄清空了。
+func TestBenchBaselineWriteDocRefuses(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", []store.BenchResult{
+		{Kind: "合计", N: 688, Hit1: 628, Hit3: 638, Hit8: 640},
+	}, 700, store.BenchProvenance{Version: version}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("bench/golden/notes-20.jsonl", "base", "", []store.BenchResult{
+		{Kind: "合计", N: 20, Hit1: 7, Hit3: 10, Hit8: 10},
+	}, 700, store.BenchProvenance{Version: version}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := db.Path()
+	db.Close()
+
+	const begin = "<!-- mnemo:baseline:begin（由 mnemo bench baseline --write-doc 生成，别手改）-->"
+	const end = "<!-- mnemo:baseline:end -->"
+	doc := filepath.Join(t.TempDir(), "baseline.md")
+	body := "# 基线\n\n" + begin + "\n\n> 旧表\n\n| 集 | n |\n|---|---|\n| needles-950 | 688 |\n\n" + end + "\n"
+	if err := os.WriteFile(doc, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// ① 带 --set：拒写，且文档一个字节都不变
+	if out, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--set", "bench/golden/notes-20.jsonl", "--write-doc", doc); err == nil {
+		t.Fatalf("单集写文档应报错，实际成功：\n%s", out)
+	}
+	if got, _ := os.ReadFile(doc); string(got) != body {
+		t.Fatalf("单集被写进去了：\n%s", got)
+	}
+
+	// ② 正常路径：全部在册集一起写
+	out, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--write-doc", doc)
+	if err != nil {
+		t.Fatalf("本版本有成绩时应写成功：%v\n%s", err, out)
+	}
+	first, _ := os.ReadFile(doc)
+	if !strings.Contains(string(first), "needles-950") || !strings.Contains(string(first), "notes-20") {
+		t.Fatalf("写出来的表应同时含两套集：\n%s", first)
+	}
+
+	// ③ 本版本一行成绩都没有（换了个二进制 = 换了版本）：拒写，文档保持上一版
+	old := filepath.Join(t.TempDir(), "mnemo-old.db")
+	odb, err := store.Open(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := odb.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", []store.BenchResult{
+		{Kind: "合计", N: 684, Hit1: 629, Hit3: 634, Hit8: 636},
+	}, 680, store.BenchProvenance{Version: "v0.0.1-old"}); err != nil {
+		t.Fatal(err)
+	}
+	odb.Close()
+	if out, err := runCLI(t, "bench", "baseline", "--db", old, "--write-doc", doc); err == nil {
+		t.Fatalf("本版本 0 行时应报错，实际成功：\n%s", out)
+	}
+	if got, _ := os.ReadFile(doc); string(got) != string(first) {
+		t.Fatalf("0 行时不该动文档：\n%s", got)
+	}
+}

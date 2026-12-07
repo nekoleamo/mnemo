@@ -231,6 +231,47 @@ func (a Adapter) indexFile(path string, sink Sink, cur FileCursor) (FileCursor, 
 	return fcs, fst, nil
 }
 
+// HeaderStats 一次"重读头行"的结果。
+type HeaderStats struct {
+	Files      int
+	WithParent int
+}
+
+// RefreshHeaders 重读已索引文件的第 0 行，把**后来才加上的派生列**补回去（目前是 parent_id）。
+//
+// 为什么必须是单独一步（2026-12-07 审查 high）：Index 只在 capture.Fresh（size/offset 变了）
+// 时调 readHeader，而 schema v22 加 parent_id 不重置游标 —— 已入库的老文件 offset==size，
+// 永远走不到 readHeader，于是"subagent 挂回父会话"在存量库上不成立（实测：pi 源 616 条会话
+// 只有 5 条有 parent_id，磁盘上 26 个带 parentSession 头的文件里 21 条对不上）。
+//
+// 只读头行、不碰事件、不写游标（offset 保持不变）：跑多少遍都安全，几百个文件是毫秒级。
+// 只回写"头里有父边"的文件：没父边的本来就不用改，而拿空头去 Upsert 会凭空造假会话。
+func (a Adapter) RefreshHeaders(sink Sink) (HeaderStats, error) {
+	files, err := a.ListFiles()
+	if err != nil {
+		return HeaderStats{}, err
+	}
+	var st HeaderStats
+	st.Files = len(files)
+	for _, path := range files {
+		id, row := a.readHeader(path)
+		if row.ParentID == "" {
+			continue
+		}
+		row.ID = id
+		row.SourceID = a.Spec.ID
+		row.Harness = a.Spec.Harness
+		if row.StartedAt == 0 {
+			row.StartedAt = store.NowMS()
+		}
+		if err := sink.UpsertSession(row); err != nil {
+			return st, err
+		}
+		st.WithParent++
+	}
+	return st, nil
+}
+
 // readHeader 从第 0 行取会话元信息（增量续读会错过它，所以每次只读一行）。
 func (a Adapter) readHeader(path string) (string, store.SessionRow) {
 	var row store.SessionRow

@@ -1256,8 +1256,9 @@ func benchBaselineCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// 每组 (集, 档位) 只留最新的"合计"行；顺带记下没好版本的那几组
-			type key struct{ set, tier string }
+			// 每组 (集, 档位, mode) 只留最新的"合计"行；顺带记下没好版本的那几组
+			// mode 也要入 key：不同 mode 的分母可以不同（同上，2026-12-07 审查 low）。
+			type key struct{ set, tier, mode string }
 			best := map[key]store.BenchResult{}
 			order := []key{}
 			for _, r := range all {
@@ -1267,7 +1268,7 @@ func benchBaselineCmd() *cobra.Command {
 				if setPath != "" && filepath.Base(r.Set) != filepath.Base(setPath) && r.Set != setPath {
 					continue
 				}
-				k := key{r.Set, r.Tier}
+				k := key{r.Set, r.Tier, r.Mode}
 				cur, ok := best[k]
 				if !ok {
 					order = append(order, k)
@@ -1283,6 +1284,16 @@ func benchBaselineCmd() *cobra.Command {
 					// 只写"还算数"的集：queries / queries-v2 已停用（2 字题面、真值不唯一），
 					// 放进"数字口径的唯一出处"只会让人拿它们的分母算比例。
 					rows = dropRetiredSets(rows)
+				}
+				if writeDoc != "" {
+					// 两条拒写（2026-12-07 审查 medium；当天真踩过）：文档表是**全部在册集**的口径，
+					// 单集或空表写进去，其它几套的数就从“唯一出处”里消失了，而命令还 exit 0。
+					if setPath != "" {
+						return fmt.Errorf("--write-doc 不接受 --set：文档表是全部在册评测集的口径，单集写进去会把其它几套从表里抹掉（只看单集用 --md --set）")
+					}
+					if len(rows) == 0 {
+						return fmt.Errorf("库里没有本版本（%s）的成绩行，拒绝覆盖文档表：先 `mnemo bench eval --save`（同版本二进制 + 快照），或改用 --md 只看不写", version)
+					}
 				}
 				block := baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"))
 				if writeDoc == "" {
@@ -1373,7 +1384,10 @@ type baselineMatrix struct {
 
 // baselineRows 取"本版本最新一条合计行"，按套集折叠成矩阵（顺序跟 set 名排序，文档 dif 才是人读得懂的）。
 func baselineRows(all []store.BenchResult, wantVersion, setFilter string) []baselineMatrix {
-	type key struct{ set, tier string }
+	// mode 也进去重 key（2026-12-07 审查 low）：`bench eval --mode orient --save` 与默认 mode
+	// 的分母可以不同（库内 multi-pages/pro 就有 n=20 与 n=14 两行），只按 (集,档位) 去重
+	// 会让它们互相顶掉。文档表只认默认 mode，其它 mode 进 others 备查。
+	type key struct{ set, tier, mode string }
 	best := map[key]store.BenchResult{}
 	for _, r := range all {
 		if r.Kind != "合计" || r.Version != wantVersion {
@@ -1382,7 +1396,7 @@ func baselineRows(all []store.BenchResult, wantVersion, setFilter string) []base
 		if setFilter != "" && filepath.Base(r.Set) != filepath.Base(setFilter) && r.Set != setFilter {
 			continue
 		}
-		k := key{r.Set, r.Tier}
+		k := key{r.Set, r.Tier, r.Mode}
 		if cur, ok := best[k]; !ok || r.CreatedAt > cur.CreatedAt {
 			best[k] = r
 		}
@@ -1397,6 +1411,10 @@ func baselineRows(all []store.BenchResult, wantVersion, setFilter string) []base
 			order = append(order, k.set)
 		}
 		rr := r
+		if k.mode != "" {
+			m.others = append(m.others, rr)
+			continue
+		}
 		switch k.tier {
 		case "base":
 			m.base = &rr

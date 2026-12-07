@@ -8,6 +8,10 @@ kind: jsonl
 root: ~/.pi/agent/sessions
 env: MNEMO_PI_ROOT
 suffix: .jsonl
+# subagent-artifacts 是 subagent 运行的中间转储（*_transcript.jsonl），不是会话：
+# 它没有会话头、turn_count=0，进了库就是一堆假会话（还占召回名额）。
+# 2026-12-07 审查：内置源一直没这一项，旧数据里已落进去 6~11 条。
+exclude: ["subagent-artifacts"]
 
 session:
   require: {type: session}

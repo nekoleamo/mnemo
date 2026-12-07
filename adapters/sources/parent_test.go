@@ -113,16 +113,86 @@ func TestExcludeDirs(t *testing.T) {
 	if !ok {
 		t.Fatal("缺 pi 源")
 	}
-	// pi 内置不带 exclude → 两个都收
-	if files, err := (Adapter{Spec: spec, Root: dir}).ListFiles(); err != nil || len(files) != 2 {
-		t.Fatalf("没有 exclude 时应收 2 个（拿到 %d，err=%v）", len(files), err)
+	// pi 内置带 exclude：subagent-artifacts 是 subagent 的中间转储（无会话头、turn_count=0），
+	// 收进来就是一堆假会话（2026-12-07 审查：以前内置源漏了这一项，库里落了 6~11 条）。
+	if files, err := (Adapter{Spec: spec, Root: dir}).ListFiles(); err != nil || len(files) != 1 {
+		t.Fatalf("内置 pi 应已排除 subagent-artifacts（应只收 1 个，拿到 %d，err=%v）", len(files), err)
 	}
-	spec.Exclude = []string{"subagent-artifacts"}
+	// 显式置空 exclude 时才两个都收（守“排除是声明的一部分，不是隐式行为”）
+	spec.Exclude = nil
 	files, err := (Adapter{Spec: spec, Root: dir}).ListFiles()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 1 || files[0] != keep {
-		t.Fatalf("exclude 后应只剩 1 个：%v", files)
+	if len(files) != 2 || files[0] == files[1] {
+		t.Fatalf("没有 exclude 时应收 2 个：%v", files)
+	}
+}
+
+// TestRefreshHeadersBackfillsParentID 存量文件补父边（2026-12-07 审查 high）。
+//
+// 场景就是真机：schema v22 之前入库的文件 offset==size，Index 永远走不到 readHeader，
+// 于是 parent_id 一直是空；只有显式重读头行才补得回来。这里先按"老库"把 parent_id 抹掉，
+// 再跑 RefreshHeaders，断言补回、且没有父边的文件不会凭空多出会话行。
+func TestRefreshHeadersBackfillsParentID(t *testing.T) {
+	dir := t.TempDir()
+	parentPath := filepath.Join(dir, "2026-12-05T02-09-43-496Z_01a00006-0000-7000-8000-000000000001.jsonl")
+	childPath := filepath.Join(dir, "e86e883d", "run-0", "session.jsonl")
+	for _, p := range []string{parentPath, childPath} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parentBody := `{"type":"session","version":3,"id":"01a00006-0000-7000-8000-000000000001","timestamp":"2026-12-05T02:09:43.000Z","cwd":"/repo/mnemo"}
+{"type":"message","message":{"role":"user","timestamp":"2026-12-05T02:09:44.000Z","content":"父会话"}}
+`
+	childBody := `{"type":"session","version":3,"id":"01a00009-0000-7000-8000-000000000002","timestamp":"2026-12-05T02:12:37.499Z","cwd":"/tmp/wf-run-3","parentSession":"` + parentPath + `"}
+{"type":"message","message":{"role":"user","timestamp":"2026-12-05T02:12:38.000Z","content":"子会话"}}
+`
+	if err := os.WriteFile(parentPath, []byte(parentBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(childPath, []byte(childBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, _ := indexSpec(t, "pi", dir)
+
+	// 模拟"v22 之前入库"：把父边抹掉，同时记录此刻会话数
+	if _, err := db.W().Exec(`UPDATE sessions SET parent_id=''`); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+
+	spec, ok := Get("pi")
+	if !ok {
+		t.Fatal("缺 pi 源")
+	}
+	hs, err := (Adapter{Spec: spec, Root: dir}).RefreshHeaders(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs.WithParent != 1 {
+		t.Fatalf("应重读出 1 条带父边的文件（拿到 %d）", hs.WithParent)
+	}
+	var parent string
+	if err := db.R().QueryRow(`SELECT parent_id FROM sessions WHERE id='01a00009-0000-7000-8000-000000000002'`).Scan(&parent); err != nil {
+		t.Fatal(err)
+	}
+	if parent != "01a00006-0000-7000-8000-000000000001" {
+		t.Fatalf("父边没补回来（拿到 %q）", parent)
+	}
+	var after int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("重读头行不该凭空造会话：%d → %d", before, after)
+	}
+	// 幂等：再跑一遍还是 1 条
+	if hs2, err := (Adapter{Spec: spec, Root: dir}).RefreshHeaders(db); err != nil || hs2.WithParent != 1 {
+		t.Fatalf("应幂等：%+v err=%v", hs2, err)
 	}
 }

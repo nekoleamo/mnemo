@@ -5,6 +5,26 @@
 
 ## 未发布
 
+**修掉 2026-12-07 审查的 5 条（1 high / 2 medium / 2 low）**
+
+- **high · schema 新列在存量库上补不上**：`Index` 只在文件变了（size/offset）时才读头行，
+  而 v22 加 `sessions.parent_id` 不重置游标 —— 已入库的老文件 offset==size，永远走不到
+  `readHeader`，于是"subagent 挂回父会话"在存量库上不成立（实测 pi 源 616 条会话只有 5 条有父边）。
+  修法：新增 `mnemo index --source <源> --reread-headers`（只读头行、不碰事件与游标，幂等；
+  只回写"头里真有父边"的文件，避免造出空会话）。**升级到 v22 的库请跑一次**：
+  本机实跑结果是 pi 26 条、wf 273 条。
+- **medium · `bench baseline --write-doc` 会把文档表写空/写成一行还 exit 0**：现在带 `--set` 直接拒写，
+  本版本 0 行成绩也拒写（提示先 `bench eval --save` 或改用 `--md` 只看）。当天真踩过：
+  一个没版本印记的 dev 二进制把 8 套集的表换成了空表。
+- **medium · 内置 pi 源没排除 `subagent-artifacts`**：那是 subagent 的中间转储（无会话头、
+  turn_count=0），收进来就是假会话（库里已有 11 条 `project=subagent-artifacts`）。
+  `pi.yaml` 补 `exclude: ["subagent-artifacts"]`，游标里 6 条已在本次 `index` 中清掉；
+  **库内那 11 条旧行没动**（删会话是 forget 的事，不是这次改动的副产物）。
+- **low · `bench baseline` 去重 key 少了 mode**：`--mode orient --save` 与默认 mode 会互相顶掉
+  （库内 multi-pages/pro 就有 n=20 与 n=14 两行）。现在 mode 一并进 key，且文档表只认默认 mode。
+- **low · `bench/golden/eval-sets.txt` 注释与现状相反**（仍写"基线 0/0/0、检索不沿父子边扩"）：
+  改成 0/3/5 · R@8 0.43（家族通道默认开，`MNEMO_FAMILY_EXPAND=0` 可回滚）。
+
 **周回归闭环（E）：零命中 → 三档待办草稿**
 
 - `feedback gaps --draft N`：按 `--replay` 的**带时间截断重放**把 top N 零命中归成
