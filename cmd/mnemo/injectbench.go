@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/nekoleamo/mnemo/internal/modelcfg"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -24,7 +29,12 @@ import (
 //   - 事实命中率：注入文本里是否出现了期望的"关键事实"（评测集可选 `expect_facts`）
 //   - 字节/条目：预算利用率（800 B 里用了多少、几条）
 //
-// 可选 `--judge`：把注入块交给 scores/judge 口径的评委（默认不做，见 docs）。
+// 可选 `--judge-cmd`：把"这句意思在不在块里"交给一个外部批处理当判官（两段式，与 llm_cmd 同形状）。
+//
+// 为什么需要它（2026-12-07 实测）：`fact_hit` 是**逐字子串**判定，而卡摘要是改写句 ——
+// 同一份注入块，字面命中 25/58（43%）、语义等价判官 37/58（64%）。字面口径会把
+// "模型其实读到了"记成漏；判官口径才是这条通道真实的价值（判官自己对 25 条字面命中
+// 全判 YES，没有假阴性）。两个数**同时报**，不互相替代。
 func benchInjectCmd() *cobra.Command {
 	var (
 		dbPath, setPath, outPath string
@@ -33,6 +43,7 @@ func benchInjectCmd() *cobra.Command {
 		asJSON, save             bool
 		showFail, repeat         int
 		exclFile                 string
+		judgeCmd                 string
 		allowLive                bool
 	)
 	c := &cobra.Command{
@@ -73,19 +84,9 @@ func benchInjectCmd() *cobra.Command {
 			excl := evalExcludes(exclFile)
 			out := cmd.OutOrStdout()
 
-			type row struct {
-				Q        string   `json:"q"`
-				Expect   string   `json:"expect_session,omitempty"`
-				Facts    []string `json:"expect_facts,omitempty"`
-				Got      string   `json:"got"`
-				Bytes    int      `json:"bytes"`
-				Items    int      `json:"items"`
-				HitSess  bool     `json:"hit_session"`
-				HitFacts int      `json:"hit_facts"`
-			}
 			// runStats 一次完整测量（跑完整个评测集）的原始计数。
 			type runStats struct {
-				rows     []row
+				rows     []injectRow
 				fails    []string
 				nSess    int
 				hitSess  int
@@ -104,7 +105,7 @@ func benchInjectCmd() *cobra.Command {
 					if err != nil {
 						return st, err
 					}
-					r := row{Q: nd.Q, Expect: nd.Expect, Facts: nd.Facts, Got: got, Bytes: len(got)}
+					r := injectRow{Q: nd.Q, Expect: nd.Expect, Facts: nd.Facts, Got: got, Bytes: len(got)}
 					r.Items = countInjectedItems(got)
 					if nd.Expect != "" {
 						r.HitSess = strings.Contains(got, shortID(nd.Expect))
@@ -189,6 +190,14 @@ func benchInjectCmd() *cobra.Command {
 				}
 				return fmt.Sprintf("%d/%d（%.0f%%）", a, b, float64(a)/float64(b)*100)
 			}
+			// 语义判官（可选）：字面口径会把改写措辞记成漏，这两个数要一起看。
+			var judgeYes, judgeN, judgeSkipped int
+			if strings.TrimSpace(judgeCmd) != "" {
+				judgeYes, judgeN, judgeSkipped, err = judgeInjectRows(rows, judgeCmd)
+				if err != nil {
+					return err
+				}
+			}
 			summary := map[string]any{
 				"n":            len(rows),
 				"runs":         nRuns,
@@ -199,14 +208,24 @@ func benchInjectCmd() *cobra.Command {
 				"budget":       budget,
 				"empty_blocks": len(fails),
 			}
+			if judgeN > 0 {
+				summary["fact_hit_judged"] = pct(judgeYes, judgeN)
+			}
 			if asJSON {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
 				return enc.Encode(map[string]any{"summary": summary, "rows": rows})
 			}
 			fmt.Fprintf(out, "注入基线：%d 条查询（预算 %d B）\n", len(rows), budget)
-			fmt.Fprintf(out, "  会话命中 %s · 事实命中 %s · 平均 %d B / %.1f 条 · 空块或漏命中 %d 条\n",
+			fmt.Fprintf(out, "  会话命中 %s · 事实命中（字面）%s · 平均 %d B / %.1f 条 · 空块或漏命中 %d 条\n",
 				summary["session_hit"], summary["fact_hit"], summary["avg_bytes"], float64(totalItems)/float64(len(rows)), len(fails))
+			if judgeN > 0 {
+				fmt.Fprintf(out, "  事实命中（语义判官）%s —— 字面口径会把改写措辞记成漏，两个数一起看\n",
+					summary["fact_hit_judged"])
+				if judgeSkipped > 0 {
+					fmt.Fprintf(out, "  （判官有 %d 条没回，未计入分母）\n", judgeSkipped)
+				}
+			}
 			if nRuns > 1 {
 				fmt.Fprintf(out, "  （%d 次取中位；会话命中极差 ±%d 条 —— 这个带宽内的变化不是信号）\n", nRuns, spread)
 			}
@@ -264,6 +283,8 @@ func benchInjectCmd() *cobra.Command {
 	f.StringVar(&exclFile, "exclude-sessions", "bench/golden/exclude-sessions.txt",
 		"要排除的出题会话（一行一个 id；与 bench eval 同一份。空串 = 不排除）")
 	f.StringVar(&outPath, "out", "", "把逐条结果写成 JSON")
+	f.StringVar(&judgeCmd, "judge-cmd", "",
+		"语义等价判官：一条能吃 {in}（每行 {i,payload}）并写出 {out}（每行 {i,out:YES|NO}）的批处理命令；跑过才报「事实命中（语义判官）」")
 	f.BoolVar(&asJSON, "json", false, "JSON 输出")
 	f.BoolVar(&allowLive, "allow-live", false, "允许在活库上量（默认拦：活库的页/卡重建与当前会话会让注入命中抖 ±2）")
 	return c
@@ -304,4 +325,121 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+// injectRow 注入基线的一条明细（`--json` 的 rows[]，判官也吃这个形状）。
+type injectRow struct {
+	Q        string   `json:"q"`
+	Expect   string   `json:"expect_session,omitempty"`
+	Facts    []string `json:"expect_facts,omitempty"`
+	Got      string   `json:"got"`
+	Bytes    int      `json:"bytes"`
+	Items    int      `json:"items"`
+	HitSess  bool     `json:"hit_session"`
+	HitFacts int      `json:"hit_facts"`
+}
+
+// judgePrompt 判官看到的问法（固定模板，别让调用方自己编：不固定的提问等于每次换一把尺）。
+//
+// 判的是"意思在不在"，不是"字面像不像"：同义/换措辞都算有，只有相反或无关才算没有。
+const judgePrompt = `待查句：%s
+
+记忆块：
+%s
+
+问：上面这段记忆里，有没有表达「待查句」意思的内容（同义、换措辞都算有；相反或无关算没有）？
+只回一个词：YES 或 NO。`
+
+// judgeInjectRows 把注入块交给外部批处理判断"那条事实的意思在不在"。
+//
+// 两段式与 llm_cmd 同形状（{in}/{out} 占位，一条命令吃一整批）：判官可以是免费通道脚本，
+// 也可以是更强的模型，仓库不绑死实现。判官命令失败就**报错**而不是静默记 0 —— 静默 0 会把
+// "判官没跑"写成"语义命中率为 0"，那比不报还坏（2026-12-07 的教训）。
+func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, err error) {
+	if len(rows) == 0 {
+		return 0, 0, 0, nil
+	}
+	dir, err := os.MkdirTemp("", "mnemo-judge-")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer os.RemoveAll(dir)
+	inPath := filepath.Join(dir, "in.jsonl")
+	outPath := filepath.Join(dir, "out.jsonl")
+	f, err := os.Create(inPath)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	w := bufio.NewWriter(f)
+	for i, r := range rows {
+		if len(r.Facts) == 0 {
+			continue // 这条集没有 expect_facts：判官无事可做
+		}
+		payload := fmt.Sprintf(judgePrompt, r.Facts[0], clipRunes(r.Got, 1400))
+		line, _ := json.Marshal(map[string]any{"i": i, "payload": payload})
+		w.Write(line)
+		w.WriteByte('\n')
+	}
+	if err := w.Flush(); err != nil {
+		f.Close()
+		return 0, 0, 0, err
+	}
+	f.Close()
+
+	bin, args := modelcfg.Run(cmdTemplate, inPath, outPath)
+	if bin == "" {
+		return 0, 0, 0, fmt.Errorf("--judge-cmd 解析为空")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = os.Environ()
+	log, runErr := cmd.CombinedOutput()
+	// 批处理有"部分条目 429/超时"是常态：只要它写出了结果文件就继续，
+	// 没回的那些不计入分母（把"判官没答"记成 NO 会把语义命中率往下拽成假数）。
+	of, err := os.Open(outPath)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("判官没写出结果（命令 %v，输出尾：%s）", runErr, lastLine(string(log)))
+	}
+	defer of.Close()
+	sc := bufio.NewScanner(of)
+	sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
+	verdict := map[int]bool{}
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var row struct {
+			I   *int   `json:"i"`
+			Out string `json:"out"`
+			OK  *bool  `json:"ok"`
+		}
+		if json.Unmarshal([]byte(line), &row) != nil || row.I == nil {
+			continue
+		}
+		if row.OK != nil && !*row.OK {
+			continue
+		}
+		up := strings.ToUpper(strings.TrimSpace(row.Out))
+		verdict[*row.I] = strings.HasPrefix(up, "YES")
+	}
+	if err := sc.Err(); err != nil {
+		return 0, 0, 0, err
+	}
+	for i, r := range rows {
+		if len(r.Facts) == 0 {
+			continue
+		}
+		v, ok := verdict[i]
+		if !ok {
+			failed++
+			continue // 判官漏回这条：不计入分母（宁可少一条，也不把它算成 NO）
+		}
+		n++
+		if v {
+			yes++
+		}
+	}
+	return yes, n, failed, nil
 }
