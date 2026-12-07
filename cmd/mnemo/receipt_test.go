@@ -19,8 +19,8 @@ func TestIsProcessReceipt(t *testing.T) {
 		// 真状态不该被拦
 		{"沙箱策略", "沙箱执行一律走 tools/sandbox.sh，不直跑宿主", false},
 		{"成本口径", "成本按所选模型的窗口 ×80% 算压缩线", false},
-		{"已迁移到", "记忆层从 legacycli 迁到 mnemo", false},
-		{"主模型", "走 api-relay，provider 必须显式 thinkingFormat: deepseek", false},
+		{"已迁移到", "记忆层从旧实现迁到当前实现", false},
+		{"主模型", "上游走自建通道，provider 必须显式 thinkingFormat", false},
 	}
 	for _, c := range cases {
 		if got := isProcessReceipt(c.subject, c.claim); got != c.want {
