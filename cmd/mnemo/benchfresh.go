@@ -292,12 +292,11 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 				countPct(prev.JudgeHit, prev.JudgeN), countPct(last.JudgeHit, last.JudgeN))
 			continue
 		}
-		// 语义口径也守着（2026-12-07）：字面口径会被摘要改写"稳"住，语义掉了才是真掉了。
-		if prev.JudgeN > 0 && last.JudgeN > 0 && prev.JudgeHit-last.JudgeHit > noise {
-			warn("%s —— 语义判官比上次少 %d 条（上次 %s）", line, prev.JudgeHit-last.JudgeHit,
-				countPct(prev.JudgeHit, prev.JudgeN))
-			continue
-		}
+		// 判官只报数值、不报涨跌（2026-12-08 拍板，取代 12-07 的"语义掉了就报警"）。
+		// 理由：同一份快照、同一份代码、同一把尺子连跑 4 次拿到 39/40/41/43
+		// （docs/方法-评测与调参.md §二·9），±2 ~ ±3 的带宽盖不住 4 条抖动，
+		// 于是"比上次少 3 条"几乎每次都会出现，而它不是回归。判官数照旧显示在行里；
+		// 换判官 / 判官分母变了各走上面的独立分支（那是换尺子，不是涨跌）。
 		if prev.FactN > 0 && last.FactN > 0 && prev.FactHit-last.FactHit > noise {
 			delta := float64(last.FactHit)/float64(last.FactN)*100 - float64(prev.FactHit)/float64(prev.FactN)*100
 			warn("%s —— 事实命中比上次低 %.0f 个百分点（%d 条；上次 %s）", line, -delta,
