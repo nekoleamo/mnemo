@@ -97,6 +97,19 @@ func envFloat(key string, def float64) float64 {
 	return def
 }
 
+// envStr 读字符串型旋钮（注册表 kind=string 的那几个）。
+//
+// 与 envFloat/envInt 分开：它们会先查库内权重（`mnemo config weights set`），
+// 而逗号分隔的来源清单不是可校准的数，只有环境变量这一个入口。
+// 用 LookupEnv 而不是 Getenv：字符串型旋钮需要一个明确的"关" —— 显式设成空串表示
+// 一条都不挡（A/B 排除策略时要用），未设置才取默认值。
+func envStr(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return strings.TrimSpace(v)
+	}
+	return def
+}
+
 func envInt(key string, def int) int {
 	if v := os.Getenv(key); v != "" {
 		n, err := strconv.Atoi(v)

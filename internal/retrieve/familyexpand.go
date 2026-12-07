@@ -1,5 +1,7 @@
 package retrieve
 
+import "strings"
+
 // 「家族通道」（**默认开**，`MNEMO_FAMILY_EXPAND=0` 可完全回滚）：命中一个会话时，把与它同族（父 / 子 / 兄弟，各一跳）的会话
 // 整块提到头部。
 //
@@ -40,6 +42,48 @@ type candRow struct {
 
 func familyExpandOn() bool {
 	return envInt("MNEMO_FAMILY_EXPAND", 1) != 0
+}
+
+// familySkipSources 家族通道要挡在外面的来源里的**派活子会话**（默认 pi，逗号分隔）。
+//
+// 为什么（2026-12-08 实测，见 docs/实测与基线.md 多跳集一节）：pi 的派活子会话
+// （wf 调 subagent 做「兜底裁决」那一类）与父会话长得很像 —— 标题几乎逐字重复、
+// 又都在同一次任务里 —— 于是它们互相凑够 MIN_IN、整块提到第 3 名起，把真值挤出去。
+// 把 pi 挡在家族外（不当种子、也不当补位）之后，同一份快照上 wf-multihop
+// R@8 0.08 → 0.28、hit@8 1 → 5；关掉整条通道只有 0.10 —— 所以不是通道多余，
+// 是「同一任务里的另一把尺」不该被当成同一份证据。
+func familySkipSources() map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, s := range strings.Split(envStr("MNEMO_FAMILY_SKIP_SOURCES", "pi"), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out[s] = struct{}{}
+		}
+	}
+	return out
+}
+
+// dropSkipSources 把来源在 skip 里的会话从 ids 里剔掉（skip 为空时原样返回）。
+func (r *Recaller) dropSkipSources(ids []string, skip map[string]struct{}) []string {
+	if len(skip) == 0 || len(ids) == 0 {
+		return ids
+	}
+	org, err := r.db.SessionOrigins(ids)
+	if err != nil {
+		return nil // 读不到来源就当"一条都不可用"：宁可这条通道不开火，也别把另一把尺当成证据
+	}
+	// 只挡**派活子会话**（有父边的那一层）：同样是 pi 的顶层会话不算，顶层会话自己带着
+	// 一族子代理时，"整族提前"仍然成立。实测（2026-12-08，活库快照）：挡掉 pi 的
+	// 派活子会话，wf-multihop R@8 0.08→0.28、hit@8 1→5；代价是 multi-pages hit@1 8→7
+	// （那套集的收益本来就来自 pi 族的整块提升，只有 1 条）。
+	out := ids[:0]
+	for _, id := range ids {
+		o := org[id]
+		if _, bad := skip[o.Source]; bad && o.Parent != "" {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
 }
 
 // familyExpandRows 把候选里的家族整块提到头部，返回（新行、家族会员的分数）。
@@ -83,9 +127,42 @@ func (r *Recaller) familyExpandRows(rows []candRow, st *Stats) ([]candRow, map[s
 	if len(seedIDs) == 0 {
 		return rows, nil
 	}
+	skip := familySkipSources()
+	seedIDs = r.dropSkipSources(seedIDs, skip)
+	if len(seedIDs) == 0 {
+		return rows, nil
+	}
 	fam, err := r.db.SessionFamilyOf(seedIDs)
 	if err != nil || len(fam) == 0 {
 		return rows, nil
+	}
+	// 族员同样过滤：一个 wf 家族的族员里可能夹着 pi 派活子会话（它们挂在同一个父会话下）
+	if len(skip) > 0 {
+		var memberIDs []string
+		for _, ms := range fam {
+			memberIDs = append(memberIDs, ms...)
+		}
+		kept := r.dropSkipSources(memberIDs, skip)
+		ok := make(map[string]struct{}, len(kept))
+		for _, id := range kept {
+			ok[id] = struct{}{}
+		}
+		for seed, ms := range fam {
+			fresh := ms[:0]
+			for _, id := range ms {
+				if _, good := ok[id]; good {
+					fresh = append(fresh, id)
+				}
+			}
+			if len(fresh) == 0 {
+				delete(fam, seed)
+				continue
+			}
+			fam[seed] = fresh
+		}
+		if len(fam) == 0 {
+			return rows, nil
+		}
 	}
 	rank := make(map[string]int, len(rows))
 	for i, rr := range rows {

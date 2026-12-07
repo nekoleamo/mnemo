@@ -311,7 +311,7 @@ var unownedPrefixes = []struct{ Prefix, Why string }{
 	{"MNEMO_NOTE_CONFLICT", "笔记矛盾标记（写法与 above 不同：0 = 不过滤）"},
 
 	{"MNEMO_CARD_", "会话卡通道：卡片由 card build 产出，没有独立能力 key（默认关）"},
-	{"MNEMO_FAMILY_EXPAND", "家族通道（父子边补头部，**默认开**）：`MNEMO_FAMILY_EXPAND=0` 就是关，但它不是一条 tier 能力 —— 零模型、不花模型配额，与 `MNEMO_CARD_` 同类；另外两个（_SEEDS/_MAX）是它的阈值，置 0 的语义是“一条也不补”而不是“关能力”"},
+	{"MNEMO_FAMILY_", "家族通道（父子边补头部，**默认开**）：`MNEMO_FAMILY_EXPAND=0` 就是关，但它不是一条 tier 能力 —— 零模型、不花模型配额，与 `MNEMO_CARD_` 同类；前缀下其余的是它的阈值与来源白名单（_SEEDS/_MAX/_KEEP/_MIN_IN/_SKIP_SOURCES），置 0 的语义是“这条通道一条也不补”而不是“关掉某条能力”"},
 	{"MNEMO_PRIOR_CARD", "会话卡的召回权重（同上：没有独立能力 key，默认 0）"},
 	{"MNEMO_NOTE_STATE_TAG", "渲染层开关：给 provisional 笔记加 `(待核)` 前缀。它不改排序/命中，只改「模型看到什么」——置 0 不是关一条能力，是「不加这个提示」"},
 	{"MNEMO_EMBED_", "embedding 目标（地址/模型/key）：这是配置项，开关是 MNEMO_VECTOR / MNEMO_DOC_VECTOR"},

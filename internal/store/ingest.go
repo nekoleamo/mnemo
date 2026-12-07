@@ -507,3 +507,41 @@ func (d *DB) SessionFamilyOf(ids []string) (map[string][]string, error) {
 	}
 	return out, nil
 }
+
+// SessionOrigin 会话的「来源 + 有没有父边」：家族通道判断能不能把它当族员。
+//
+// 为什么需要（2026-12-08）：pi 的**派活子会话**（有父边的兜底裁决 / subagent 会话）是
+// 「同一轮任务的另一把尺」，不是同一份证据 —— 整块提到头部只会把真值挤出去
+// （wf-multihop 活库快照实测 R@8 0.08 → 0.28）。但同样来自 pi 的**顶层会话**不能一起挡：
+// multi-pages 那套集的族员提升正是靠它们（挡住会让 hit@1 掉 1）。
+type SessionOrigin struct {
+	Source string
+	Parent string // 空串 = 没有父边（不是派活子会话）
+}
+
+// SessionOrigins 批量取会话的来源与父边（不存在的会话不会出现在结果里）。
+func (d *DB) SessionOrigins(ids []string) (map[string]SessionOrigin, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := d.r[0].Query(`SELECT id, source_id, COALESCE(parent_id,'') FROM sessions WHERE id IN (`+ph+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]SessionOrigin, len(ids))
+	for rows.Next() {
+		var id string
+		var o SessionOrigin
+		if err := rows.Scan(&id, &o.Source, &o.Parent); err != nil {
+			return nil, err
+		}
+		out[id] = o
+	}
+	return out, rows.Err()
+}
