@@ -8,8 +8,12 @@ xling-69
 notes-20
 en-80
 en-holdout
-# multi-pages：多证据集（真值分布在 2~8 个会话，`expect_sessions`）。它的重点指标是
+# multi-pages：多证据集（真值分布在 5~8 个会话，`expect_sessions`）。重点指标是
 # **R@8（证据覆盖率）** —— schema v16 起 `bench_results.r8` 会落库，趋势页与 doctor 都能看见。
+# 2026-12-08 重造：旧 14 题的真值前提（"当年那张页的成员"）随页重聚类失效，改为先 page build
+# 再用 `bench needles --multi` 从同一份快照生成 → 12 题、真值 5~8、verify 0 问题；
+# 新地板 base 6/10/11 · R@8 0.71、pro 7/10/11 · R@8 0.63。旧集见 multi-pages.jsonl.bak-20261208。
+# 注意：cluster 页在召回里被硬性跳过，所以它量的是词法/向量排序，不是页通道。
 multi-pages
 
 # wf-multihop：真值跨 parent/child 会话（一次 wf.dev-review 的父会话 + 各路审查子会话）。
