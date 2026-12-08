@@ -635,7 +635,16 @@ def selftest():
 
     为什么必须自检：白名单漏 `.jsonl` 那个 bug 的表现是**全绿**，肉眼永远看不出来；
     只测"干净的不报"等于没测。所以每条规则都配一条"造脏 → 必报"。
+
+    自检对 cwd 有隐式依赖（repo_owner / module_slug 要读 go.mod 与 git remote）：从仓库外
+    `python3 <repo>/scripts/precheck-public.py --selftest` 跑会假报 4 项失败（2026-12-09 审查）。
+    所以进来先切到仓库根（由 __file__ 上溯两级），切不过去就明确说出来而不是继续假绿/假红。
     """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        os.chdir(root)
+    except OSError as e:
+        print(f"⚠ 切不到仓库根 {root}（{e}）：module owner / 家目录那几条会假报失败", file=sys.stderr)
     bad = []
 
     def want(name, cond):
