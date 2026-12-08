@@ -32,7 +32,10 @@ func benchAutoCmd() *cobra.Command {
 同一套集过一周就不再是同一批数（docs/实测与基线.md §0 纪律①）。
 
   mnemo bench auto --db ./mnemo.db --files a.jsonl,b.jsonl
-  mnemo bench auto --db ./mnemo.db --set bench/golden/needles-950.jsonl`,
+  mnemo bench auto --db ./mnemo.db --set bench/golden/needles-950.jsonl
+
+--quiet：只保留每集合计行 + ⚠/跳过/口径类警告（后台日志要能回答"这组数可不可信"），
+其余明细丢掉；不加 --quiet 原样输出子命令的逐集结果。`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var files []string
@@ -97,14 +100,15 @@ func benchAutoCmd() *cobra.Command {
 	f.StringVar(&dbPath, "db", defaultDB(), "活库路径（快照从它冻结）")
 	f.StringVar(&filesCSV, "files", "", "逗号分隔的评测集（maintain 传过期的那几套）")
 	f.StringVar(&setPath, "set", "", "单套评测集（界面「跑一次」用）")
-	f.BoolVar(&quiet, "quiet", false, "只打汇总（不动子 eval 的逐集输出）")
+	f.BoolVar(&quiet, "quiet", false, "只保留每集合计行 + ⚠/跳过/口径类警告，其余明细丢掉（非 quiet 原样输出）")
 	return c
 }
 
 // autoBenchReport 把子命令输出整理成要打的文本。
 //
-// quiet（maintain 用）只留"每集合计行"与失败行：日志要能回答"这套跑出来多少"，
-// 但不需要每套集的分类明细。非 quiet 原样输出。
+// quiet（maintain 用）只保留六类行：每集「合计」、失败、⚠ 开头（机器负载 / 重排被拦、
+// 降级）、「跳过」、「未计入分母」、「不可归因」—— 前两类回答"跑出多少"，后四类回答
+// "这组数可不可信"，后台日志两样都要有。其余明细（分类表、漏召归因）丢掉；非 quiet 原样输出。
 func autoBenchReport(buf string, quiet bool) string {
 	if !quiet {
 		return buf

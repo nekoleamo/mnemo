@@ -234,6 +234,14 @@ def load_private_words():
     return words
 
 
+def first_hit_line(rx, text):
+    """第一次命中私有词的行号（1 起）；只给行号，不回显命中词。"""
+    for i, ln in enumerate(text.splitlines(), 1):
+        if rx.search(ln):
+            return i
+    return 1
+
+
 def private_word_rx(words):
     """私有词 → 一个不区分大小写的正则（词内 -/_/. 变体自然覆盖）。"""
     if not words:
@@ -314,9 +322,13 @@ def check_personal(files, rep):
         for f in files:
             if f in SELF_SKIP or not scannable(f):
                 continue
-            n = len(rx.findall(read_text(f)))
+            t = read_text(f)
+            n = len(rx.findall(t))
             if n:
-                hits.append(f"{f}（×{n}）")
+                # 带**首个命中行号**：只报"哪个文件"时，复查得把整个文件再搜一遍
+                # （2026-12-08：docs/实测与基线.md 命中一次就挡住了整条发布）。
+                # 只给行号，**不回显命中词**。
+                hits.append(f"{f}:{first_hit_line(rx, t)}（×{n}）")
         rep.add("3d. 本机私有词", BAD if hits else OK,
                 f"词表 {len(words)} 个词，命中：" + "、".join(hits[:6]) if hits
                 else f"本机私有词表（{len(words)} 个词）：0 命中")
