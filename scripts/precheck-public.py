@@ -234,7 +234,11 @@ def load_private_words():
     return words
 
 
-def hit_lines(rx, text, limit=5):
+# HIT_LINES_MAX 3d 明细里最多报几个命中行号（超出用 … 收尾）。
+HIT_LINES_MAX = 5
+
+
+def hit_lines(rx, text, limit=HIT_LINES_MAX):
     """命中私有词的行号（1 起，最多 limit 个）；只给行号，不回显命中词。
 
     为什么给全部（而不是只给第一处）：一个文件命中两次时，修掉第一处后仍会红，
@@ -247,6 +251,18 @@ def hit_lines(rx, text, limit=5):
             if len(out) >= limit:
                 break
     return out
+
+
+def hit_where(rx, text):
+    """明细里的「行号」段：`2,7` / `1,2,3,4,5…`。
+
+    行号是**命中行数**（一行里出现两次只算一行）；「×N」是**出现次数**，两者互不推断。
+    只有"命中行数 > 报出的行数"才加 … —— 恰好报满不加，否则会暗示还有下一处，复查白搜
+    （2026-12-08 审查）。上限与截断判断共用 HIT_LINES_MAX，不会两处漂移。
+    """
+    allLines = hit_lines(rx, text, limit=1 << 30)
+    shown = allLines[:HIT_LINES_MAX]
+    return ",".join(str(x) for x in shown) + ("…" if len(allLines) > len(shown) else "")
 
 
 def private_word_rx(words):
@@ -335,9 +351,8 @@ def check_personal(files, rep):
                 # 带**命中行号**（最多 5 个，超出加 …）：只报"哪个文件"时，复查得把整个
                 # 文件再搜一遍（2026-12-08：docs/实测与基线.md 命中一次就挡住整条发布）。
                 # 只给行号，**不回显命中词**。
-                lns = hit_lines(rx, t)
-                where = ",".join(str(x) for x in lns) + ("…" if len(lns) >= 5 else "")
-                hits.append(f"{f}:{where}（×{n}）")
+                # ×N 是**出现次数**，前面是**命中行号**（一行出现两次只算一行）。
+                hits.append(f"{f}:{hit_where(rx, t)}（×{n}）")
         rep.add("3d. 本机私有词", BAD if hits else OK,
                 f"词表 {len(words)} 个词，命中：" + "、".join(hits[:6]) if hits
                 else f"本机私有词表（{len(words)} 个词）：0 命中")
@@ -579,11 +594,18 @@ def selftest():
     }
     want("私有词表能报（词只在外部词表，不在源码）",
          bool(private_word_rx(["testsecretprod"]).search("x testsecretprod y")))
+    _rx = private_word_rx(["testsecretprod"])
     want("命中行号要报全部（不只第一处）",
-         hit_lines(private_word_rx(["testsecretprod"]),
-                   "x\ntestsecretprod y\nz testsecretprod") == [2, 3])
-    want("命中行号超过 5 处时截断", len(hit_lines(private_word_rx(["testsecretprod"]),
-                                             "\n".join(["testsecretprod"] * 9))) == 5)
+         hit_lines(_rx, "x\ntestsecretprod y\nz testsecretprod") == [2, 3])
+    want("命中行号超过上限时截断", len(hit_lines(_rx, "\n".join(["testsecretprod"] * 9))) == HIT_LINES_MAX)
+    # 恰好报满且没有更多命中 → 不加 …（否则暗示还有第 6 处，复查白搜）
+    want("恰好满额不打省略号",
+         hit_where(_rx, "\n".join(["testsecretprod"] * HIT_LINES_MAX))
+         == ",".join(str(i) for i in range(1, HIT_LINES_MAX + 1)))
+    want("超出上限才打省略号",
+         hit_where(_rx, "\n".join(["testsecretprod"] * 9)).endswith("…"))
+    want("同一行出现两次只算一个行号、也不打省略号",
+         hit_where(_rx, "testsecretprod testsecretprod") == "1")
     want("私有词表为空时正则不误报", private_word_rx([]) is None)
     for name, (text, fn) in dirty.items():
         want(f"{name}：造脏能报", fn(text))

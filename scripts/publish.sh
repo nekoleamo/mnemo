@@ -110,6 +110,17 @@ else
   echo "  没有 gh：到托管平台手动建 release ${tag}，上传 ${dist}/*.tar.gz 与 SHA256SUMS"
 fi
 
+# 发布后必须重钉（2026-12-08 审查）：地板身份是「版本 + commit」，新构建与旧成绩全部失配 ——
+# doctor 会报"本版本没有成绩、表暂时无法核对"，`--md` 空表、`--write-doc` 拒写。
+cat <<'NOTE'
+
+⚠ 发布后必须重钉（新 tag / 新构建 = 地板身份已变，旧成绩全部失配）：
+  mnemo bench auto --db <活库> --files <8 套>        # 冻结快照 → 快照上跑 → 搬回
+  mnemo bench baseline --write-doc docs/实测与基线.md
+否则 doctor 报「本版本没有成绩、表暂时无法核对」，--md 是空表、--write-doc 拒写。
+（纪律见 docs/实测与基线.md 顶部第 4 条。）
+NOTE
+
 if [ "$yes" = 0 ]; then
   echo
   echo "（干跑结束。确认无误后加 --yes 再执行一次。）"
