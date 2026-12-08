@@ -14,11 +14,11 @@ mnemo 把**你自己的** agent 会话记录索引成一个本地 SQLite 文件�
 
 ## 报告漏洞
 
-**主渠道：开一个不含细节的 issue**（就说"有个安全问题想私下报告"，不要写复现步骤），
-我会回你一条能私下继续的通道，细节在那里说。
+首选 GitHub 的 **Private vulnerability reporting**（Security 标签页 → **Report a vulnerability**）：
+它开的是私密会话，复现步骤、影响面和时间线都在里面谈（开关已在仓库设置里打开）。
 
-如果 Security 标签页里有 **Report a vulnerability** 按钮（GitHub Private vulnerability reporting
-已开启），那它更优：直接走它，连"先开公开 issue"这一步都省了。
+找不到那个按钮时，**开一个不含细节的 issue**（就说"有个安全问题想私下报告"），
+我会回你一条能私下继续的通道。
 
 **别在公开 issue 里贴**：可复现的注入构造、能读到别人会话的路径、以及任何真实凭据
 （哪怕是打码后的）。
