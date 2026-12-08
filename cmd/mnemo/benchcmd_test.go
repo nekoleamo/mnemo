@@ -391,6 +391,13 @@ func TestBenchBaselineShow(t *testing.T) {
 	}, 678, store.BenchProvenance{Version: version, Commit: commit, BinPath: "/usr/local/bin/mnemo", Snapshot: "/tmp/snap.db"}); err != nil {
 		t.Fatal(err)
 	}
+	// ③ 同版本、**不同 commit**（另一个构建）：默认列表要标注，且 --md 不把它当地板
+	// （2026-12-08 审查：默认列表只比 Version，同一条命令给了两种地板口径）。
+	if err := db.SaveBenchResults("bench/golden/notes-20.jsonl", "pro", "", []store.BenchResult{
+		{Kind: "合计", N: 20, Hit1: 1, Hit3: 2, Hit8: 3},
+	}, 679, store.BenchProvenance{Version: version, Commit: "deadbee"}); err != nil {
+		t.Fatal(err)
+	}
 	dbPath := db.Path()
 	db.Close()
 
@@ -407,6 +414,18 @@ func TestBenchBaselineShow(t *testing.T) {
 	}
 	if !strings.Contains(out, "snap.db") {
 		t.Fatalf("应显示快照名：\n%s", out)
+	}
+	// 同版本不同 commit：不能冒充本版本地板
+	if !strings.Contains(out, "同版本不同构建") {
+		t.Fatalf("同版本不同 commit 的行应标注：\n%s", out)
+	}
+	// --md 与默认列表同一口径：只收「版本 + commit」都相同的行
+	md, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--md")
+	if err != nil {
+		t.Fatalf("bench baseline --md: %v\n%s", err, md)
+	}
+	if strings.Contains(md, "notes-20") {
+		t.Fatalf("--md 不该把别的构建的行当本版本地板：\n%s", md)
 	}
 	// --set 过滤
 	out2, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--set", "bench/golden/paraphrase-60.jsonl")
@@ -582,41 +601,76 @@ func TestBenchBaselinePromoteKeepsCreatedAt(t *testing.T) {
 	}
 }
 
-// TestBaselineDocBlockRerank 文档表头部必须写重排口径；口径不一致/降级过就要明说不可比。
+// TestBaselineDocBlockRerank 文档表头部必须写重排口径；同档位口径不一致/降级过就要明说不可比。
 //
 // 纪律③（docs/实测与基线.md §0）：重排是纯重排器，只动 @1 不动 @8 —— 不知道它开没开，
-// "hit@1 掉了"就无法归因（2026-12-08 审查第 9 条）。
+// "hit@1 掉了"就无法归因。另：**base 档零模型（重排恒 off），与 pro 的 on-local 不是不一致**，
+// 因此表头按档位分开写（2026-12-08 审查：只按环境变量记，base 行全被标成 on-local）。
 func TestBaselineDocBlockRerank(t *testing.T) {
-	rows := []baselineMatrix{{
-		set: "/tmp/needles-950.jsonl", n: 688,
-		base: &store.BenchResult{Kind: "合计", N: 688, Hit1: 1, Hit3: 2, Hit8: 3, Rerank: "off"},
-		pro:  &store.BenchResult{Kind: "合计", N: 688, Hit1: 2, Hit3: 3, Hit8: 4, Rerank: "on-local", RerankDegraded: 3},
-	}}
+	rows := []baselineMatrix{
+		{
+			set: "/tmp/needles-950.jsonl", n: 688,
+			base: &store.BenchResult{Kind: "合计", N: 688, Hit1: 1, Hit3: 2, Hit8: 3, Rerank: "off"},
+			pro:  &store.BenchResult{Kind: "合计", N: 688, Hit1: 2, Hit3: 3, Hit8: 4, Rerank: "on-local", RerankDegraded: 3},
+		},
+	}
 	got := baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
-	if !strings.Contains(got, "重排不一致") {
-		t.Fatalf("两档重排口径不同必须标出来：\n%s", got)
+	if !strings.Contains(got, "base=off") || !strings.Contains(got, "pro=on-local") {
+		t.Fatalf("两档应按档位分别写口径：\n%s", got)
+	}
+	if strings.Contains(got, "不一致") {
+		t.Fatalf("base=off / pro=on-local 是设计差异，不该报不一致：\n%s", got)
 	}
 	if !strings.Contains(got, "降级 3 次") || !strings.Contains(got, "不可归因") {
 		t.Fatalf("降级过要标不可归因：\n%s", got)
 	}
 
-	// 同一口径、无降级：只写口径名
-	rows[0].pro.Rerank = "off"
-	rows[0].pro.RerankDegraded = 0
+	// 同档位内不一致（两套集的 pro 口径不同）：必须标出来
+	rows = append(rows, baselineMatrix{
+		set: "/tmp/other.jsonl", n: 10,
+		base: &store.BenchResult{Kind: "合计", N: 10, Rerank: "off"},
+		pro:  &store.BenchResult{Kind: "合计", N: 10, Rerank: "off"},
+	})
 	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
-	if !strings.Contains(got, "重排 off") || strings.Contains(got, "降级") {
-		t.Fatalf("同口径时只写名字、不写降级：\n%s", got)
+	if !strings.Contains(got, "pro 不一致") {
+		t.Fatalf("同档位内口径不同必须标出来：\n%s", got)
 	}
 
-	// 旧行（v23 之前）：部分行没记录就要说“部分”，全部没记录才写未记录
-	rows[0].base.Rerank = ""
-	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
-	if !strings.Contains(got, "部分行未记录") {
-		t.Fatalf("部分行没重排记录时要标出来：\n%s", got)
+	// 旧行（v23 之前）：全部没记录 → 明说未记录
+	for _, m := range rows {
+		if m.base != nil {
+			m.base.Rerank = ""
+		}
+		if m.pro != nil {
+			m.pro.Rerank = ""
+			m.pro.RerankDegraded = 0
+		}
 	}
-	rows[0].pro.Rerank = ""
 	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
 	if !strings.Contains(got, "重排未记录") {
 		t.Fatalf("没有重排记录时要明说：\n%s", got)
+	}
+}
+
+// TestRerankStateOf base 档零模型：即使配了重排地址，base 也从未重排（2026-12-08 审查）。
+//
+// 以前只看 MNEMO_RERANK_URL，真库里 8 套集的 base 行全被记成 on-local ——
+// v23 这一列的核心用途（回答"这条数当时重排开没开"）当场失效。
+func TestRerankStateOf(t *testing.T) {
+	t.Setenv("MNEMO_TIER", "") // 不让环境里的档位覆盖污染判定
+	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:18202/rerank")
+	if got := rerankStateOf("base"); got != "off" {
+		t.Fatalf("base 档是零模型铁律，应记 off，拿到 %q", got)
+	}
+	if got := rerankStateOf("pro"); got != "on-local" {
+		t.Fatalf("pro 档 + 本机地址应记 on-local，拿到 %q", got)
+	}
+	t.Setenv("MNEMO_RERANK_URL", "https://example.com/rerank")
+	if got := rerankStateOf("pro"); got != "on-remote" {
+		t.Fatalf("远端地址应记 on-remote，拿到 %q", got)
+	}
+	t.Setenv("MNEMO_RERANK_URL", "")
+	if got := rerankStateOf("pro"); got != "off" {
+		t.Fatalf("没配地址应记 off，拿到 %q", got)
 	}
 }

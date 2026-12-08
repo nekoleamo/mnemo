@@ -19,6 +19,7 @@ import (
 	"github.com/nekoleamo/mnemo/internal/domain"
 	"github.com/nekoleamo/mnemo/internal/retrieve"
 	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/tier"
 )
 
 // needle 一条自带真值的评测查询（真值由数据本身定义：某个路径只被一个会话碰过）。
@@ -735,15 +736,16 @@ func benchEvalCmd() *cobra.Command {
 				}
 				var sessionsAt int
 				_ = db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessionsAt)
-				prov := benchProvenance(dbPath)
+				effTier := effectiveTierOf(db)
+				prov := benchProvenance(dbPath, effTier)
 				// set_path 统一成绝对路径：历史记录就是这么存的（早期一直是绝对路径），
 				// 混着存会让同一套集在 doctor / 趋势页里变成两行（同名、互为“旧成绩”）。
 				absSet := absSetPath(setPath)
-				if err := db.SaveBenchResults(absSet, effectiveTierOf(db), mode, rowsToSave, sessionsAt,
+				if err := db.SaveBenchResults(absSet, effTier, mode, rowsToSave, sessionsAt,
 					prov); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
 				} else {
-					fmt.Fprintf(cmd.OutOrStdout(), "已落库：%s（tier=%s）\n", setPath, effectiveTierOf(db))
+					fmt.Fprintf(cmd.OutOrStdout(), "已落库：%s（tier=%s）\n", setPath, effTier)
 					// 再追加一行历史（趋势页的火花线读它）。合计行不参与就不记。
 					if diagnose {
 						out := cmd.OutOrStdout()
@@ -773,7 +775,7 @@ func benchEvalCmd() *cobra.Command {
 						tr := store.BenchTrend{
 							At:       time.Now().Format("2006-01-02T15:04"),
 							Set:      filepath.Base(setPath),
-							Tier:     effectiveTierOf(db),
+							Tier:     effTier,
 							Mode:     mode,
 							Score:    fmt.Sprintf("%d/%d/%d", tot.h1, tot.h3, tot.h8),
 							N:        tot.n,
@@ -1210,10 +1212,10 @@ func containsStr(xs []string, want string) bool {
 // 版本取构建 stamp（`scripts/ldflags.sh` 注入的 -X main.version），commit 同源；
 // bin_path 取**当前进程**而不是安装位：要记的是"实际跑这次评测的那个二进制"。
 // 库路径记绝对路径（活库也照记）—— 它回答"跑在哪"，读的人再去和快照名片对照。
-func benchProvenance(dbPath string) store.BenchProvenance {
+func benchProvenance(dbPath, tierName string) store.BenchProvenance {
 	p := store.BenchProvenance{
 		Version: version, Commit: commit,
-		Rerank: rerankStateOf(), RerankDegraded: int(retrieve.RerankDegraded()),
+		Rerank: rerankStateOf(tierName), RerankDegraded: int(retrieve.RerankDegraded()),
 	}
 	if p.Version == "" {
 		p.Version = "unknown"
@@ -1231,9 +1233,14 @@ func benchProvenance(dbPath string) store.BenchProvenance {
 
 // rerankStateOf 本次评测的重排口径：off / on-local / on-remote。
 //
-// 为什么不写进 mode：mode 是"评测模式"（orient 等），重排是通道开关，两回事；
-// 而"开了但整批降级"必须与"本来就是关的"分开（纪律③）。
-func rerankStateOf() string {
+// 必须同时看**档位**：base 档是零模型铁律（`tier.UsableIn(..., "rerank-local")` 为假，
+// 与 vector-embed 同一条），即使环境里配了重排地址、`rerankOn()` 也不会发一个请求 ——
+// 只看环境变量会把"从未重排"的 base 行标成 on-local，v23 这一列就白记了
+// （2026-12-08 实测：真库里 8 套集 base 行全被记成 on-local）。
+func rerankStateOf(tierName string) string {
+	if !tier.UsableIn(tierName, "rerank-local") {
+		return "off"
+	}
 	url := strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL"))
 	if url == "" {
 		return "off"
@@ -1356,18 +1363,24 @@ func benchBaselineCmd() *cobra.Command {
 				})
 			}
 			w := cmd.OutOrStdout()
-			fmt.Fprintf(w, "地板口径：kind=合计 · mnemo_version == %s · 最新一条\n\n", version)
+			fmt.Fprintf(w, "地板口径：kind=合计 · mnemo_version == %s · build_commit == %s · 最新一条\n\n", version, commit)
 			fmt.Fprintln(w, "| 集 | 档位 | 版本 | n | hit@1/3/8 | MRR | 重排 | 快照 | 跑于 |")
 			fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|")
 			var unattributed int
 			for _, k := range order {
 				r := best[k]
 				ver := r.Version
-				if ver == "" {
+				switch {
+				case ver == "":
 					ver = "不可归因"
 					unattributed++
-				} else if ver != version {
+				case ver != version:
 					ver += "（非本版本）"
+				case !sameFloorIdentity(r, version, commit):
+					// 同版本不同 commit：dev 构建的 version 恒为 0.0.1-dev，只按版本比会让
+					// 别的构建冒充地板 —— 而 --md 用 baselineRows 已按「版本 + commit」过滤，
+					// 两边口径必须一致（2026-12-08 审查：同一条命令两种地板）。
+					ver += "（同版本不同构建）"
 				}
 				snap := "活库"
 				if r.Snapshot != "" {
@@ -1420,6 +1433,15 @@ type baselineMatrix struct {
 	others []store.BenchResult
 }
 
+// sameFloorIdentity 地板身份 = 版本 + commit（v23 起 commit 参与判定）。
+//
+// 为什么不能只看版本（2026-12-08 审查）：没带 ldflags 的构建 version 恒为 0.0.1-dev、
+// commit 恒为 none，而 release 重新构建也会换 commit —— 只按版本判，别的构建的行会被
+// 当成"本版本地板"，默认列表与 `--md` 也就给了两种地板口径。
+func sameFloorIdentity(r store.BenchResult, wantVersion, wantCommit string) bool {
+	return r.Version == wantVersion && r.Commit == wantCommit
+}
+
 // baselineRows 取"本版本（版本 + commit）最新一条合计行"，按套集折叠成矩阵（顺序跟 set 名排序，文档 dif 才是人读得懂的）。
 //
 // 身份带 commit：dev 构建的 version 恒为 0.0.1-dev，只按版本判会让不同 commit 的 dev
@@ -1431,7 +1453,7 @@ func baselineRows(all []store.BenchResult, wantVersion, wantCommit, setFilter st
 	type key struct{ set, tier, mode string }
 	best := map[key]store.BenchResult{}
 	for _, r := range all {
-		if r.Kind != "合计" || r.Version != wantVersion || r.Commit != wantCommit {
+		if r.Kind != "合计" || !sameFloorIdentity(r, wantVersion, wantCommit) {
 			continue
 		}
 		if setFilter != "" && filepath.Base(r.Set) != filepath.Base(setFilter) && r.Set != setFilter {
@@ -1550,41 +1572,69 @@ func baselineDocBlock(rows []baselineMatrix, when, usedVersion, usedCommit strin
 	if len(liveSnaps) > 0 {
 		fmt.Fprintf(&b, " · %s（**活库/未冻结，不可归因**）", strings.Join(liveSnaps, " / "))
 	}
-	// 重排口径（纪律③）：它是纯重排器，只动 @1 不动 @8。同批行口径不一致就不能跨行比；
+	// 重排口径（纪律③）：它是纯重排器，只动 @1 不动 @8。**按档位分开看** ——
+	// base 档是零模型铁律（`tier.UsableIn(..., "rerank-local")` 恒假）、重排永远是 off，
+	// 与 pro 的 on-local 不是"口径不一致"；只有**同档位内**不一致才不可直接比。
 	// 降级次数>0 说明服务忙过，这组数不可归因（2026-12-01 实测 paraphrase 23→20 就是这么来的）。
-	states := map[string]bool{}
+	type tierStates struct {
+		states  map[string]bool
+		missing bool
+	}
+	byTier := map[string]*tierStates{}
 	degraded := 0
-	missing := false
+	addRow := func(t string, r *store.BenchResult) {
+		if r == nil {
+			return
+		}
+		ts := byTier[t]
+		if ts == nil {
+			ts = &tierStates{states: map[string]bool{}}
+			byTier[t] = ts
+		}
+		if r.Rerank != "" {
+			ts.states[r.Rerank] = true
+		} else {
+			ts.missing = true
+		}
+		if r.RerankDegraded > degraded {
+			degraded = r.RerankDegraded
+		}
+	}
 	for _, m := range rows {
-		for _, r := range []*store.BenchResult{m.base, m.pro} {
-			if r == nil {
-				continue
+		addRow("base", m.base)
+		addRow("pro", m.pro)
+	}
+	var parts []string
+	known := false
+	for _, t := range []string{"base", "pro"} { // 固定顺序，文档 dif 才稳定
+		ts := byTier[t]
+		if ts == nil {
+			continue
+		}
+		names := make([]string, 0, len(ts.states))
+		for k := range ts.states {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		switch {
+		case len(names) == 1:
+			known = true
+			s := t + "=" + names[0]
+			if ts.missing {
+				s += "（部分行未记录）"
 			}
-			if r.Rerank != "" {
-				states[r.Rerank] = true
-			} else {
-				missing = true
-			}
-			if r.RerankDegraded > degraded {
-				degraded = r.RerankDegraded
-			}
+			parts = append(parts, s)
+		case len(names) > 1:
+			known = true
+			parts = append(parts, fmt.Sprintf("%s 不一致（%s）**不可直接比**", t, strings.Join(names, " / ")))
+		default:
+			parts = append(parts, t+"=未记录")
 		}
 	}
-	names := make([]string, 0, len(states))
-	for k := range states {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	switch {
-	case len(names) == 1:
-		fmt.Fprintf(&b, " · 重排 %s", names[0])
-		if missing {
-			b.WriteString("（部分行未记录）")
-		}
-	case len(names) > 1:
-		fmt.Fprintf(&b, " · 重排不一致（%s）**不可直接比**", strings.Join(names, " / "))
-	default:
+	if !known {
 		b.WriteString(" · 重排未记录（v23 之前的旧行）")
+	} else {
+		b.WriteString(" · 重排 " + strings.Join(parts, " · "))
 	}
 	if degraded > 0 {
 		fmt.Fprintf(&b, "（降级 %d 次 → 这组数不可归因）", degraded)

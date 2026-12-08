@@ -1,8 +1,11 @@
 package store
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
 // TestBenchResultsPersistRerank v23：重排口径（在/不在 + 降级次数）随成绩行落库并能读回。
@@ -48,5 +51,59 @@ func TestBenchResultsPersistRerank(t *testing.T) {
 		if filepath.Base(r.Set) == "notes-20.jsonl" && r.Rerank != "" {
 			t.Fatalf("没记过重排的行应为空串（不可归因），拿到 %q", r.Rerank)
 		}
+	}
+}
+
+// TestLatestBenchResultsToleratesOldSchema 读路径要能打开比代码旧的快照。
+//
+// 2026-12-08 实测：`bench baseline --promote <上周快照>` 直接报
+// `SQL logic error: no such column: rerank_state` —— promote 是快照→活库的唯一通道，
+// 而 OpenRead 不跑 ensureSchema（v23 之前建的快照全是 v22）。缺列按"还没记过"处理。
+func TestLatestBenchResultsToleratesOldSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// v22 的 bench_results 列集（没有 rerank_state / rerank_degraded）
+	stmts := []string{
+		`CREATE TABLE bench_results (
+			id INTEGER PRIMARY KEY, set_path TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL,
+			hit1 INTEGER NOT NULL, hit3 INTEGER NOT NULL, hit8 INTEGER NOT NULL, mrr REAL NOT NULL,
+			fp INTEGER NOT NULL, p50_ms INTEGER NOT NULL, p95_ms INTEGER NOT NULL,
+			tier TEXT NOT NULL DEFAULT 'base', mode TEXT, sessions_at INTEGER NOT NULL,
+			created_at INTEGER NOT NULL, r8 REAL, project TEXT NOT NULL DEFAULT '',
+			mnemo_version TEXT NOT NULL DEFAULT '', build_commit TEXT NOT NULL DEFAULT '',
+			bin_path TEXT NOT NULL DEFAULT '', db_snapshot TEXT NOT NULL DEFAULT '')`,
+		`INSERT INTO bench_results
+			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at,
+			 r8, project, mnemo_version, build_commit, bin_path, db_snapshot)
+			VALUES ('/x/needles-950.jsonl','合计',10,5,8,9,0.7,0,1,2,'pro','',100,1700000000000,0.5,'mnemo','v9','abc','/bin/mnemo','/snap.db')`,
+	}
+	for _, s := range stmts {
+		if _, err := raw.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw.Close()
+
+	db, err := OpenRead(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatalf("旧 schema 不该让读路径报错：%v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("应有 1 行：%+v", rows)
+	}
+	r := rows[0]
+	if r.Rerank != "" || r.RerankDegraded != 0 {
+		t.Fatalf("缺列应读成空串/0（不可归因），拿到 state=%q degraded=%d", r.Rerank, r.RerankDegraded)
+	}
+	if r.Version != "v9" || r.Snapshot != "/snap.db" {
+		t.Fatalf("已有列照常读：%+v", r)
 	}
 }

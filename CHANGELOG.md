@@ -19,6 +19,9 @@
   只有环境变量里有，事后看库只能猜；服务忙时整批降级（实测 paraphrase 23→20）也会被读成
   算法变差。现在 `bench eval --save` / `bench baseline` 的文档表头与 doctor 行直接写出口径，
   降级过就标「数不可归因」；空串 = v23 之前的旧行，不倒推成 off。
+  口径**按档位记**：base 档零模型、重排恒 off（即使配了地址也从未发一个请求）；
+  读路径兼容 v23 之前的旧快照（`bench baseline --promote <上周快照>` 不再报 no such column）；
+  地板身份统一成「版本 + commit」，默认列表与 `--md` 不会再给两种地板口径。
 - **家族通道新增来源过滤（默认挡 pi）**：`MNEMO_FAMILY_SKIP_SOURCES=pi` —— pi 的派活子会话
   标题几乎逐字重复，会互相凑够 MIN_IN 把真值挤出前 8（实测活库快照 `wf-multihop`
   R@8 0.08→0.28）。显式设空串 = 一条都不挡（A/B 用），`MNEMO_FAMILY_EXPAND=0` 仍可整条回滚。

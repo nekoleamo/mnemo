@@ -170,11 +170,23 @@ func AppendBenchTrend(home string, t BenchTrend) error {
 }
 
 // LatestBenchResults 每套集的最新一行（按 set 聚合，含"合计"行）。
+//
+// 读路径必须能吃比代码旧的库：`bench baseline --promote` 的源是**快照**，而 OpenRead
+// 不跑 ensureSchema —— 硬 SELECT 后加的列会让"旧快照整份读不了"（2026-12-08 实测：v22 快照
+// 报 `no such column: rerank_state`）。缺列就用默认值（空串/NULL/0），与"那列还没记过"同义。
 func (d *DB) LatestBenchResults() ([]BenchResult, error) {
+	have := d.benchResultColumns()
+	col := func(name, fallback string) string {
+		if have[name] {
+			return name
+		}
+		return fallback
+	}
 	rows, err := d.r[0].Query(`SELECT set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms,
-		tier, COALESCE(mode,''), sessions_at, created_at, r8, COALESCE(project,''),
-		COALESCE(mnemo_version,''), COALESCE(build_commit,''), COALESCE(bin_path,''), COALESCE(db_snapshot,''),
-		COALESCE(rerank_state,''), COALESCE(rerank_degraded,0)
+		tier, COALESCE(mode,''), sessions_at, created_at, ` + col("r8", "NULL") + `, ` +
+		col("project", "''") + `, ` + col("mnemo_version", "''") + `, ` + col("build_commit", "''") +
+		`, ` + col("bin_path", "''") + `, ` + col("db_snapshot", "''") + `, ` +
+		col("rerank_state", "''") + `, ` + col("rerank_degraded", "0") + `
 		FROM bench_results ORDER BY set_path, tier, kind`)
 	if err != nil {
 		return nil, err
@@ -195,6 +207,26 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// benchResultColumns bench_results 实际有哪些列（旧快照少列时不报错）。
+// 表不存在就返回空集：调用方的 SELECT 同样会报错，但错误来自真正的查询而不是这里。
+func (d *DB) benchResultColumns() map[string]bool {
+	out := map[string]bool{}
+	rows, err := d.r[0].Query(`PRAGMA table_info(bench_results)`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt any
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil {
+			out[name] = true
+		}
+	}
+	return out
 }
 
 // BenchResultAge 某套集最近一次评测距今多久（毫秒）；没跑过返回 -1。

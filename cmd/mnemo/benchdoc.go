@@ -190,16 +190,17 @@ func benchDocCmd() *cobra.Command {
 				}
 				var sessionsAt int
 				_ = db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sessionsAt)
-				prov := benchProvenance(dbPath)
-				if err := db.SaveBenchResults(absSetPath(setPath), effectiveTierOf(db), "", rows, sessionsAt,
+				effTier := effectiveTierOf(db)
+				prov := benchProvenance(dbPath, effTier)
+				if err := db.SaveBenchResults(absSetPath(setPath), effTier, "", rows, sessionsAt,
 					prov); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
 				} else {
-					fmt.Fprintf(out, "已落库：%s（kind=doc，tier=%s）\n", setPath, effectiveTierOf(db))
+					fmt.Fprintf(out, "已落库：%s（kind=doc，tier=%s）\n", setPath, effTier)
 					tr := store.BenchTrend{
 						At:       time.Now().Format("2006-01-02T15:04"),
 						Set:      filepath.Base(setPath),
-						Tier:     effectiveTierOf(db),
+						Tier:     effTier,
 						Score:    fmt.Sprintf("%d/%d/%d", tot.h1, tot.h3, tot.h8),
 						N:        tot.n,
 						MRR:      tot.mrr(),
