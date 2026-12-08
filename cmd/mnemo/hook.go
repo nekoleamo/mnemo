@@ -56,12 +56,23 @@ func hookPath(home string) string {
 
 // resolveInstallBin 真机唯一入口 = 安装位。
 //
-// 解析顺序：PATH 里的 mnemo → ~/.local/bin/mnemo → 本进程（os.Executable 兜底）。
+// 解析顺序：MNEMO_SETUP_BIN（install.sh 显式传的安装位）→ MNEMO_BIN → PATH 里的 mnemo
+// → ~/.local/bin/mnemo → 本进程（os.Executable 兜底）。
 // 为什么不直接 os.Executable（2026-12-06 实测的坑）：仓库里的 dev 构建跑一次 setup 就会
 // 把自己的路径写进钩子与 MCP 配置，MCP 至今指 v0.4.4 就是这么来的 —— 之后真机每轮注入
 // 用的是仓库路径，仓库一挪/一删，记忆链路当轮全断。
 // 开发期要用仓库构建，正确姿势是显式 `export MNEMO_BIN=<仓库>/bin/mnemo`，不改真机配置。
 func resolveInstallBin(home string) string {
+	// 显式指定优先：装到 --prefix 时 PATH 与 ~/.local/bin 可能都还没有那个路径，
+	// 光靠下面的顺序会把真机配置指到另一个（旧）二进制上（2026-12-08 审查）。
+	for _, envKey := range []string{"MNEMO_SETUP_BIN", "MNEMO_BIN"} {
+		if p := strings.TrimSpace(os.Getenv(envKey)); p != "" {
+			if abs, err := filepath.Abs(p); err == nil {
+				return abs
+			}
+			return p
+		}
+	}
 	if p, err := exec.LookPath("mnemo"); err == nil {
 		if abs, aerr := filepath.Abs(p); aerr == nil {
 			return abs
@@ -76,6 +87,18 @@ func resolveInstallBin(home string) string {
 		return self
 	}
 	return "mnemo"
+}
+
+// installBinIsSelf 解析结果是否只能回退到"当前进程" —— 也就是一个安装位都没找到。
+//
+// 为什么要单独判：兜底到 os.Executable 时写进真机配置的可能是仓库里的 dev 构建，
+// 这是"仓库一挪记忆链路全断"的来路，调用方必须能看见并出警告（2026-12-08 审查）。
+func installBinIsSelf(bin string) bool {
+	self, err := os.Executable()
+	if err != nil || self == "" {
+		return false
+	}
+	return sameFile(self, bin)
 }
 
 // renderHookTemplate 把模板里的占位符换成安装位/库的绝对路径（Go 侧唯一注入点）。

@@ -76,8 +76,27 @@ fi
 if [ "${MNEMO_SKIP_PRECHECK:-0}" = "1" ]; then
   printf '\033[31m⚠ 已跳过公开门禁（MNEMO_SKIP_PRECHECK=1）—— 泄漏风险自负\033[0m\n'
 else
-  echo "步骤 1.5/3 公开门禁（自检 + 只读扫描）"
-  python3 scripts/precheck-public.py --selftest >/dev/null || { echo "门禁自检失败，已中止发布" >&2; exit 1; }
+  echo "步骤 1.5/3 公开门禁（自检 + 只读扫描 + 分支断言）"
+  # 分支断言（2026-12-08 审查）：门禁扫的是**当前检出树**，第 2 步推的却是 main。
+  # 在 feature 分支上发布时，被推上去的 main 提交根本没被这条闸门看过 → 先对齐。
+  head_ref="$(git rev-parse --abbrev-ref HEAD)"
+  [ "$head_ref" = "main" ] ||
+    { echo "✗ 当前分支是 ${head_ref}，门禁验的树与推上去的 main 不是同一份。切到 main（或 git checkout -B main）再来" >&2; exit 1; }
+  dirty="$(git status --porcelain)"
+  [ -z "$dirty" ] || { echo "✗ 工作树不干净，先提交（门禁只认已提交的树）：" >&2; echo "$dirty" >&2; exit 1; }
+
+  # 自检的输出**不能丢进 /dev/null**（2026-12-08 审查）：失败项名在 stdout，吞掉之后
+  # 维护者只看到"门禁自检失败"，分不清是规则回归还是环境问题（python3 缺失也落到这里）。
+  selftest_log="$(mktemp)"
+  if ! python3 scripts/precheck-public.py --selftest >"$selftest_log" 2>&1; then
+    rc=$?
+    cat "$selftest_log" >&2
+    [ "$rc" = "127" ] && echo "✗ 找不到 python3（自检没跑起来，不是门禁红）" >&2
+    rm -f "$selftest_log"
+    echo "门禁自检失败，已中止发布" >&2
+    exit 1
+  fi
+  rm -f "$selftest_log"
   python3 scripts/precheck-public.py --offline || { echo "公开门禁未通过，已中止发布（别推了）" >&2; exit 1; }
 fi
 

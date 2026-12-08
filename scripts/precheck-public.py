@@ -79,7 +79,12 @@ def private_markers():
         ("私有 Plan 路径", re.compile(r"Documents/Plan")),
     ]
     if owner:
-        out.append(("家目录（无前导斜杠）", re.compile(r"Users/" + re.escape(owner))))
+        # 两侧都要边界，且两种分隔符都吃（2026-12-08 审查）：
+        # 左边放宽到行首或 `\ / ~`（反斜杠形态 `C:\Users\<owner>\...` 是本机真语料，
+        # 以前整类漏报）；右边用负向前瞻挡住同名前缀（`Users/<owner>x` 不是家目录，却会被
+        # 当 BAD 硬挡发布）。
+        out.append(("家目录（无前导斜杠）", re.compile(
+            r"(?:^|[\\/~])Users[\\/]" + re.escape(owner) + r"(?![A-Za-z0-9_.-])")))
     return out
 
 # ❌ 类：本机私有词（产品名 / 旧系统名 / 基础设施名）。
@@ -184,7 +189,15 @@ def repo_owner():
 
 
 def repo_name():
-    """模块路径的最后一段（仓库名）。用于判 `<owner>/<repo>` 这种公开地址形状。"""
+    """仓库名（`<owner>/<repo>` 形状里的 repo 段）。
+
+    取**git remote 的最后一段**，取不到才退回 go.mod 的 module 行（2026-12-08 审查）：
+    go.mod 是本仓自己写的，换 fork / 改名后它还是旧名，`gh release download --repo
+    <owner>/<新名>` 这种合法安装命令会被 `{owner}/{repo}` 白名单判成 BAD，把发布闸门堵死。
+    """
+    slug = module_slug()
+    if slug:
+        return slug.rsplit("/", 1)[-1]
     parts = module_path().split("/")
     return parts[-1] if parts else ""
 
@@ -205,14 +218,18 @@ def module_slug():
         u = url.rstrip("/")
         if u.endswith(".git"):
             u = u[:-4]
-        u = u.replace(":", "/")  # git@github.com:a/b → git@github.com/a/b
-        parts = [p for p in u.split("/") if p]
-        if len(parts) >= 2:
-            slug = parts[-2] + "/" + parts[-1]
-            if "github.com" in u:
-                return "github.com/" + slug
-            host = parts[-3] if len(parts) >= 3 else ""
-            return (host + "/" + slug) if "." in host else slug
+        # 先剥 scheme/user@/端口取出 host，再用**精确相等**判 GitHub（2026-12-08 审查：
+        # 以前 `"github.com" in u` 会把 `mirror.github.com.example.net/o/r` 认成 GitHub；
+        # `parts[-3]` 无点即丢 host，则 `gitee.com/grp/sub/repo` 被判成 `sub/repo`）。
+        rest = u.split("://", 1)[1] if "://" in u else u
+        if ":" in rest and "/" in rest:  # scp 形态 git@host:owner/repo
+            head, tail = rest.split(":", 1)
+            rest = head + "/" + tail.lstrip("/")
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) >= 3:
+            host = parts[0].rsplit("@", 1)[-1].split(":", 1)[0].lower()
+            # 多级 group 原样保留（gitee/gitlab 都可能有两层），只把 host 提到最前面
+            return host + "/" + "/".join(parts[1:])
     parts = module_path().split("/")
     if len(parts) >= 3:
         return "/".join(parts[-3:])
@@ -613,21 +630,28 @@ def selftest():
 
     # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
     # 被顺手放宽，三个月后没人记得为什么。raw 徽章**必须放行**、裸 `Users/<owner>` **必须报**。
-    _owner = repo_owner()
-    if _owner:
-        def _allowed(seg):
-            return any(p.format(owner=_owner, repo=repo_name()) in seg for p in OWNER_PUBLIC_SHAPES)
-        want("3b 放行 raw 徽章（githubusercontent.com/<owner>/）",
-             _allowed("https://raw.githubusercontent.com/" + _owner + "/x/main/docs/a.svg"))
-        want("3b 放行模块路径 / homebrew tap / scoop bucket / --repo",
-             _allowed("module github.com/" + _owner + "/mnemo")
-             and _allowed("brew tap " + _owner + "/tap")
-             and _allowed("scoop bucket " + _owner + "/scoop-bucket")
-             and _allowed("gh release download --repo " + _owner + "/" + repo_name()))
-        want("3b 必报裸 Users/<owner>（无公开形状）",
-             not _allowed("实测库里有 Users/" + _owner + " 这种相对形态"))
-        want("家目录规则覆盖无前导斜杠形态（Users/<owner>）",
-             any(rx.search("Users/" + _owner + "/x") for _, rx in private_markers()))
+    _owner = repo_owner() or "someowner"  # 读不到 module owner 也要跑：这几条规则不能假绿
+    want("能读到 module owner（3b 白名单要靠它）", bool(repo_owner()))
+
+    def _allowed(seg):
+        return any(p.format(owner=_owner, repo=repo_name()) in seg for p in OWNER_PUBLIC_SHAPES)
+    want("3b 放行 raw 徽章（githubusercontent.com/<owner>/）",
+         _allowed("https://raw.githubusercontent.com/" + _owner + "/x/main/docs/a.svg"))
+    want("3b 放行模块路径 / homebrew tap / scoop bucket / --repo",
+         _allowed("module github.com/" + _owner + "/mnemo")
+         and _allowed("brew tap " + _owner + "/tap")
+         and _allowed("scoop bucket " + _owner + "/scoop-bucket")
+         and _allowed("gh release download --repo " + _owner + "/" + repo_name()))
+    want("3b 必报裸 Users/<owner>（无公开形状）",
+         not _allowed("实测库里有 Users/" + _owner + " 这种相对形态"))
+    want("家目录规则覆盖无前导斜杠形态（Users/<owner>）",
+         any(rx.search("Users/" + _owner + "/x") for _, rx in private_markers()))
+    want("家目录规则覆盖 Windows 反斜杠形态（C:\\Users\\<owner>\\x）",
+         any(rx.search("C:\\Users\\" + _owner + "\\x") for _, rx in private_markers()))
+    want("家目录规则不误报同名前缀（Users/<owner>x）",
+         not any(rx.search("Users/" + _owner + "x/y") for _, rx in private_markers()))
+    want("module_slug 不为多层 group 丢 host",
+         "/" not in module_slug().split("/")[0] and "." in module_slug().split("/")[0])
     want("假会话 id 族 01a000xx 与显式假值 01abcdef/01adead0 不报",
          not real_session_ids("01a00005 01a000bd 01abcdef 01adead0"))
 

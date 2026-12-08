@@ -73,9 +73,14 @@ esac
 if command -v curl >/dev/null 2>&1; then
 	fetch() { curl -fsSL "$1" -o "$2"; }
 	fetch_stdout() { curl -fsSL "$1"; }
+	# 只取"最终落到的 URL"（-L 跟随重定向，不下载正文）。用途：GitHub API 被限流时
+	# 用 releases/latest 的重定向地址拿 tag —— 不花配额、不解析 HTML。必须跟已选中的下载器走：
+	# 只有 wget 的机器上硬编码 curl 会让这条回退静默失效（2026-12-08 审查 D3 的返工点）。
+	fetch_url_effective() { curl -fsSIL -o /dev/null -w '%{url_effective}' "$1"; }
 elif command -v wget >/dev/null 2>&1; then
 	fetch() { wget -q "$1" -O "$2"; }
 	fetch_stdout() { wget -q -O - "$1"; }
+	fetch_url_effective() { wget -q -S --max-redirect=10 --spider "$1" 2>&1 | sed -n 's/^ *Location: *//p' | tail -1; }
 else
 	echo "✗ 需要 curl 或 wget" >&2
 	exit 1
@@ -97,6 +102,7 @@ if [ -n "$FROM" ]; then
 	[ -d "$FROM" ] || { echo "✗ --from 目录不存在：$FROM" >&2; exit 1; }
 	fetch() { cp "$1" "$2"; }
 	fetch_stdout() { cat "$1"; }
+	fetch_url_effective() { echo "$1"; } # 本地模式不解析重定向：给什么算什么
 	if [ -z "$VERSION" ]; then
 		VERSION="$(cd "$FROM" && pwd | sed 's|.*/||')"
 	fi
@@ -139,12 +145,6 @@ fetch "${base}/${name}.tar.gz" "$tmp/${name}.tar.gz" || {
 	echo "✗ 下载失败：${base}/${name}.tar.gz" >&2
 	exit 1
 }
-
-# fetch_url_effective 只取"最终落到的 URL"（-L 跟随重定向，-o /dev/null 不下载正文）。
-# 用途：GitHub API 被限流时用 releases/latest 的重定向地址拿 tag —— 不花配额、不解析 HTML。
-fetch_url_effective() {
-	curl -fsSIL -o /dev/null -w '%{url_effective}' "$1"
-}
 fetch "${base}/SHA256SUMS" "$tmp/SHA256SUMS" || {
 	echo "✗ 下载 SHA256SUMS 失败" >&2
 	exit 1
@@ -186,8 +186,12 @@ esac
 if [ "${MNEMO_NO_SETUP:-0}" = "1" ]; then
 	echo "（跳过 mnemo setup：MNEMO_NO_SETUP=1）"
 else
+	# 把目标二进制**显式**交给 setup：mnemo setup 默认按 PATH → ~/.local/bin 找安装位，
+	# --prefix 落在这两者之后时会写进另一个（旧）二进制，而安装脚本仍然打印成功
+	# （2026-12-08 审查）。MNEMO_SETUP_BIN 是 resolveInstallBin 的第一优先级。
 	echo "→ mnemo setup（把注入钩子与 MCP 配置指到 $PREFIX/mnemo）"
-	"$PREFIX/mnemo" setup || echo "⚠ setup 没跑通（安装已完成）：稍后手动跑 $PREFIX/mnemo setup" >&2
+	MNEMO_SETUP_BIN="$PREFIX/mnemo" "$PREFIX/mnemo" setup ||
+		echo "⚠ setup 没跑通（安装已完成）：稍后手动跑 MNEMO_SETUP_BIN=$PREFIX/mnemo $PREFIX/mnemo setup" >&2
 fi
 
 cat <<EOF

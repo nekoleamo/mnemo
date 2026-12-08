@@ -141,9 +141,20 @@ func setupCmd() *cobra.Command {
 			// 写进去的 command 必须是**安装位**，不是本进程路径（2026-12-06）：仓库里的 dev 构建
 			// 跑一次 setup 就把自己的路径钉进真机配置，仓库一挪/一删记忆链路全断 —— MCP 至今
 			// 指 v0.4.4 正是当年这么写下的。开发期要换构建：export MNEMO_BIN=<仓库>/bin/mnemo。
-			home, _ := os.UserHomeDir()
+			home, herr := os.UserHomeDir()
+			if herr != nil {
+				// 家目录读不到时后面的钩子/技能/安装位全都会写到错地方，不能当没事：
+				// 以前这里是 `home, _ :=`，守卫被丢掉了（2026-12-08 审查）。
+				fmt.Fprintf(out, "⚠ 读不到家目录（%v）：钩子/技能/安装位的路径可能不对，建议显式给 MNEMO_HOME 后重跑\n", herr)
+			}
 			exe := resolveInstallBin(home)
-			if self, err := os.Executable(); err == nil && self != "" && !sameFile(self, exe) {
+			switch self, err := os.Executable(); {
+			case installBinIsSelf(exe):
+				// 一个安装位都没有 → 只能写当前进程。这多半是仓库里的 dev 构建，
+				// 写进真机配置就是"仓库一挪，记忆链路当轮全断"（2026-12-06 实测过）。
+				fmt.Fprintf(out, "⚠ 找不到安装位（PATH 与 %s/.local/bin 都没有 mnemo），MCP 配置与钩子会指向当前进程 %s\n"+
+					"  在用开发构建时请显式指定：`MNEMO_SETUP_BIN=<安装位> mnemo setup`（或先把 mnemo 装进 PATH）\n", home, exe)
+			case err == nil && self != "" && !sameFile(self, exe):
 				fmt.Fprintf(out, "入口：MCP 配置与钩子写安装位 %s（当前进程 %s 是开发构建，不进真机链路）\n", exe, self)
 			}
 			if noMCP {
