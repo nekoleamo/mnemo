@@ -57,7 +57,8 @@ CI 在打 tag 时跑同样两步，并把 `mnemo.rb` / `mnemo.json` 挂进 relea
 MNEMO_BASE=https://mirror.example.com/mnemo/v0.5.4 sh install.sh --version v0.5.4
 ```
 
-**B. 手动**：从 Releases 下产物 + `SHA256SUMS`，`shasum -a 256 -c SHA256SUMS` 通过后再取二进制。
+**B. 手动**：从 Releases 下产物 + `SHA256SUMS`，`shasum -a 256 -c SHA256SUMS` 通过后再取二进制
+（`SHA256SUMS` 覆盖五平台 tar.gz、Windows zip 与两个安装脚本 —— 安装脚本也是要执行的东西，同样可校验）。
 
 **C. Homebrew / Scoop**：`brew install nekoleamo/mnemo/mnemo`、
 `scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo` + `scoop install mnemo`

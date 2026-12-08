@@ -76,9 +76,11 @@ done
 # 安装脚本也放到产物目录根：release 资产里有它，raw.githubusercontent 不通时还能从 release 拿
 cp scripts/install.sh scripts/install.ps1 "$out/"
 
-# 校验和文件与产物同目录，`sha256sum -c SHA256SUMS` 可验
-# （install.sh / install.ps1 不进 SHA256SUMS：它们本身就是下载器，且会随 main 分支变动）
-( cd "$out" && shasum -a 256 ./*.tar.gz ./*.zip > SHA256SUMS )
+# 校验和文件与产物同目录，`shasum -a 256 -c SHA256SUMS` 可验。
+# 安装脚本也要进（2026-12-09 审查）：release 资产里有它们，不写进校验和就等于
+# “想校验安装器完整性的人没有官方哈希”。它们虽会随 main 变，但**本次发布的这两个文件**
+# 字节是固定的，哈希同样可校验；install.sh 自己只 awk 挑出本平台那一行，多出两行不影响。
+( cd "$out" && shasum -a 256 ./*.tar.gz ./*.zip ./install.sh ./install.ps1 > SHA256SUMS )
 
 echo
 echo "产物目录：$out"

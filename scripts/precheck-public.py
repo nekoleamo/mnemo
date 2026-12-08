@@ -289,6 +289,23 @@ def private_word_rx(words):
     return re.compile("(?:" + "|".join(re.escape(w) for w in words) + ")", re.I)
 
 
+ERE_SPECIAL = set("\\^$.[]|()*+?{}")
+
+
+def private_word_ere(words):
+    r"""私有词 → POSIX ERE 片段（给 `git grep -E` 用）；没有词表时返回空串。
+
+    为什么不能再直接拿 private_word_rx().pattern（2026-12-09 审查）：它是 **Python** 正则，
+    开头的 `(?:` 非捕获组 BSD/GNU grep 都不认 —— 实测整条 git grep 以 rc=128 失败、输出为空，
+    而代码只读 stdout，于是 H3 报“0 命中”＝**根本没扫**，又一个假绿。
+    另外只转义 ERE 元字符，别用 re.escape：它会把 `-` 写成 `\-`，各家 grep 对 `\-` 的行为不一。
+    """
+    if not words:
+        return ""
+    return "(" + "|".join(
+        "".join("\\" + c if c in ERE_SPECIAL else c for c in w) for w in words) + ")"
+
+
 class Report:
     def __init__(self):
         self.rows = []
@@ -629,6 +646,68 @@ def check_history(rep):
                 + " —— 公开后 Secret Scanning 若报警，在仓库设置里 dismiss 这几条，不要改测试"
                 + "（scripts/precheck-public.py 只豁免自检用的占位串，别把真凭据写进那里）")
 
+    # H3：历史里的私有词 / 家目录形态 / 真会话 id（2026-12-09 审查）。
+    # 第 3/3d/4 条只看**工作树**：旧版本的词表、注释、实测记录留在旧 blob 里，工作树改干净了
+    # 门禁照样全绿，而仓库一公开那部分就等于已经公开（实测：旧 precheck-public.py 的 8 行
+    # 内置词表 + 十来处注释里的本机词，全在 main 可达历史上）。
+    # 判 WARN 而不是 BAD：洗历史是不可逆动作（force push + 重打 tag），得由人来决定；
+    # 判 BAD 等于把发布永久卡死，人只好把 --history 这一步整个去掉，这条检查就白写了。
+    revs = subprocess.run(["git", "rev-list", "--all"], capture_output=True, text=True).stdout.split()
+    hist_hits = {}  # path → {版本}
+
+    def note(lines, skip_self=False):
+        for entry in lines:
+            rev, _, path = entry.partition(":")  # `<rev>:<path>`（-l/-o 都是这个头部）
+            if not path:
+                continue
+            if skip_self and path in SELF_SKIP:
+                continue  # 门禁脚本自检里必须写着会话 id 取样值（与第 4 条的口径一致）
+            hist_hits.setdefault(path, set()).add(rev[:7])
+
+    if revs:
+        pats = []
+        ere = private_word_ere(load_private_words())
+        if ere:
+            pats.append(ere)
+        owner = repo_owner()
+        if owner:
+            # 两侧都要形态：`/Users/<owner>` 与相对形态 `Users/<owner>`（历史注释里就是这么写的）
+            pats.append(r"Users[\\/]" + re.escape(owner))
+        word_scan_failed = False
+        if pats:
+            # -c core.quotePath=false：否则非 ASCII 路径会打成 \345\221\275… 读不出来
+            r = subprocess.run(
+                ["git", "-c", "core.quotePath=false", "grep", "-l", "-I", "-i", "-E",
+                 "|".join(pats), *revs],
+                capture_output=True, text=True)
+            # 扫描错误（正则不合法、git 太老）不能当“无命中”：报出来，别给绿灯
+            word_scan_failed = r.returncode not in (0, 1)  # 1 = 没有匹配
+            note(r.stdout.splitlines())
+        # 会话 id 要**逐条**判白名单（-o 让每行带命中串），不能整文件放过。
+        # 不用 SESSION_ID.pattern 直塞：它带 `\b`，而 BSD grep 的 ERE **不认** `\b`
+        # （实测 macOS 上整条正则静默零命中）—— 边界改用 git grep 的 `-w`。
+        out = subprocess.run(
+            ["git", "-c", "core.quotePath=false", "grep", "-w", "-o", "-I", "-E",
+             "01a[0-9a-f]{5}", *revs],
+            capture_output=True, text=True).stdout.splitlines()
+        heads = []
+        for ln in out:
+            head, _, match = ln.rpartition(":")
+            if head and real_session_ids(match):
+                heads.append(head)
+        note(heads, skip_self=True)
+    else:
+        word_scan_failed = False
+    hist_hits = sorted(hist_hits.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    if word_scan_failed:
+        rep.add("H3. 历史私有词/家目录/会话 id", WARN, "扫描没跑起来（git grep 报错）—— 这不是“无命中”")
+    else:
+        rep.add("H3. 历史私有词/家目录/会话 id", WARN if hist_hits else OK,
+                ("命中（工作树干净 ≠ 历史干净，需 filter-repo 洗）："
+                 + "、".join(f"{p}（{len(r)} 个版本）" for p, r in hist_hits[:6])
+                 + (f" 等 {len(hist_hits)} 个文件" if len(hist_hits) > 6 else ""))
+                if hist_hits else "全历史的私有词 / 家目录形态 / 真会话 id：0 命中")
+
 
 def selftest():
     """喂夹具，断言"每一条规则真的会报"。不用 git 库，不读工作树。
@@ -668,7 +747,7 @@ def selftest():
 
     # 3. 三类内容规则各自的“造脏 → 必报”
     dirty = {
-        "会话 id": ("prefix 01a000j and 01a000i",
+        "会话 id": ("prefix 01adead1 and 01adead2",
                   lambda t: bool(SESSION_ID.search(t))),
         "私有路径": ("see " + HOME_DIR + "/x and Documents/Plan/22-a/b.md",
                   lambda t: any(rx.search(t) for _, rx in private_markers())),
@@ -691,9 +770,15 @@ def selftest():
     want("同一行出现两次只算一个行号、也不打省略号",
          hit_where(_rx, "testsecretprod testsecretprod") == "1")
     want("私有词表为空时正则不误报", private_word_rx([]) is None)
+    # H3 用 git grep -E 扫历史：词表到 ERE 的转换错一步就是“没扫却报全绿”（2026-12-09 审查）
+    want("私有词表为空时 ERE 也为空", private_word_ere([]) == "")
+    want("私有词 ERE 不含 Python 的 (?: 非捕获组", "(?:" not in private_word_ere(["pkg-cache"]))
+    want("私有词 ERE 不把连字符转义成 \\-", "\\-" not in private_word_ere(["pkg-cache"]))
+    want("私有词 ERE 仍转义 ERE 元字符", private_word_ere(["a.b"]) == r"(a\.b)")
+    want("私有词 ERE 能组合多个词", private_word_ere(["aa", "bb"]) == "(aa|bb)")
     for name, (text, fn) in dirty.items():
         want(f"{name}：造脏能报", fn(text))
-    want("真会话 id 能取出来", real_session_ids("prefix 01a000j and 01a000i") == {"01a000j", "01a000i"})
+    want("真会话 id 能取出来", real_session_ids("prefix 01adead1 and 01adead2") == {"01adead1", "01adead2"})
 
     # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
     # 被顺手放宽，三个月后没人记得为什么。raw 徽章**必须放行**、裸 `Users/<owner>` **必须报**。
@@ -755,7 +840,7 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser(description="mnemo 转公开预检（只读，不改仓库）")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
-    ap.add_argument("--history", action="store_true", help="另跑历史扫描（慢）")
+    ap.add_argument("--history", action="store_true", help="另跑历史扫描 H1/H2/H3（慢；发布前必跑）")
     ap.add_argument("--offline", action="store_true", help="跳过网络检查")
     ap.add_argument("--selftest", action="store_true", help="自检各条规则（不用 git 库，可离线）")
     args = ap.parse_args()

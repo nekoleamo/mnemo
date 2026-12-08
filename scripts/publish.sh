@@ -97,7 +97,9 @@ else
     exit 1
   fi
   rm -f "$selftest_log"
-  python3 scripts/precheck-public.py --offline || { echo "公开门禁未通过，已中止发布（别推了）" >&2; exit 1; }
+  # --history 必须跟（2026-12-09 审查）：3d 只看工作树，旧 blob 里的私有词会跟着公开，
+  # 而七类全绿看不出来。H3 是 WARN 不是 BAD（洗历史要人拍板，不能把发布永久卡死）。
+  python3 scripts/precheck-public.py --offline --history || { echo "公开门禁未通过，已中止发布（别推了）" >&2; exit 1; }
 fi
 
 echo "步骤 2/3 推 main 与 ${tag}"
@@ -139,6 +141,10 @@ cat <<'NOTE'
   mnemo bench baseline --write-doc docs/实测与基线.md
 否则 doctor 报「本版本没有成绩、表暂时无法核对」，--md 是空表、--write-doc 拒写。
 （纪律见 docs/实测与基线.md 顶部第 4 条。）
+
+⚠ 漏洞上报入口（SECURITY.md 指的那个开关，2026-12-09 审查）：
+  gh api repos/<owner>/<repo>/private-vulnerability-reporting   # 期望 {"enabled":true}
+  不是 true 就打开（Settings → Code security），否则外部研究者只能开公开 issue。
 NOTE
 
 if [ "$yes" = 0 ]; then
