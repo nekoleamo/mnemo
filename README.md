@@ -107,11 +107,17 @@ mnemo model ls                                                         # 现在�
 
 | 方式 | 命令 | 状态 |
 |---|---|---|
-| curl（macOS / Linux） | `curl -fsSL https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh \| sh` | 🚧 仓库公开后可用（现为 private，匿名下载 404） |
-| iwr（Windows） | `iwr -useb https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.ps1 \| iex` | 🚧 仓库公开后可用（同上） |
-| Homebrew / Scoop | `brew install nekoleamo/tap/mnemo` · `scoop install mnemo` | 🚧 渠道准备中 |
-| 手动（离线） | 下 `mnemo_<版本>_<os>_<arch>.tar.gz`，`shasum -a 256 -c SHA256SUMS` 后取里面的二进制 | 🚧 仓库公开后可用（产物也在 Releases，private 期间匿名下载同样 404） |
+| curl（macOS / Linux） | `curl -fsSL https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh \| sh` | ✅ |
+| iwr（Windows） | `iwr -useb https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.ps1 \| iex` | ✅ |
+| Homebrew（macOS / Linux） | `brew install nekoleamo/mnemo/mnemo` | ✅ tap：`nekoleamo/homebrew-mnemo` |
+| Scoop（Windows） | `scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo` 然后 `scoop install mnemo` | ✅ bucket：`nekoleamo/scoop-mnemo` |
+| 手动（离线） | 下 `mnemo_<版本>_<os>_<arch>.tar.gz`，`shasum -a 256 -c SHA256SUMS` 后取里面的二进制 | ✅ 见 Releases |
 | 源码 | `go build -trimpath -tags nofips -ldflags="-s -w" -o ./bin/mnemo ./cmd/mnemo` | ✅ 可用 |
+
+Homebrew tap 与 Scoop bucket 是两个小仓库，里面只有渲染出来的清单（由主仓的
+`scripts/gen-packaging.sh` 生成，版本号与 sha256 都取自当次 release）：
+[`homebrew-mnemo`](https://github.com/nekoleamo/homebrew-mnemo) ·
+[`scoop-mnemo`](https://github.com/nekoleamo/scoop-mnemo)。
 
 两个脚本干的是同一件事：认平台 → 下产物 → **校验 SHA256** → 装进 PATH（装不进 `/usr/local/bin` 就装到 `~/.local/bin`）。
 可选 `--version vX.Y.Z` / `--prefix <目录>` / `--repo <a/b>`；镜像地址用 `MNEMO_BASE` 覆盖。

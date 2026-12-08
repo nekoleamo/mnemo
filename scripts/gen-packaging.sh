@@ -68,13 +68,13 @@ cat <<EOF
 
 发布（两个渠道都还没上线，这是上线时要做的动作）：
 
-  Homebrew tap
-    brew tap-new nekoleamo/tap                 # 一次性
-    cp $out/mnemo.rb "\$(brew --repository)/Library/Taps/nekoleamo/homebrew-tap/Formula/"
-    brew install --build-from-source nekoleamo/tap/mnemo   # 本地验一遍
-    # 然后把这个文件提到 github.com/nekoleamo/homebrew-tap 仓库
+  Homebrew tap（现役：nekoleamo/homebrew-mnemo）
+    # 仓库布局：Formula/mnemo.rb（渲染产物直接拷进去）
+    brew install nekoleamo/mnemo/mnemo         # 本地验一遍（真装真验 sha256）
+    # 用户侧同上；升级：brew upgrade mnemo
 
-  Scoop bucket
-    # 把 $out/mnemo.json 提到 github.com/nekoleamo/scoop-bucket 仓库的 bucket/ 下
-    scoop install mnemo                        # 用户侧（先 scoop bucket add <你的 bucket 名> ...）
+  Scoop bucket（现役：nekoleamo/scoop-mnemo）
+    # 仓库布局：bucket/mnemo.json
+    # 用户侧：scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo
+    #         scoop install mnemo
 EOF

@@ -45,8 +45,8 @@ OWNER_PUBLIC_SHAPES = (
     "githubusercontent.com/{owner}/",
     "{owner}/{repo}",   # 安装命令里的 `--repo <owner>/<repo>`、`git@github.com:<owner>/<repo>`
     "{owner}/tap",
-    "{owner}/homebrew-tap",
-    "{owner}/scoop-bucket",
+    "{owner}/homebrew-{repo}",   # tap 仓库：nekoleamo/homebrew-mnemo
+    "{owner}/scoop-{repo}",      # bucket 仓库：nekoleamo/scoop-mnemo
 )
 HOME_DIR = os.path.expanduser("~")
 
@@ -707,7 +707,8 @@ def selftest():
     want("3b 放行模块路径 / homebrew tap / scoop bucket / --repo",
          _allowed("module github.com/" + _owner + "/mnemo")
          and _allowed("brew tap " + _owner + "/tap")
-         and _allowed("scoop bucket " + _owner + "/scoop-bucket")
+         and _allowed("brew install " + _owner + "/" + repo_name() + "/" + repo_name())
+         and _allowed("scoop bucket add mnemo https://github.com/" + _owner + "/scoop-" + repo_name())
          and _allowed("gh release download --repo " + _owner + "/" + repo_name()))
     want("3b 必报裸 Users/<owner>（无公开形状）",
          not _allowed("实测库里有 Users/" + _owner + " 这种相对形态"))
