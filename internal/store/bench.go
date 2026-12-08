@@ -43,13 +43,15 @@ type BenchResult struct {
 	// Degraded 本次降级的查询条数（服务忙时重排整批超时→静默放行原顺序），>0 时这组数不可信。
 	// RerankRaw 读路径归一后的**原值**（仅当盘上值与档位矛盾时非空，如 base 行写着 on-local）：
 	// 归一不留痕就等于改了历史数字的口径，日后核对无从判断是哪边错。
-	Rerank         string `json:"rerank_state,omitempty"`
-	RerankDegraded int    `json:"rerank_degraded,omitempty"`
-	RerankRaw      string `json:"rerank_state_raw,omitempty"`
-	Tier           string `json:"tier"`
-	Mode           string `json:"mode,omitempty"`
-	SessionsAt     int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
-	CreatedAt      int64  `json:"created_at"`
+	// RerankDegradedRaw 同时保留原来的降级条数（归一成 off 时 Degraded 会被清零）。
+	Rerank            string `json:"rerank_state,omitempty"`
+	RerankDegraded    int    `json:"rerank_degraded,omitempty"`
+	RerankRaw         string `json:"rerank_state_raw,omitempty"`
+	RerankDegradedRaw int    `json:"rerank_degraded_raw,omitempty"`
+	Tier              string `json:"tier"`
+	Mode              string `json:"mode,omitempty"`
+	SessionsAt        int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
+	CreatedAt         int64  `json:"created_at"`
 }
 
 // SaveBenchResults 覆盖式写入"某套集 + 档位"的最新结果（同一 set 只留最近一次）。
@@ -219,7 +221,7 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		// N 行”；否则备份库与文档表头对不上时，没人能回答“谁改的”（2026-12-08 审查）。
 		// 只看**行里记的档位**（Parse），不看当前 env/能力开关 —— 那会拿今天的设置改历史数字的读法。
 		if tt, err := tier.Parse(r.Tier); err == nil && !tier.IsPro(tt) && r.Rerank != "" && r.Rerank != "off" {
-			r.RerankRaw = r.Rerank
+			r.RerankRaw, r.RerankDegradedRaw = r.Rerank, r.RerankDegraded
 			r.Rerank, r.RerankDegraded = "off", 0
 		}
 		out = append(out, r)

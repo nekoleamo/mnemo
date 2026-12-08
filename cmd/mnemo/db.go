@@ -106,6 +106,50 @@ func dbRepairCmd() *cobra.Command {
 //
 // 为什么不能用 cp（本会话实测）：库在 WAL 下可能正被维护/索引写入，`cp` 出来的副本
 // 直接 `database disk image is malformed`。VACUUM INTO 会在读事务里生成一致副本。
+// schemaVersion 读库的 schema 版本（不开写连接，不触发迁移）。
+func schemaVersion(dbPath string) (int, error) {
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var v int
+	if err := db.R().QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		return 0, fmt.Errorf("读 user_version: %w", err)
+	}
+	return v, nil
+}
+
+// backupSnapshot 把 dbPath 冻结成 dst（VACUUM INTO + 写冻结名片），不参与保留策略。
+//
+// 抽出来是因为有两个调用方：`db backup` 与 `bench auto`（后台自动评测先冻结再量）。
+// 只读打开 —— 备份命令绝不该顺手迁移用户的库。返回源库的 schema 版本。
+func backupSnapshot(dbPath, dst string) (int, error) {
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var dbVer int
+	if err := db.R().QueryRow(`PRAGMA user_version`).Scan(&dbVer); err != nil {
+		return 0, fmt.Errorf("读 user_version: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return 0, err
+	}
+	// 路径要当字面量传给 SQL（VACUUM INTO 不支持参数绑定）；只读连接也能跑（读事务内取一致快照）
+	if _, err := db.R().Exec(`VACUUM INTO '` + strings.ReplaceAll(dst, "'", "''") + `'`); err != nil {
+		return 0, fmt.Errorf("VACUUM INTO %s: %w", dst, err)
+	}
+	// 留一张"冻结名片"：`bench eval/inject` 的活库守卫读它，于是留存下来复量时
+	// 不会被当成活库拦下（快照自己声明身份，比让守卫猜路径可靠得多）。
+	if err := writeSnapshotMarker(dst, dbPath, dbVer); err != nil {
+		_ = os.Remove(dst)
+		return 0, fmt.Errorf("写快照名片: %w", err)
+	}
+	return dbVer, nil
+}
+
 func dbBackupCmd() *cobra.Command {
 	var dbPath, dir, outPath string
 	var keep int
@@ -122,17 +166,12 @@ func dbBackupCmd() *cobra.Command {
 			}
 			// **只读打开**：备份命令绝不该顺手迁移用户的库（实测踩过：它会把 v5 升成 v6 再备份，
 			// 备份文件名还写着新版本 —— 你以为是"备份了现在的样子"，其实库已经被改过了）。
-			db, err := store.OpenRead(dbPath)
-			if err != nil {
-				return err
-			}
-			defer db.Close()
-			var dbVer int
-			if err := db.R().QueryRow(`PRAGMA user_version`).Scan(&dbVer); err != nil {
-				return fmt.Errorf("读 user_version: %w", err)
-			}
 			dst := outPath
 			if dst == "" {
+				dbVer, err := schemaVersion(dbPath)
+				if err != nil {
+					return err
+				}
 				if dir == "" {
 					dir = filepath.Join(filepath.Dir(dbPath), ".backups")
 				}
@@ -155,8 +194,9 @@ func dbBackupCmd() *cobra.Command {
 				return fmt.Errorf("%s 已存在（VACUUM INTO 不会覆盖）", dst)
 			}
 			// 路径要当字面量传给 SQL（VACUUM INTO 不支持参数绑定）；只读连接也能跑（读事务内取一致快照）
-			if _, err := db.R().Exec(`VACUUM INTO '` + strings.ReplaceAll(dst, "'", "''") + `'`); err != nil {
-				return fmt.Errorf("VACUUM INTO %s: %w", dst, err)
+			dbVer, err := backupSnapshot(dbPath, dst)
+			if err != nil {
+				return err
 			}
 			fi, err := os.Stat(dst)
 			if err != nil {
@@ -164,9 +204,7 @@ func dbBackupCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "已备份 %s（%.1f MB，schema v%d）\n", dst, float64(fi.Size())/(1<<20), dbVer)
-			// 留一张"冻结名片"：`bench eval/inject` 的活库守卫读它，于是留存下来复量时
-			// 不会被当成活库拦下（快照自己声明身份，比让守卫猜路径可靠得多）。
-			if err := writeSnapshotMarker(dst, dbPath, dbVer); err != nil {
+			if _, err := os.Stat(dst + ".snapshot"); err != nil {
 				fmt.Fprintf(out, "（快照名片没写上：%v —— 复量时可能被当成活库，需要 --allow-live）\n", err)
 			}
 			if outPath != "" {

@@ -737,3 +737,112 @@ func TestBenchBaselineNormalizedTrace(t *testing.T) {
 		t.Fatalf("--json 要同时给归一值与盘上原值：\n%s", js)
 	}
 }
+
+// TestPromoteKeepsRerankRaw promote 是唯一跨库写通道：必须搬**盘上原值**，不能搬归一后的视图。
+//
+// 2026-12-08 审查：以前 promote 用 LatestBenchResults 归一后的 r.Rerank/r.RerankDegraded 落库，
+// 源库 base 行 on-local/9 经搬运变成 off/0，"按档位归一"的提示与原证据同时消失。
+func TestPromoteKeepsRerankRaw(t *testing.T) {
+	dir := t.TempDir()
+	snapPath := filepath.Join(dir, "snap.db")
+	snap, err := store.Open(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snap.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", []store.BenchResult{
+		{Kind: "合计", N: 10, Hit1: 5, Hit3: 8, Hit8: 9},
+	}, 100, store.BenchProvenance{Version: version, Commit: commit, Snapshot: snapPath,
+		Rerank: "on-local", RerankDegraded: 9}); err != nil {
+		t.Fatal(err)
+	}
+	snap.Close()
+
+	livePath := filepath.Join(dir, "live.db")
+	live, err := store.Open(livePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.Close()
+
+	if out, err := runCLI(t, "bench", "baseline", "--db", livePath, "--promote", snapPath); err != nil {
+		t.Fatalf("promote: %v\n%s", err, out)
+	}
+	// 目标库盘上应是原值（不是归一后的 off/0）
+	db, err := store.OpenRead(livePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var state string
+	var degraded int
+	if err := db.R().QueryRow(`SELECT rerank_state, rerank_degraded FROM bench_results`).Scan(&state, &degraded); err != nil {
+		t.Fatal(err)
+	}
+	if state != "on-local" || degraded != 9 {
+		t.Fatalf("promote 应保留盘上原值 on-local/9，实际 %q/%d", state, degraded)
+	}
+	// 读视图仍是 off/0，且原值在 raw 里（列表会显示"按档位归一"）
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Rerank != "off" || rows[0].RerankRaw != "on-local" || rows[0].RerankDegradedRaw != 9 {
+		t.Fatalf("读视图应 off + 原值 on-local/9：%+v", rows)
+	}
+}
+
+// TestBenchAutoFreezeRunPromote `bench auto`：冻结快照 → 在快照上跑 → 搬回活库。
+//
+// 为什么要有它（2026-12-08 审查）：maintain 与 UI 以前直接 spawn `bench eval/sweep --db 活库`，
+// 会被 guardLiveDB/preflight 拒，后台任务注定失败。这条用例把整条链走一遍。
+func TestBenchAutoFreezeRunPromote(t *testing.T) {
+	t.Setenv("MNEMO_PREFLIGHT", "0") // 不依赖机器负载
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	dbPath, _ := fixtureDB(t)
+	set := filepath.Join(t.TempDir(), "auto.jsonl")
+	body := `{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000-aaaa-bbbb-cccc-dddddddddddd"}
+`
+	if err := os.WriteFile(set, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCLI(t, "bench", "auto", "--db", dbPath, "--set", set, "--quiet")
+	if err != nil {
+		t.Fatalf("bench auto: %v\n%s", err, out)
+	}
+	for _, want := range []string{"已冻结快照", "已把", "搬回"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("输出缺 %q（要能看出走了快照链路）：\n%s", want, out)
+		}
+	}
+	// 快照落在 MNEMO_HOME/weekly-snap，且带冻结名片（preflight 靠它认快照）
+	snaps, err := filepath.Glob(filepath.Join(os.Getenv("MNEMO_HOME"), "weekly-snap", "mnemo-*.db"))
+	if err != nil || len(snaps) != 1 {
+		t.Fatalf("应留下 1 份快照：%v %v", snaps, err)
+	}
+	if _, ok := readSnapshotMarker(snaps[0]); !ok {
+		t.Fatalf("快照缺冻结名片：%s", snaps[0])
+	}
+	// 活库拿得到成绩（promote 成功），且 created_at 是测量时刻（不是搬进去的 now）
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *store.BenchResult
+	for i := range rows {
+		if rows[i].Kind == "合计" && filepath.Base(rows[i].Set) == "auto.jsonl" {
+			got = &rows[i]
+		}
+	}
+	if got == nil {
+		t.Fatalf("活库里没有 auto.jsonl 的成绩：%+v", rows)
+	}
+	if got.N != 1 || got.Hit1 != 1 {
+		t.Fatalf("成绩不对：%+v", got)
+	}
+}

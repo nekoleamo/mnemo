@@ -74,6 +74,7 @@ func benchCmd() *cobra.Command {
 	}
 	c.AddCommand(calibrateCmd(), benchVerifyCmd(), contaminateCmd(), benchNeedlesCmd(), benchEvalCmd(), benchMemoryCmd(), benchMemoryGenCmd(),
 		benchDocCmd(), benchDeepCmd(), benchDistillCmd(), benchTitlefitCmd(), benchScheduleCmd(), benchSweepCmd(),
+		benchAutoCmd(),
 		benchInjectCmd(), benchRelSetCmd(), benchLabelCmd(), benchFactlaneCmd(), benchReflectCmd(),
 		benchBaselineCmd(), benchPreflightCmd())
 	return c
@@ -1830,9 +1831,19 @@ func promoteBaseline(live *store.DB, snapPath string) (int, error) {
 		if r.Version == "" {
 			continue // 没签字的不搬：搬过去只是换一堆"不可归因"
 		}
+		// 口径要用**盘上原值**（RerankRaw/RerankDegradedRaw）。读路径会把 base 行的错口径
+		// 归一成 off/0；promote 是唯一跨库写通道，用归一后的值搬就等于“改写历史”并把
+		// 不可归因的证据（原状态 + 降级次数）一起抹掉（2026-12-08 审查）。
+		rerank, degraded := r.Rerank, r.RerankDegraded
+		if r.RerankRaw != "" {
+			rerank = r.RerankRaw
+		}
+		if r.RerankDegradedRaw > 0 {
+			degraded = r.RerankDegradedRaw
+		}
 		g := group{r.Set, r.Tier, r.Mode, store.BenchProvenance{
 			Version: r.Version, Commit: r.Commit, BinPath: r.BinPath, Snapshot: r.Snapshot,
-			Rerank: r.Rerank, RerankDegraded: r.RerankDegraded}}
+			Rerank: rerank, RerankDegraded: degraded}}
 		if _, ok := groups[g]; !ok {
 			order = append(order, g)
 		}

@@ -300,8 +300,8 @@ func (s *uiServer) benchRunConfirmVM(base string) (uiConfirm, error) {
 	vm := uiConfirm{
 		Action:  "bench",
 		Heading: "跑一次评测：" + trimJSONL(filepath.Base(abs)) + "？",
-		Detail: "后台跑 `mnemo bench eval --set " + filepath.Base(abs) + " --save`，" +
-			"成绩落本机库（只影响这一台机器的评测记录，不改任何语料）。",
+		Detail: "后台跑 `mnemo bench auto --set " + filepath.Base(abs) + "`：先冻结一份快照，" +
+			"在快照上评测，成绩再搬回本机库（只影响这台机器的评测记录，不改语料，也不在活库上量）。",
 		Effect: "档位跟着界面进程走：" + string(t) + "（" + from + "）—— 现在起的就是这一档写的成绩。" +
 			"单集通常 20–40 秒；跑起来后这一页只会显示状态，不等结果。",
 		PostTo: "/trend/run",
@@ -337,7 +337,7 @@ func (s *uiServer) runBench(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	// 先记时间再 spawn：spawn 失败也要留下痕迹（页面上会显示"疑似失败"而不是什么都没有）
-	if !spawnBenchFn("bench", "eval", "--db", s.dbPath, "--set", abs, "--save") {
+	if !spawnBenchFn("bench", "auto", "--db", s.dbPath, "--set", abs) {
 		http.Redirect(w, r, "/trend?ok=bench-fail", http.StatusSeeOther)
 		return nil
 	}

@@ -284,12 +284,15 @@ func maintainCmd() *cobra.Command {
 			//      而"每周手动跑一次"是会忘的（§41 的教训）。杀进后台，不等它。
 			if due := evalDue(db); len(due) > 0 {
 				// 一个子进程按顺序跑完所有过期的集：并发起 N 个子进程会互相抢同一个库 + 同一份重排服务。
-				if spawnSelf("bench", "sweep", "--db", dbPath, "--files", strings.Join(due, ","), "--save", "--quiet") {
+				// 走 `bench auto`（冻结快照 → 在快照上跑 → 搬回），不要直接 `bench eval --db 活库`：
+				// 后者会被 guardLiveDB 与 preflight 拒（2026-12-08 审查）。
+				if spawnSelf("bench", "auto", "--db", dbPath, "--files", strings.Join(due, ","), "--quiet") {
 					names := make([]string, 0, len(due))
 					for _, f := range due {
 						names = append(names, filepath.Base(f))
 					}
-					notes = append(notes, fmt.Sprintf("评测已在后台跑 %d 套：%s", len(due), strings.Join(names, " ")))
+					notes = append(notes, fmt.Sprintf("评测已在后台跑 %d 套：%s（冻结快照上量，完了搬回；日志 %s）",
+						len(due), strings.Join(names, " "), benchAutoLogPath()))
 				}
 			}
 
@@ -622,7 +625,14 @@ func strconvItoi(s string) int {
 	return n
 }
 
+// benchAutoLogPath 后台评测的日志（spawnSelf 的 stdout/stderr 都落这里）。
+func benchAutoLogPath() string { return filepath.Join(dataRoot(), "trend", "bench-auto.log") }
+
 // spawnSelf 起一个脱离的子进程跑自己（与维护 spawn 同一套：立刻返回、不等待）。
+//
+// 输出去向：以前 Stdout/Stderr 全 nil，后台评测失败只剩界面上那句"疑似失败"，
+// 原因一点不剩（2026-12-08 审查）。现在一律追加写 trend/bench-auto.log，
+// 调用方的提示里带上路径。
 func spawnSelf(args ...string) bool {
 	exe, err := os.Executable()
 	if err != nil {
@@ -631,11 +641,25 @@ func spawnSelf(args ...string) bool {
 	cmd := exec.Command(exe, args...)
 	cmd.Env = os.Environ()
 	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
 	cmd.SysProcAttr = detachedProcAttr()
+	var logFile *os.File
+	if p := benchAutoLogPath(); p != "" {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err == nil {
+			if f, ferr := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); ferr == nil {
+				logFile = f
+				fmt.Fprintf(f, "\n=== %s mnemo %s ===\n", time.Now().Format("2006-01-02T15:04:05"), strings.Join(args, " "))
+				cmd.Stdout, cmd.Stderr = f, f
+			}
+		}
+	}
 	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			logFile.Close()
+		}
 		return false
+	}
+	if logFile != nil {
+		logFile.Close() // 子进程已拿到自己的句柄
 	}
 	go func() { _ = cmd.Wait() }()
 	return true

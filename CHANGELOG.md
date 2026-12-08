@@ -15,6 +15,12 @@
   非代码回归）。
   `bench baseline` 的地板身份改成「版本 + commit」（dev 构建不再互相冒充同版本地板），
   `--promote` 保留原 `created_at`（以前搬运会把过期成绩刷成刚跑过，过期判定永远不触发）。
+- **后台自动评测只走快照链路（`mnemo bench auto`）**：`maintain` 的定期评测与界面「跑一次」
+  以前直接 spawn `bench eval/sweep --db <活库>` —— 被 `guardLiveDB` 与 preflight 拒，
+  后台任务注定失败，而 spawn 的 stdout/stderr 全丢，界面上只剩"疑似失败"。新增
+  `bench auto`：冻结快照（weekly-snap，带名片）→ 在快照上跑 → `--promote` 搬回；
+  子进程输出落 `trend/bench-auto.log`。`promote` 同时改为搬**盘上原值**
+  （`rerank_state` 与降级条数），归一只是读视图，证据不再被抹掉。
 - **重排口径落库（schema v23，迁移自动）**：`bench_results` 新增 `rerank_state`
   （off / on-local / on-remote）与 `rerank_degraded`（本次降级次数）。以前「重排开没开」
   只有环境变量里有，事后看库只能猜；服务忙时整批降级（实测 paraphrase 23→20）也会被读成

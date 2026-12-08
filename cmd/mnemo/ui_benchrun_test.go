@@ -61,7 +61,7 @@ func TestUIBenchRunConfirm(t *testing.T) {
 		t.Fatalf("确认页应 200，实际 %d：%s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"needles-950", "--save", "档位跟着界面进程走", `action="/trend/run"`} {
+	for _, want := range []string{"needles-950", "bench auto", "冻结一份快照", "档位跟着界面进程走", `action="/trend/run"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("确认页缺 %q：\n%s", want, body)
 		}
@@ -92,9 +92,9 @@ func TestUIBenchRunSpawnsOnce(t *testing.T) {
 	if len(*calls) != 1 {
 		t.Fatalf("应 spawn 一次，实际 %d：%v", len(*calls), *calls)
 	}
-	// 参数从白名单拼出：必须带 --save（否则成绩不落库，页面永远显示"在跑"）
+	// 参数从白名单拼出：必须走 `bench auto`（活库上直接 eval 会被守门拒掉）
 	got := (*calls)[0]
-	for _, want := range []string{"bench eval", "--save", "needles-950.jsonl", s.dbPath} {
+	for _, want := range []string{"bench auto", "--set", "needles-950.jsonl", s.dbPath} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("spawn 参数缺 %q：%s", want, got)
 		}

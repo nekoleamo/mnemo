@@ -850,7 +850,7 @@ func (s *uiServer) maintainConfirmVM() uiConfirm {
 		for _, f := range due {
 			names = append(names, filepath.Base(f))
 		}
-		steps = append(steps, fmt.Sprintf("评测到期 %d 套：后台按顺序跑（%s，不等结果）",
+		steps = append(steps, fmt.Sprintf("评测到期 %d 套：后台按顺序跑（%s，冻结快照上量、完了搬回，不等结果）",
 			len(due), strings.Join(names, " ")))
 	}
 	return uiConfirm{

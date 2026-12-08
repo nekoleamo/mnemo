@@ -190,3 +190,27 @@ func mustOnlyRow(t *testing.T, db *DB) BenchResult {
 	}
 	return rows[0]
 }
+
+// TestBenchRerankDegradedRawKept 归一成 off 时也要保留原降级条数。
+//
+// 2026-12-08 审查：promote 用归一后的值搬库，把"盘上 on-local/9"变成"off/0"，
+// 连"这组数当时降级了 9 次"的证据一起抹掉。原值必须两边都留（state + degraded）。
+func TestBenchRerankDegradedRawKept(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SaveBenchResults("/x/n.jsonl", "base", "", []BenchResult{
+		{Kind: "合计", N: 1, Hit1: 1},
+	}, 1, BenchProvenance{Version: "v9", Commit: "abc", Rerank: "on-local", RerankDegraded: 9}); err != nil {
+		t.Fatal(err)
+	}
+	r := mustOnlyRow(t, db)
+	if r.Rerank != "off" || r.RerankDegraded != 0 {
+		t.Fatalf("视图值应是 off/0：%+v", r)
+	}
+	if r.RerankRaw != "on-local" || r.RerankDegradedRaw != 9 {
+		t.Fatalf("原始值要完整保留（on-local/9），拿到 %q/%d", r.RerankRaw, r.RerankDegradedRaw)
+	}
+}
