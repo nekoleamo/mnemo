@@ -234,12 +234,19 @@ def load_private_words():
     return words
 
 
-def first_hit_line(rx, text):
-    """第一次命中私有词的行号（1 起）；只给行号，不回显命中词。"""
+def hit_lines(rx, text, limit=5):
+    """命中私有词的行号（1 起，最多 limit 个）；只给行号，不回显命中词。
+
+    为什么给全部（而不是只给第一处）：一个文件命中两次时，修掉第一处后仍会红，
+    而报告里只有第 1 行 —— 复查的人还得把整个文件再搜一遍，行号就白加了。
+    """
+    out = []
     for i, ln in enumerate(text.splitlines(), 1):
         if rx.search(ln):
-            return i
-    return 1
+            out.append(i)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def private_word_rx(words):
@@ -325,10 +332,12 @@ def check_personal(files, rep):
             t = read_text(f)
             n = len(rx.findall(t))
             if n:
-                # 带**首个命中行号**：只报"哪个文件"时，复查得把整个文件再搜一遍
-                # （2026-12-08：docs/实测与基线.md 命中一次就挡住了整条发布）。
+                # 带**命中行号**（最多 5 个，超出加 …）：只报"哪个文件"时，复查得把整个
+                # 文件再搜一遍（2026-12-08：docs/实测与基线.md 命中一次就挡住整条发布）。
                 # 只给行号，**不回显命中词**。
-                hits.append(f"{f}:{first_hit_line(rx, t)}（×{n}）")
+                lns = hit_lines(rx, t)
+                where = ",".join(str(x) for x in lns) + ("…" if len(lns) >= 5 else "")
+                hits.append(f"{f}:{where}（×{n}）")
         rep.add("3d. 本机私有词", BAD if hits else OK,
                 f"词表 {len(words)} 个词，命中：" + "、".join(hits[:6]) if hits
                 else f"本机私有词表（{len(words)} 个词）：0 命中")
@@ -570,6 +579,11 @@ def selftest():
     }
     want("私有词表能报（词只在外部词表，不在源码）",
          bool(private_word_rx(["testsecretprod"]).search("x testsecretprod y")))
+    want("命中行号要报全部（不只第一处）",
+         hit_lines(private_word_rx(["testsecretprod"]),
+                   "x\ntestsecretprod y\nz testsecretprod") == [2, 3])
+    want("命中行号超过 5 处时截断", len(hit_lines(private_word_rx(["testsecretprod"]),
+                                             "\n".join(["testsecretprod"] * 9))) == 5)
     want("私有词表为空时正则不误报", private_word_rx([]) is None)
     for name, (text, fn) in dirty.items():
         want(f"{name}：造脏能报", fn(text))
