@@ -291,8 +291,12 @@ func TestUIMaintainConfirmSaysWhatItWillDo(t *testing.T) {
 		t.Fatalf("bench schedule: %v\n%s", err, out)
 	}
 	body = doUI(t, h, "GET", "/maintain/confirm", uiTestHost).Body.String()
-	// 文案随多集登记改了：现在要说清"到期几套、按顺序跑"（以前只可能有一套）
-	if !strings.Contains(body, "评测到期") || !strings.Contains(body, "后台按顺序跑") {
-		t.Fatalf("登记了定期评测应写明会后台按顺序跑：\n%s", body)
+	// 文案随多集登记改了：现在要说清"到期几套、按顺序跑"（以前只可能有一套）。
+	// 只查两个子串太弱 —— 把套数或集名整个删掉照样通过（2026-12-08 审查），
+	// 所以这里连套数与集 basename 一起断言。
+	for _, want := range []string{"评测到期", "后台按顺序跑", "1 套", filepath.Base(setPath)} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("登记了定期评测的确认页应含 %q（套数/集名缺失就是退化了）：\n%s", want, body)
+		}
 	}
 }

@@ -165,6 +165,19 @@ func srcAddCmd(dbPath *string) *cobra.Command {
 			if st, err := os.Stat(root); err != nil || !st.IsDir() {
 				return fmt.Errorf("--root 不是目录：%s", root)
 			}
+			// 归一成绝对路径再写盘（2026-12-08 审查）：`--root .` 原样写进 yaml 之后，
+			// Spec.RootDir() 会按**每次调用的 cwd** 展开 —— 从 launchd / 别的目录索引时
+			// 静默收到 0 个文件，正是这条命令想避免的那种"成功但索引 0 条"。
+			if abs, aerr := filepath.Abs(root); aerr == nil {
+				root = abs
+			}
+			// 内置源 id 不许被静默顶替（2026-12-08 审查）：sources.load() 是「用户目录覆盖
+			// 内置同名源」，写一份 pi.yaml 就会把主力的 pi 采集指到别的目录，还顺手丢掉它
+			// 内置的 env 覆盖（MNEMO_PI_ROOT），而 src check 把 pi 当内置源、跳过体量检查，
+			// 于是错了也无处可见。要这么干必须显式 --force 并知道代价。
+			if isBuiltinSourceID(id) && !force {
+				return fmt.Errorf("%q 是内置源 id：写同名 yaml 会顶替内置定义（默认根 + MNEMO_*_ROOT 覆盖全部失效）。换个 id，或确认代价后加 --force", id)
+			}
 			base = strings.TrimSpace(base)
 			if base == "" {
 				base = "pi"
@@ -194,6 +207,11 @@ func srcAddCmd(dbPath *string) *cobra.Command {
 				return err
 			}
 			defer db.Close()
+			if k := kindOrDefault(kind); k != "jsonl" {
+				// 库侧的 kind 没人校验，写的 yaml 里却是 `kind: jsonl`（模板原值）——
+				// 两边记的采集类型互相矛盾（2026-12-08 审查）。目前只支持 jsonl，直接拒。
+				return fmt.Errorf("--kind 目前只能是 jsonl（拿到 %q）", k)
+			}
 			if err := db.UpsertSource(store.Source{ID: id, Kind: kindOrDefault(kind), Root: root}); err != nil {
 				return err
 			}
@@ -233,7 +251,10 @@ func rewriteSourceHeader(doc, id, root string) (string, error) {
 			seen["label"] = true
 			continue
 		case "root":
-			out = append(out, "root: "+root)
+			// root 必须按 YAML 字符串转义（2026-12-08 审查）：原样拼接时 `--root "/tmp/a #b"`
+			// 会被 `#` 截断、含 `": "` 的路径会让 yaml 解析失败，而命令照样打印"已登记"，
+			// 那个源随后从 sources.All() 里消失 —— 两种都是静默失败。
+			out = append(out, "root: "+yamlString(root))
 			seen["root"] = true
 			continue
 		case "env":
@@ -247,5 +268,46 @@ func rewriteSourceHeader(doc, id, root string) (string, error) {
 			return "", fmt.Errorf("内置模板里没有 %s 行（源码变过？）", k)
 		}
 	}
-	return strings.Join(out, "\n"), nil
+	text := strings.Join(out, "\n")
+	// 落盘前用同一套解析器回读一遍：解析不了就别写文件（写坏了比不写更糟）。
+	if err := sources.ValidateYAML([]byte(text), id+".yaml"); err != nil {
+		return "", fmt.Errorf("生成的 yaml 解析不了（内部错误）：%w", err)
+	}
+	return text, nil
+}
+
+// yamlString 把一个字符串写成 YAML 双引号标量（反斜杠、引号、控制字符都转义）。
+//
+// 不用裸标量的原因：路径里出现 `#` `:` 空格 开头字符时，裸写会被截断或直接解析失败。
+func yamlString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 {
+				b.WriteString(fmt.Sprintf(`\x%02x`, r))
+				continue
+			}
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// isBuiltinSourceID 是否内置源 id（pi / claude / codex，与 --base 的取值同一批）。
+func isBuiltinSourceID(id string) bool {
+	_, ok := sources.BuiltinYAML(id)
+	return ok
 }

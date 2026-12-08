@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -51,6 +52,11 @@ func injectCmd() *cobra.Command {
   echo "$USER_MESSAGE" | mnemo inject --db ~/.mnemo/mnemo.db --budget 1200   # 默认值见 DefaultInjectBudget`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// --hook 拼错不许静默落回默认值（2026-12-08 审查）：NormalizeHook 会把未知值变成
+			// session_start，于是"手动跑却记成钩子"这种最不该出现的组合被当成正常结果记账。
+			if h := strings.TrimSpace(injectHook); h != "" && !slices.Contains(store.HookNames, h) {
+				return fmt.Errorf("--hook 只能是 %s（拿到 %q）", strings.Join(store.HookNames, " / "), injectHook)
+			}
 			q := strings.Join(args, " ")
 			if strings.TrimSpace(q) == "" {
 				raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 64<<10))
@@ -114,7 +120,7 @@ func injectCmd() *cobra.Command {
 					Bytes: len(rendered), LatencyMS: r.LatencyMS, Sids: r.Sids,
 					// 会话归属 + 判别片段：这两个字段是"注入采纳率"的唯一依据（mnemo feedback adopt）。
 					// harness 不传 --session 时 session 为空，那条注入仍会记账，只是无法判采纳。
-					Session: sessionID, Hook: store.NormalizeHook(injectHook),
+					Session: sessionID, Hook: injectHookOf(injectHook),
 					Entrance: injectEntrance(injectHook), Keys: store.InjectKeys(rendered, 6),
 				})
 			}
@@ -137,8 +143,11 @@ func injectCmd() *cobra.Command {
 	c.Flags().StringVar(&project, "project", "", "笔记排序偏向的项目（默认取当前目录名）")
 	c.Flags().StringVar(&exclFile, "exclude-sessions", "",
 		"评测用：排除这些会话（一行一个 id；空 = 不排除。出题会话里原样写着评测问题，不排掉会顶掉真值）")
-	c.Flags().StringVar(&injectHook, "hook", store.HookSessionStart,
-		"注入时机：session_start / per_turn / mcp / cli（钩子与 MCP 传真实值；采纳率按它分锅）")
+	// 默认空 = 人手动跑：Hook 与 Entrance 一起按 cli 记（2026-12-08 审查）。
+	// 以前默认 session_start，于是 injectEntrance 的 ""→cli 分支永远走不到，手动注入被记成
+	// 钩子触发的"会话开头"，把最难的时机污染成调试噪声。
+	c.Flags().StringVar(&injectHook, "hook", "",
+		"注入时机：session_start / per_turn / mcp / cli（钩子与 MCP 传真实值；不传 = 手动跑，记 cli）")
 	c.Flags().StringVar(&sessionID, "session", "",
 		"当前 harness 会话 id（pi 的 ctx.sessionManager.getSessionId()）—— 记账用，`mnemo feedback adopt` 靠它对上\"后来发生了什么\"")
 	c.Flags().BoolVar(&asJSON, "json", false, "输出结构化结果 `{empty,items,bytes,budget}`（脚本/探针用；文本路径不变）")
@@ -672,6 +681,17 @@ func noteIDOf(pseudo string) (int64, bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+// injectHookOf --hook 的记账值：不传 = 人手动跑（cli），与 injectEntrance 同一个源。
+//
+// 以前直接 NormalizeHook("") —— 空串被归成 session_start，手动注入于是被记成"会话开头"
+// 的钩子注入（2026-12-08 审查）。
+func injectHookOf(hook string) string {
+	if strings.TrimSpace(hook) == "" {
+		return store.HookCLI
+	}
+	return store.NormalizeHook(hook)
 }
 
 // injectEntrance 注入时机 → 查询入口（两条轴各自独立，但注入这条路上它们一一对应）：

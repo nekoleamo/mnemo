@@ -376,6 +376,15 @@ func expandHome(p string) string {
 }
 
 // filenameRe 文件名 id 正则（没配就返回一个永不匹配的表达式）。
+// ValidateYAML 用与加载完全同一套解析器校验一段源声明。
+//
+// 给 `mnemo src add` 用：生成的 yaml 先回读一遍再落盘 —— 写坏了比不写更糟（那个源会
+// 从 sources.All() 里消失，而命令已经打印过"已登记"）。
+func ValidateYAML(raw []byte, origin string) error {
+	_, err := parse(raw, origin)
+	return err
+}
+
 func (s Spec) filenameRe() *regexp.Regexp {
 	if s.re == nil {
 		return neverRe

@@ -200,14 +200,21 @@ func benchInjectCmd() *cobra.Command {
 			// 语义判官（可选）：字面口径会把改写措辞记成漏，这两个数要一起看。
 			var judgeYes, judgeN, judgeSkipped int
 			if strings.TrimSpace(judgeCmd) != "" {
-				judgeYes, judgeN, judgeSkipped, err = judgeInjectRows(rows, judgeCmd)
+				var judgeSent int
+				judgeYes, judgeN, judgeSkipped, judgeSent, err = judgeInjectRows(cmd.Context(), rows, judgeCmd)
 				if err != nil {
 					return err
 				}
-				// 一条有效结论都没有 = 判官其实没工作（文件存在但内容空/格式不认识）。
-				// 静默会让"没跑"看起来像"跑完了"，正是 CHANGELOG 承诺的"失败不静默"（审查 D4）。
-				if judgeN == 0 {
-					return fmt.Errorf("判官没有给出任何有效结论（%d 条未回）：检查 --judge-cmd 的输出格式（应为每行 {\"i\",\"k\",\"out\":\"YES|NO\"}）", judgeSkipped)
+				// "送出去 0 条"与"送了但一条没回"必须分开（2026-12-08 审查）：
+				// 集里没有 expect_facts 是合法输入（字段可选），以前 judgeN==0 一律报错，
+				// 连字面口径的结果与 --save 落库一起被中断，报错还指向"检查判官输出格式"。
+				switch {
+				case judgeSent == 0:
+					fmt.Fprintf(out, "本集没有 expect_facts：跳过语义判官（字面口径照常）\n")
+				case judgeN == 0:
+					// 一条有效结论都没有 = 判官其实没工作（文件存在但内容空/格式不认识）。
+					// 静默会让"没跑"看起来像"跑完了"，正是 CHANGELOG 承诺的"失败不静默"（审查 D4）。
+					return fmt.Errorf("判官没有给出任何有效结论（送出 %d 条，%d 条未回）：检查 --judge-cmd 的输出格式（应为每行 {\"i\",\"k\",\"out\":\"YES|NO\"}）", judgeSent, judgeSkipped)
 				}
 			}
 			summary := map[string]any{
@@ -370,12 +377,14 @@ type factVerdict struct {
 // 为什么不能直接存（2026-12-08 审查 D4）：`judge_cmd` 会写进 meta 并被 `doctor` 打印，
 // 而用户可能把 token 拼在命令里（`--key sk-…`）。既进库又上屏，等于双重泄漏面。
 func redactJudgeCmd(cmd string) string {
-	c := oneLine(cmd, 120)
-	if c == "" {
+	// 顺序不能反（2026-12-08 审查）：先截断会把跨过边界的 key 切成残片，而 redact 的
+	// sk-/ghp_/AKIA 模式都要求足够长度 —— 残片匹配不上就原样进库、被 doctor 打到屏上。
+	// 打码是定长替换（sk-***），先打码再截断语义不变。
+	red, _ := redact.Apply(strings.TrimSpace(cmd))
+	if red == "" {
 		return ""
 	}
-	red, _ := redact.Apply(c)
-	return red
+	return oneLine(red, 120)
 }
 
 // judgePrompt 判官看到的问法（固定模板，别让调用方自己编：不固定的提问等于每次换一把尺）。
@@ -411,35 +420,62 @@ func judgeVerdict(out string) (hit bool, ok bool) {
 			return p == "YES", true
 		}
 	}
-	// 兜底扫描有一条**排除规则**（2026-12-08 审查 D4）：判官常把记忆块原文抄回来，
-	// 块里可能就写着 "YES"（"记忆块里的 YES 只是示例，实际不匹配"）—— 在全文里找会把
-	// "没命中"判成命中，错向是**抬高**指标。所以先丢掉"引用性质"的行（含 记忆块/原文/
-	// 引用/待查句），再看剩下内容的前 200 个字符。
-	var kept []string
-	for _, ln := range strings.Split(clean, "\n") {
-		if strings.Contains(ln, "记忆块") || strings.Contains(ln, "原文") ||
-			strings.Contains(ln, "引用") || strings.Contains(ln, "待查句") {
-			continue
-		}
-		kept = append(kept, ln)
-	}
-	head := strings.Join(kept, "\n")
+	// 兜底扫描有**引用排除**（2026-12-08 审查 D4）：判官常把提示词与记忆块原文抄回来，
+	// 块正文里的 "YES"（"记忆块里的 YES 只是示例，实际不匹配"）会把"没命中"判成命中。
+	// 以前的实现是"跳过含标记的行"，块正文本身没有标记，照样留在里面 —— 等于没排除。
+	// 现在只扫**第一个引用标记之前**的部分（判官的结论在块前面）。
+	head := beforeQuoteEcho(clean)
 	if len(head) > 200 {
 		head = head[:200]
 	}
-	for _, p := range []string{"YES", "NO"} {
-		if reMark(p).MatchString(head) {
-			return p == "YES", true
-		}
-	}
-	// 中文判断词：先看否定（"不匹配"里也含"匹配"）
-	if strings.Contains(clean, "不匹配") || strings.Contains(clean, "无关") || strings.Contains(clean, "没有") || strings.Contains(clean, "不符合") {
+	// 英文标记按**最早出现**取（以前先查 YES：同一段里更早的 NO 会被后面的 YES 覆盖）。
+	iYes, iNo := reMark("YES").FindStringIndex(head), reMark("NO").FindStringIndex(head)
+	switch {
+	case iYes != nil && (iNo == nil || iYes[0] < iNo[0]):
+		return true, true
+	case iNo != nil:
 		return false, true
 	}
-	if strings.Contains(clean, "匹配") || strings.Contains(clean, "相关") || strings.Contains(clean, "符合") {
+	// 中文判断词：同样只扫 head，并按最早出现的那个定正负。
+	// 「不匹配」里含「匹配」，但它的起始位置更靠前，所以最早出现规则天然判成否定 ——
+	// 不再需要"否定词整体优先"那种会把「匹配。块里没有相反说法」判成 NO 的写法。
+	iPos := firstOfAny(head, []string{"匹配", "相关", "符合", "一致"})
+	iNeg := firstOfAny(head, []string{"不匹配", "无关", "没有", "不符合", "不一致"})
+	switch {
+	case iPos >= 0 && (iNeg < 0 || iPos < iNeg):
 		return true, true
+	case iNeg >= 0:
+		return false, true
 	}
 	return false, false
+}
+
+// beforeQuoteEcho 砍掉"提示词回显 + 记忆块正文"这一段。
+//
+// 只认**行首**是标记的行（`记忆块：` / `待查句：` / `原文：` / `引用：`）：判官常把模板抄
+// 回来，块正文于是原样跟在后面；而"根据提供的记忆块，……"这类推理行不以标记开头，不该被砍。
+func beforeQuoteEcho(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, ln := range lines {
+		t := strings.TrimLeft(strings.TrimSpace(ln), "*`:#>- \t")
+		for _, m := range []string{"记忆块", "待查句", "原文", "引用"} {
+			if strings.HasPrefix(t, m) {
+				return strings.Join(lines[:i], "\n")
+			}
+		}
+	}
+	return s
+}
+
+// firstOfAny 这几个词里最早出现的那个的位置（-1 = 都没有）。
+func firstOfAny(s string, words []string) int {
+	best := -1
+	for _, w := range words {
+		if i := strings.Index(s, w); i >= 0 && (best < 0 || i < best) {
+			best = i
+		}
+	}
+	return best
 }
 
 func reMark(p string) *regexp.Regexp {
@@ -451,20 +487,22 @@ func reMark(p string) *regexp.Regexp {
 // 两段式与 llm_cmd 同形状（{in}/{out} 占位，一条命令吃一整批）：判官可以是免费通道脚本，
 // 也可以是更强的模型，仓库不绑死实现。判官命令失败就**报错**而不是静默记 0 —— 静默 0 会把
 // "判官没跑"写成"语义命中率为 0"，那比不报还坏（2026-12-07 的教训）。
-func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, err error) {
+// 第四个返回值是**送进判官的条数**：集里没有 expect_facts 时它是 0（合法，跳过判官即可），
+// 而"送了却零结论"才是判官坏了 —— 两者不能混成一个 judgeN==0 错误。
+func judgeInjectRows(ctx context.Context, rows []injectRow, cmdTemplate string) (yes, n, failed, sent int, err error) {
 	if len(rows) == 0 {
-		return 0, 0, 0, nil
+		return 0, 0, 0, 0, nil
 	}
 	dir, err := os.MkdirTemp("", "mnemo-judge-")
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	defer os.RemoveAll(dir)
 	inPath := filepath.Join(dir, "in.jsonl")
 	outPath := filepath.Join(dir, "out.jsonl")
 	f, err := os.Create(inPath)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	w := bufio.NewWriter(f)
 	// 逐 (行, fact) 出一条：字面口径判的是"任一 fact 命中"，判官也必须判每一条 ——
@@ -481,19 +519,28 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 			line, _ := json.Marshal(map[string]any{"i": i, "k": k, "payload": payload})
 			w.Write(line)
 			w.WriteByte('\n')
+			sent++
 		}
 	}
 	if err := w.Flush(); err != nil {
 		f.Close()
-		return 0, 0, 0, err
+		return 0, 0, 0, sent, err
 	}
 	f.Close()
+	if sent == 0 {
+		return 0, 0, 0, 0, nil // 整批没有可判的条目：不 spawn 判官
+	}
 
 	bin, args := modelcfg.Run(cmdTemplate, inPath, outPath)
 	if bin == "" {
-		return 0, 0, 0, fmt.Errorf("--judge-cmd 解析为空")
+		return 0, 0, 0, sent, fmt.Errorf("--judge-cmd 解析为空")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	// 接调用方的 ctx（2026-12-08 审查）：以前固定 context.Background()，Ctrl-C / CI 超时后
+	// 判官批处理还会跑满 20 分钟并继续消耗配额。
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = os.Environ()
@@ -502,7 +549,7 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 	// 没回的那些不计入分母（把"判官没答"记成 NO 会把语义命中率往下拽成假数）。
 	of, err := os.Open(outPath)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("判官没写出结果（命令 %v，输出尾：%s）", runErr, lastLine(string(log)))
+		return 0, 0, 0, sent, fmt.Errorf("判官没写出结果（命令 %v，输出尾：%s）", runErr, lastLine(string(log)))
 	}
 	defer of.Close()
 	sc := bufio.NewScanner(of)
@@ -535,7 +582,7 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, sent, err
 	}
 	for i := range rows {
 		r := &rows[i]
@@ -571,5 +618,5 @@ func judgeInjectRows(rows []injectRow, cmdTemplate string) (yes, n, failed int, 
 			yes++
 		}
 	}
-	return yes, n, failed, nil
+	return yes, n, failed, sent, nil
 }

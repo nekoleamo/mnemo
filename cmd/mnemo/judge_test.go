@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -11,6 +13,11 @@ import (
 // 用文件而不是内联命令：modelcfg.Run 走 strings.Fields，带空格的命令拼不出来。
 func writeJudge(t *testing.T, body string) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		// 造出来的是 #!/bin/sh 脚本，Windows 上跑不了 —— 与 writeFakeLLM 同一条跳过规则
+		// （2026-12-08 审查：这三个用例在 Windows 上是失败而不是跳过）。
+		t.Skip("假判官是 sh 脚本，Windows 上不适用")
+	}
 	p := filepath.Join(t.TempDir(), "judge.sh")
 	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
@@ -51,12 +58,16 @@ PY
 		// 行 4：没有 expect_facts → 不进分母
 		{Q: "q4", Got: "没有 expect_facts 的条目"},
 	}
-	yes, n, skipped, err := judgeInjectRows(rows, judge+" {in} {out}")
+	yes, n, skipped, sent, err := judgeInjectRows(context.Background(), rows, judge+" {in} {out}")
 	if err != nil {
 		t.Fatalf("判官非零退出但有结果文件时不该报错：%v", err)
 	}
 	if yes != 2 || n != 3 || skipped != 1 {
 		t.Fatalf("行口径不对：yes=%d n=%d skipped=%d（应为 2/3/1）", yes, n, skipped)
+	}
+	// 送进判官的条数：q0 两条 + q1 一条 + q2 两条 + q3 一条 = 6（q4 没有 expect_facts，不送）
+	if sent != 6 {
+		t.Fatalf("送判官条数不对：%d（应为 6）", sent)
 	}
 	// fact 级诊断：行 0 的第一条 fact 是 NO、第二条是 YES —— 只判 Facts[0] 的实现会算成 NO
 	if len(rows[0].FactJudged) != 2 || rows[0].FactJudged[0].Verdict != "no" || rows[0].FactJudged[1].Verdict != "yes" {
@@ -72,7 +83,7 @@ PY
 // 为什么钉：静默 0 会把"判官没跑"写成"语义命中率 0%"，比不报还坏（2026-12-07 的教训）。
 func TestJudgeInjectRowsFailsLoudly(t *testing.T) {
 	judge := writeJudge(t, "#!/bin/sh\nexit 3\n")
-	_, _, _, err := judgeInjectRows([]injectRow{{Q: "q", Facts: []string{"A"}, Got: "x"}}, judge+" {in} {out}")
+	_, _, _, _, err := judgeInjectRows(context.Background(), []injectRow{{Q: "q", Facts: []string{"A"}, Got: "x"}}, judge+" {in} {out}")
 	if err == nil || !strings.Contains(err.Error(), "判官没写出结果") {
 		t.Fatalf("应报「判官没写出结果」，实际 %v", err)
 	}
@@ -115,5 +126,26 @@ func TestJudgeVerdictIgnoresQuotedBlock(t *testing.T) {
 	// 结论在开头就说得清时照常判
 	if hit, ok := judgeVerdict("YES —— 记忆块里确实写了这条"); !ok || !hit {
 		t.Fatalf("开头明确的 YES 应判命中")
+	}
+}
+
+// TestJudgeVerdictQuotedBlockAndPolarity 判官把记忆块正文抄回来时，块里的 YES/相关不算结论。
+//
+// 为什么钉（2026-12-08 审查）：以前"排除引用行"只跳带标记的行，块正文没有标记，原样参与
+// 判定 —— 块里写着 YES 或"相关"就会把 NO 翻成 YES（错向是抬高语义命中率）；而否定词整体
+// 优先又会把"匹配。块里没有相反的说法"判成 NO。
+func TestJudgeVerdictQuotedBlockAndPolarity(t *testing.T) {
+	// 结论 NO 在前，回显的块正文里带 YES / 相关：必须判 NO
+	quoted := "NO\n记忆块：\n待查句：沙箱脚本\n原文里写着 YES 和 相关，只是示例，勿当真"
+	if hit, ok := judgeVerdict(quoted); !ok || hit {
+		t.Fatalf("块正文里的 YES/相关不该把结论翻成命中：hit=%v ok=%v", hit, ok)
+	}
+	// 结论里含否定词、但整体是肯定：「匹配。块里没有相反的说法」
+	if hit, ok := judgeVerdict("匹配。记忆块里没有相反的说法"); !ok || !hit {
+		t.Fatalf("含否定词但整体肯定时应判命中：hit=%v ok=%v", hit, ok)
+	}
+	// 同一段里更早的 NO 优先于后面的 YES（以前按列表顺序先查 YES）
+	if hit, ok := judgeVerdict("结论 NO，另有 YES 的示例"); !ok || hit {
+		t.Fatalf("更早出现的标记说了算（这里应是 NO）：hit=%v ok=%v", hit, ok)
 	}
 }

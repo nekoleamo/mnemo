@@ -42,8 +42,6 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	// marker：清扫时靠它把"自己的 Test* 目录"与别的项目区分开（2026-12-08 审查 C2）。
-	_ = os.WriteFile(filepath.Join(dir, testDirMarker), []byte("mnemo cmd/mnemo TestMain\n"), 0o644)
 	// 2) TMPDIR 也钉到测试根下：t.TempDir() 建在 `$TMPDIR/TestXxx<n>`，过去直接落在
 	// 共享 /var/folders/.../T 里，一旦测试进程被 Ctrl-C / -timeout kill，TestMain 不返回、
 	// 子目录也就没人清 —— 2026-12-08 实测累积了 4.5 万个 Test*/mnemo-test-home-*（29 GB）。
@@ -95,25 +93,19 @@ func sweepStaleTestDirs(root string) {
 			continue
 		}
 		dir := filepath.Join(root, name)
+		// 只清本包自己的根目录（前缀是 mnemo 专用的）。以前还试着接管共享 TMPDIR 里的
+		// `Test*` 目录，但条件写成"带 marker"而 t.TempDir() 建的目录里从来没有 marker ——
+		// 那条分支恒假，注释里说的"4.5 万个 Test* 残留"一个也扫不到（2026-12-08 审查）。
+		// 现在 TMPDIR 已钉到自己的根下面，Test* 不会再落到共享目录；历史残留没有可靠标记，
+		// 不猜（别的项目同名目录删错就是事故）。
 		if !strings.HasPrefix(name, "mnemo-test-home-") {
-			// 非 mnemo 自己的目录：必须带 marker 才认（本包 TestMain 会在自建目录里写它）
-			if !strings.HasPrefix(name, "Test") || !hasOurMarker(dir) {
-				continue
-			}
+			continue
 		}
 		if newestMTime(dir, 3).After(cutoff) {
 			continue // 树里刚有文件被写过 = 还在跑，别删
 		}
 		_ = os.RemoveAll(dir)
 	}
-}
-
-// testDirMarker 本包自建测试目录的标记文件（`Test*` 目录不带它就不碰）。
-const testDirMarker = ".mnemo-test-dir"
-
-func hasOurMarker(dir string) bool {
-	_, err := os.Stat(filepath.Join(dir, testDirMarker))
-	return err == nil
 }
 
 // newestMTime 目录树内最新 mtime（深度上限 depth，够覆盖 t.TempDir 的层级）。
@@ -185,12 +177,13 @@ func TestNewestMTimeLooksInside(t *testing.T) {
 	if got := newestMTime(dir, 3); time.Since(got) > time.Hour {
 		t.Fatalf("应看到内层文件的新 mtime（拿到 %v）", got)
 	}
-	// 不带 marker 的 Test* 目录不该被认领（别的项目也叫 TestXxx）
+	// 别的项目的 Test* 目录一律不认领：清扫只按 mnemo-test-home- 前缀认自己的根
+	// （以前那条"带 marker 才认"的分支恒假，删了；见 sweepStaleTestDirs 的注释）。
 	other := filepath.Join(t.TempDir(), "TestOther")
 	if err := os.MkdirAll(other, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if hasOurMarker(other) {
-		t.Fatalf("没有 marker 的目录不该被认领")
+	if strings.HasPrefix(filepath.Base(other), "mnemo-test-home-") {
+		t.Fatalf("测试自己造错了目录名")
 	}
 }
