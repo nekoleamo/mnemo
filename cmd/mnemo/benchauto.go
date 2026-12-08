@@ -49,11 +49,12 @@ func benchAutoCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 
-			// 1) 冻结快照（放到 weekly-snap：与周任务同一处目录、**独立的文件名族**）。
-			// 用 `mnemo-auto-` 前缀而不是 `mnemo-`：周任务的恢复点与 docs 引用的证据快照是那一族，
-			// 两边的清理策略不同（周任务按 mtime 7 天，我们按份数）—— 同族就会被互相删掉。
+			// 1) 冻结快照（放到 weekly-snap：与周任务同一处目录、**互斥的文件名前缀**）。
+			// 必须**不以 `mnemo-` 开头**：周任务的清理是 `find -name 'mnemo-*.db' -mtime +7`，
+			// 只要我们的名字落在那个 glob 里，被成绩行引用的快照过 7 天照样会被它删掉
+			// （2026-12-08 审查：`mnemo-auto-` 仍然匹配该 glob，等于没分开）。
 			dir := filepath.Join(dataRoot(), "weekly-snap")
-			snap := filepath.Join(dir, fmt.Sprintf("mnemo-auto-%s-%d.db", time.Now().Format("20060102-150405"), os.Getpid()))
+			snap := filepath.Join(dir, fmt.Sprintf("bench-auto-%s-%d.db", time.Now().Format("20060102-150405"), os.Getpid()))
 			ver, err := backupSnapshot(dbPath, snap)
 			if err != nil {
 				return fmt.Errorf("冻结快照失败：%w", err)
@@ -110,7 +111,22 @@ func autoBenchReport(buf string, quiet bool) string {
 	}
 	var keep []string
 	for _, ln := range strings.Split(buf, "\n") {
-		if strings.Contains(ln, "合计") || strings.Contains(ln, "失败") {
+		t := strings.TrimSpace(ln)
+		// 「这组数可不可信」的判断依据不能丢：⚠（机器忙 / 重排被拦 / 重排降级）与
+		// 「跳过 N 条」「未计入分母」这类口径行，正是后台日志最该留的东西。
+		switch {
+		case t == "":
+		case strings.HasPrefix(t, "⚠"):
+			keep = append(keep, ln)
+		case strings.Contains(t, "合计"):
+			keep = append(keep, ln)
+		case strings.Contains(t, "失败"):
+			keep = append(keep, ln)
+		case strings.Contains(t, "跳过"):
+			keep = append(keep, ln)
+		case strings.Contains(t, "未计入分母"):
+			keep = append(keep, ln)
+		case strings.Contains(t, "不可归因"):
 			keep = append(keep, ln)
 		}
 	}
@@ -123,8 +139,8 @@ func autoBenchReport(buf string, quiet bool) string {
 // pruneBenchSnapshots 只留最近 keep 份**自动评测快照**（mnemo-auto-*.db）。
 //
 // 两个边界（2026-12-08 审查）：
-//   - 只碰自己的文件名族。周任务的恢复点与 docs 引用的证据快照是 `mnemo-*.db` 那一族，
-//     用 mtime 7 天策略清；同族按份数删会把它们连 .snapshot 一起删掉。
+//   - 只碰自己的文件名族 `bench-auto-*.db`。它与周任务的 `mnemo-*.db` glob **互斥** ——
+//     光是不叫 mnemo- 还不够只靠我们自己约定：周任务的 find 不看引用关系。
 //   - 被 bench_results 引用的快照一律不删（db_snapshot 指向它，删了地板行就指向空气）。
 func pruneBenchSnapshots(dir string, keep int, current, liveDB string) {
 	referenced, ok := snapshotsReferencedBy(liveDB)
@@ -138,7 +154,7 @@ func pruneBenchSnapshots(dir string, keep int, current, liveDB string) {
 	var names []string
 	for _, e := range ents {
 		n := e.Name()
-		if !e.IsDir() && strings.HasPrefix(n, "mnemo-auto-") && strings.HasSuffix(n, ".db") {
+		if !e.IsDir() && strings.HasPrefix(n, "bench-auto-") && strings.HasSuffix(n, ".db") {
 			names = append(names, n)
 		}
 	}
