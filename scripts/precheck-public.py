@@ -429,13 +429,25 @@ def secret_is_fixture(path):
     return any(path.startswith(p) or path == p for p in SECRET_FIXTURES)
 
 
-def secret_known_fake(path):
-    """历史扫描用：夹具白名单 + 本脚本自身（它必须含"像密钥的"字面量来自检）。"""
-    return secret_is_fixture(path) or path in SELF_SKIP
+# 门禁脚本自身必须含"像密钥的"字面量来自检（第 3 条的三条造脏用例）。豁免**只针对这几个
+# 占位串**，不是整文件（2026-12-09 审查：整文件豁免等于这个 .py 同时躲开工作树与历史两把
+# 密钥扫描 —— 真凭据被顺手写进来就没人拦了）。
+SELF_FIXTURE_LITERALS = (
+    "sk-abcdefghijklmnopqrstuvwxyz0123",  # 现值
+    "sk-abcdefghijklmnopqrst",            # 历史版本里被拆行写成两段的那个前缀
+    "AKIAABCDEFGHIJKLMNOP",
+    "ghp_abcdefghijklmnopqrstuvwxyz",
+)
+
+
+def self_literal_ok(match):
+    """这个命中串是不是本脚本自检用的占位值。"""
+    return match in SELF_FIXTURE_LITERALS
 
 
 def check_secrets(files, rep):
-    files = [f for f in files if f not in SELF_SKIP]
+    # 不再整文件跳过 SELF_SKIP（2026-12-09 审查）：门禁脚本自身必须含"像密钥"的占位串，
+    # 但它同样要受密钥扫描保护 —— 命中串全落在 SELF_FIXTURE_LITERALS 里才豁免。
     bad, fixtures = [], []
     for f in files:
         if not scannable(f):
@@ -444,8 +456,13 @@ def check_secrets(files, rep):
         if not t:
             continue
         for label, rx in SECRET_PATTERNS:
-            if rx.search(t):
-                (fixtures if secret_is_fixture(f) else bad).append(f"{f}（{label}）")
+            ms = rx.findall(t)
+            if not ms:
+                continue
+            if secret_is_fixture(f) or (f in SELF_SKIP and all(self_literal_ok(m) for m in ms)):
+                fixtures.append(f"{f}（{label}）")
+                continue
+            bad.append(f"{f}（{label}）")
     rep.add("5. 密钥形态", BAD if bad else OK,
             "命中：" + "、".join(bad[:6]) if bad else "真实形态密钥：0 命中")
     if fixtures:
@@ -579,23 +596,34 @@ def check_history(rep):
     # 裸扫会把 internal/redact 里那批"红act 用例需要的真实格式假值"永久报成 WARN，
     # 门禁于是永远不可能全绿，公开后同一批字符串还会触发 GitHub Secret Scanning 告警。
     # 命中全部列出（以前只取第一条，看不出规模），并写明公开后怎么处置。
+    # -o 让每行带**命中串**：这样才能对"门禁脚本自身"只豁免那几个占位值，而不是整文件豁免
+    # （2026-12-09 审查）。输出形状是 `<rev>:<path>:<match>`（路径里没有冒号，match 是
+    # [A-Za-z0-9_-]，所以按第一个冒号剥 rev、最后一个冒号取 match 是安全的）。
     hist = subprocess.run(
-        "git grep -lE 'sk-[A-Za-z0-9_-]{20}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' $(git rev-list --all) 2>/dev/null",
+        "git grep -o -E 'sk-[A-Za-z0-9_-]{20}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' $(git rev-list --all) 2>/dev/null",
         shell=True, capture_output=True, text=True).stdout.split()
-    # `git grep <多棵树>` 的输出是 `<rev>:<path>` —— 先剥掉 rev 再判白名单（否则
-    # internal/redact/... 永远匹配不上，夹具全被当成真命中）。
-    def strip_rev(x):
-        return x.split(":", 1)[1] if ":" in x else x
-    uniq = sorted({strip_rev(x) for x in hist})
-    hist_fixtures = [f for f in uniq if secret_known_fake(f)]
-    hist_bad = [f for f in uniq if not secret_known_fake(f)]
+    hist_fixtures, hist_bad = set(), set()
+    for line in hist:
+        if ":" not in line:
+            continue
+        rest, match = line.rsplit(":", 1)
+        path = rest.split(":", 1)[1] if ":" in rest else rest
+        if secret_is_fixture(path):
+            hist_fixtures.add(path)  # 夹具文件整文件豁免（红act 用例要真实格式的假值）
+            continue
+        if path in SELF_SKIP and self_literal_ok(match):
+            hist_fixtures.add(path)  # 门禁脚本只豁免自检占位串
+            continue
+        hist_bad.add(path)
+    hist_fixtures, hist_bad = sorted(hist_fixtures), sorted(hist_bad)
     rep.add("H2. 历史密钥形态", WARN if hist_bad else OK,
             ("命中（非夹具）：" + "、".join(hist_bad) + " → 公开前必须洗历史；若 GitHub 仍报，在仓库设置里 dismiss")
             if hist_bad else "全历史无（非夹具）密钥形态命中")
     if hist_fixtures:
         rep.add("H2b. 历史里的测试夹具假密钥", INFO,
                 f"{len(hist_fixtures)} 个文件是已知假值（红act 用例需要真实格式）：" + "、".join(hist_fixtures)
-                + " —— 公开后 Secret Scanning 若报警，在仓库设置里 dismiss 这几条，不要改测试")
+                + " —— 公开后 Secret Scanning 若报警，在仓库设置里 dismiss 这几条，不要改测试"
+                + "（scripts/precheck-public.py 只豁免自检用的占位串，别把真凭据写进那里）")
 
 
 def selftest():
@@ -680,8 +708,13 @@ def selftest():
          "/" not in module_slug().split("/")[0] and "." in module_slug().split("/")[0])
     want("密钥分流：夹具路径进 INFO、其余进 WARN（第 5 条与 H2 共用）",
          secret_is_fixture("internal/redact/redact_test.go") and not secret_is_fixture("cmd/mnemo/x.go"))
-    want("历史密钥分流同时跳过本脚本自身（它含自检用的假字面量）",
-         secret_known_fake("scripts/precheck-public.py") and not secret_known_fake("cmd/mnemo/x.go"))
+    want("本脚本只豁免自检占位串，不是整文件豁免（真凭据写进来仍会报）",
+         self_literal_ok("sk-abcdefghijklmnopqrstuvwxyz0123")
+         and self_literal_ok("AKIAABCDEFGHIJKLMNOP")
+         # 反例串在运行期拼出来：源码里不留第四、第五个"像密钥"的字面量（否则这条规则
+         # 自己就要求更多白名单，越滚越大）
+         and not self_literal_ok("sk-" + "realLookingSecretValue0001")
+         and not self_literal_ok("AKIA" + "IOSFODNN7EXAMPLE"))
     want("假会话 id 族 01a000xx 与显式假值 01abcdef/01adead0 不报",
          not real_session_ids("01a00005 01a000bd 01abcdef 01adead0"))
 
