@@ -815,10 +815,17 @@ func TestBenchAutoFreezeRunPromote(t *testing.T) {
 			t.Fatalf("输出缺 %q（要能看出走了快照链路）：\n%s", want, out)
 		}
 	}
-	// 快照落在 MNEMO_HOME/weekly-snap，且带冻结名片（preflight 靠它认快照）
-	snaps, err := filepath.Glob(filepath.Join(os.Getenv("MNEMO_HOME"), "weekly-snap", "mnemo-*.db"))
+	// --quiet 也要留下每集成绩行（日志是后台任务唯一的证据）
+	if !strings.Contains(out, "合计") {
+		t.Fatalf("--quiet 也要留 | 合计 | 行：\n%s", out)
+	}
+	// 快照落在 MNEMO_HOME/weekly-snap，用**自己的文件名族**（不与周任务/证据快照同族清理）
+	snaps, err := filepath.Glob(filepath.Join(os.Getenv("MNEMO_HOME"), "weekly-snap", "mnemo-auto-*.db"))
 	if err != nil || len(snaps) != 1 {
-		t.Fatalf("应留下 1 份快照：%v %v", snaps, err)
+		t.Fatalf("应留下 1 份 mnemo-auto- 快照：%v %v", snaps, err)
+	}
+	if weekly, _ := filepath.Glob(filepath.Join(os.Getenv("MNEMO_HOME"), "weekly-snap", "mnemo-[0-9]*.db")); len(weekly) != 0 {
+		t.Fatalf("不该写出周任务族的快照名：%v", weekly)
 	}
 	if _, ok := readSnapshotMarker(snaps[0]); !ok {
 		t.Fatalf("快照缺冻结名片：%s", snaps[0])

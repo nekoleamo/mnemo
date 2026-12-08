@@ -19,8 +19,10 @@
   以前直接 spawn `bench eval/sweep --db <活库>` —— 被 `guardLiveDB` 与 preflight 拒，
   后台任务注定失败，而 spawn 的 stdout/stderr 全丢，界面上只剩"疑似失败"。新增
   `bench auto`：冻结快照（weekly-snap，带名片）→ 在快照上跑 → `--promote` 搬回；
-  子进程输出落 `trend/bench-auto.log`。`promote` 同时改为搬**盘上原值**
-  （`rerank_state` 与降级条数），归一只是读视图，证据不再被抹掉。
+  子进程输出落 `trend/bench-auto.log`（--quiet 也留每集 | 合计 | 行）。`promote` 同时改为搬
+  **盘上原值**（`rerank_state` 与降级条数），归一只是读视图，证据不再被抹掉。
+  自动评测的快照用自己的文件名族 `mnemo-auto-*.db`（只清这一族、且不删被成绩行引用的），
+  不与周任务的恢复点/文档引用的证据快照混在一起。
 - **重排口径落库（schema v23，迁移自动）**：`bench_results` 新增 `rerank_state`
   （off / on-local / on-remote）与 `rerank_degraded`（本次降级次数）。以前「重排开没开」
   只有环境变量里有，事后看库只能猜；服务忙时整批降级（实测 paraphrase 23→20）也会被读成
