@@ -24,7 +24,7 @@ func benchAutoCmd() *cobra.Command {
 	var dbPath, filesCSV, setPath string
 	var quiet bool
 	var tiersCSV, allDir string
-	var allSets bool
+	var allSets, dry bool
 	c := &cobra.Command{
 		Use:   "auto --db <活库> (--files a,b | --set <集>)",
 		Short: "后台自动评测：冻结快照 → 在快照上跑 → 成绩搬回活库",
@@ -43,6 +43,8 @@ func benchAutoCmd() *cobra.Command {
 
 --tiers：**钉地板必须两档一起**（base / pro 的分数线不同，只跑一档会让文档表少掉半列，
 --write-doc 会拒写）。给 --tiers 时两档跑在同一份刚冻结的快照上，最后统一搬回活库。
+--dry：只打印"会跑什么"（解析出的集清单、档位、快照目录与命名），不冻结、不评测、不落库。
+   误触发一次全量评测代价是几分钟 + 一份 1 GB 快照，动手前先看一遍这条路。
 --quiet：只保留每集合计行 + ⚠/跳过/口径类警告（后台日志要能回答"这组数可不可信"），
 其余明细丢掉；不加 --quiet 原样输出子命令的逐集结果。`,
 		Args: cobra.NoArgs,
@@ -86,6 +88,22 @@ func benchAutoCmd() *cobra.Command {
 			// （2026-12-08 审查：`mnemo-auto-` 仍然匹配该 glob，等于没分开）。
 			dir := filepath.Join(dataRoot(), "weekly-snap")
 			snap := filepath.Join(dir, fmt.Sprintf("bench-auto-%s-%d.db", time.Now().Format("20060102-150405"), os.Getpid()))
+			if dry {
+				fmt.Fprintf(out, "dry：不冻结、不评测、不落库\n")
+				fmt.Fprintf(out, "  活库：%s\n", dbPath)
+				fmt.Fprintf(out, "  快照：%s/bench-auto-<日期>-<时间>-<pid>.db（会新冻结一份，带 .snapshot 名片）\n", dir)
+				fmt.Fprintf(out, "  档位：%s\n", tierLabelAll(tiers))
+				fmt.Fprintf(out, "  集（%d 套）：\n", len(files))
+				for _, f := range files {
+					mark := ""
+					if _, err := os.Stat(f); err != nil {
+						mark = "  ⚠ 文件不存在（真跑时这一集会失败）"
+					}
+					fmt.Fprintf(out, "    - %s%s\n", f, mark)
+				}
+				fmt.Fprintf(out, "  完事后：`bench baseline --promote <那份快照>` 搬回活库（本命令自动做）\n")
+				return nil
+			}
 			ver, berr := backupSnapshot(dbPath, snap)
 			if berr != nil {
 				return fmt.Errorf("冻结快照失败：%w", berr)
@@ -147,6 +165,7 @@ func benchAutoCmd() *cobra.Command {
 	f.BoolVar(&allSets, "all", false, "跑 <dir>/eval-sets.txt 里的全部在册集（钉地板用它，别手抄 --files）")
 	f.StringVar(&allDir, "dir", "", "--all 使用的评测集目录（含 eval-sets.txt；默认从 cwd/上级/库同目录里找）")
 	f.StringVar(&tiersCSV, "tiers", "", "逗号分隔的档位（base,pro）：钉地板必须两档一起；不给则跟当前口径")
+	f.BoolVar(&dry, "dry", false, "只打印会跑什么（集/档位/快照目录），不冻结不评测")
 	f.BoolVar(&quiet, "quiet", false, "只保留每集合计行 + ⚠/跳过/口径类警告，其余明细丢掉（非 quiet 原样输出）")
 	return c
 }
@@ -274,6 +293,14 @@ func tierSuffix(tiers []string) string {
 		return "（当前档位）"
 	}
 	return "（两档：" + strings.Join(tiers, " / ") + "）"
+}
+
+// tierLabelAll 给 --dry 这类"先说清楚"的地方用：把档位列表说成人话。
+func tierLabelAll(tiers []string) string {
+	if len(tiers) == 1 && tiers[0] == "" {
+		return "当前档位（MNEMO_TIER / 库 meta）"
+	}
+	return strings.Join(tiers, " / ")
 }
 
 func tierLabel(t string) string {

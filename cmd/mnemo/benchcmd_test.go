@@ -1048,3 +1048,53 @@ func TestBenchBaselineWriteDocRefusesMissingSet(t *testing.T) {
 		t.Fatalf("拒写时文档不该被改：\n%s", got)
 	}
 }
+
+// TestBenchAutoDry --dry 只打印计划：不冻结快照、不评测、不落库。
+//
+// 2026-12-08：验证 `--all` 兜底时误触发了一次真评测（8 套 + 1 GB 快照）。dry-run 让
+// "会跑什么"在动手前就能看一遍（集清单/档位/快照目录），也顺手标出缺文件的集。
+func TestBenchAutoDry(t *testing.T) {
+	t.Setenv("MNEMO_PREFLIGHT", "0")
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	t.Setenv("MNEMO_TIER", "")
+	dbPath, _ := fixtureDB(t)
+
+	setDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(setDir, "eval-sets.txt"), []byte("set-a\nset-ghost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000-aaaa-bbbb-cccc-dddddddddddd"}
+`
+	if err := os.WriteFile(filepath.Join(setDir, "set-a.jsonl"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// set-ghost 故意不建：dry 要标出来
+
+	out, err := runCLI(t, "bench", "auto", "--db", dbPath, "--dir", setDir, "--all",
+		"--tiers", "base,pro", "--dry")
+	if err != nil {
+		t.Fatalf("bench auto --dry: %v\n%s", err, out)
+	}
+	for _, want := range []string{"dry：不冻结", "base / pro", "set-a.jsonl", "set-ghost.jsonl", "文件不存在"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("dry 输出缺 %q：\n%s", want, out)
+		}
+	}
+	// 没有快照产生
+	if snaps, _ := filepath.Glob(filepath.Join(os.Getenv("MNEMO_HOME"), "weekly-snap", "*.db")); len(snaps) != 0 {
+		t.Fatalf("dry 不该冻结快照：%v", snaps)
+	}
+	// 没有成绩落库
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("dry 不该落库：%+v", rows)
+	}
+}

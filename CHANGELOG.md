@@ -29,7 +29,8 @@
   exit 0 覆盖"数字口径唯一出处"。现在 `--tiers base,pro` 在同一份刚冻结的快照上两档各跑
   一遍再统一搬回；`--tiers` 重复档位自动去重。`bench auto --all` 按 `eval-sets.txt` 的
   **在册集**跑（手抄 `--files` 漏一套不再可能）；不给 `--dir` 时依次找 cwd/bench/golden、
-  cwd 的上级目录、库同目录 —— maintain/cron/UI 的脱离进程 cwd 不保证是仓库根。`--write-doc` 的拒写扩到四条：空表 /
+  cwd 的上级目录、库同目录 —— maintain/cron/UI 的脱离进程 cwd 不保证是仓库根。
+  `--dry` 只打印会跑什么（集清单/档位/快照目录，缺文件的集也会标出来），不冻结、不评测、不落库。`--write-doc` 的拒写扩到四条：空表 /
   单集 / **缺整档**（base 或 pro 一行都没有）/ **少在册集**（某套集一条行都没有，否则它会被
   整行抹掉）；个别套集只有单档时只警告。
 - **重排口径落库（schema v23，迁移自动）**：`bench_results` 新增 `rerank_state`
