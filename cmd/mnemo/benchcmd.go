@@ -1539,6 +1539,13 @@ func rerankCell(r *store.BenchResult) string {
 
 // baselineDocBlock 生成文档里那段 Markdown（含生成时间/版本/快照 —— 三者缺一个就不可归因）。
 func baselineDocBlock(rows []baselineMatrix, when, usedVersion, usedCommit string) string {
+	// 零行地板：原因只能是「地板身份不匹配（版本 + commit）」—— 不是库太旧、也不是活库。
+	// 以前这种情况会输出「快照未记录（活库/旧行）· 重排未记录（v23 之前的旧行）」，
+	// 把人往"库没迁移"方向带（2026-12-08 审查：dev 构建对当前 v23 活库跑 --md 就是这样）。
+	if len(rows) == 0 {
+		return fmt.Sprintf("> 库里没有 %s@%s 的成绩行：地板身份是「版本 + commit」，换构建就会变。\n> → 先 `mnemo bench baseline` 看默认列表（哪些行是别的构建跑的），再把快照里的成绩搬进来：`mnemo bench baseline --promote <快照>`",
+			usedVersion, usedCommit)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "> 生成于 %s · 二进制 `mnemo %s`（commit `%s`）· schema v%d", when, usedVersion, usedCommit, store.SchemaVersion)
 	// 快照：所有行应当取自同一份；不一致就直说，别让读者以为是同一批。

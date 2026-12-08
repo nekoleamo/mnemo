@@ -674,3 +674,22 @@ func TestRerankStateOf(t *testing.T) {
 		t.Fatalf("没配地址应记 off，拿到 %q", got)
 	}
 }
+
+// TestBaselineDocBlockEmptyRows 零行地板不能说成"库太旧/活库"（2026-12-08 审查）。
+//
+// 真实原因是地板身份（版本 + commit）不匹配：换构建就会发生。以前会拼出
+// 「快照未记录（活库/旧行）· 重排未记录（v23 之前的旧行）」，把人往"库没迁移"方向带。
+func TestBaselineDocBlockEmptyRows(t *testing.T) {
+	got := baselineDocBlock(nil, "2026-12-08 16:30", "v0.0.1-dev", "none")
+	if !strings.Contains(got, "没有 v0.0.1-dev@none 的成绩行") {
+		t.Fatalf("要直说地板身份没匹配：\n%s", got)
+	}
+	if !strings.Contains(got, "--promote") {
+		t.Fatalf("要给可执行的出路：\n%s", got)
+	}
+	for _, bad := range []string{"活库/旧行", "v23 之前的旧行", "schema v"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("零行地板不该出现 %q 这句归因：\n%s", bad, got)
+		}
+	}
+}

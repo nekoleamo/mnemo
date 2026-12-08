@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/nekoleamo/mnemo/internal/tier"
 )
 
 // BenchResult 一次评测的落库结果（每套集一行）。
@@ -66,7 +68,15 @@ type BenchProvenance struct {
 	RerankDegraded int
 }
 
-func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessionsAt int, p BenchProvenance) error {
+func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, sessionsAt int, p BenchProvenance) error {
+	// base 档零模型：重排永远不会发请求，口径恒 off（同 vector-embed 的铁律）。
+	// 写路径也归一：「旧的/别端的备份 promote 进来」是把错口径带回来的唯一通道
+	// （a7b3ee4 只看环境变量，曾把 base 行写成 on-local）。空串仍表示“v23 之前没记过”。
+	// 用 Parse 看的是**这次评测实际的档位**；UsableIn 会掺进当前的 env/能力开关，
+	// 那是当前设置，不是这次测量的历史事实。
+	if tt, err := tier.Parse(tierName); err == nil && !tier.IsPro(tt) && p.Rerank != "" {
+		p.Rerank, p.RerankDegraded = "off", 0
+	}
 	tx, err := d.w.Begin()
 	if err != nil {
 		return err
@@ -79,7 +89,7 @@ func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessio
 	// 混着存会让同一套集在 `doctor` / 趋势页里变成两行（同名、互为“旧成绩”）。
 	base := filepath.Base(set)
 	{
-		rows, qerr := tx.Query(`SELECT DISTINCT set_path FROM bench_results WHERE tier = ? AND COALESCE(mode,'') = ?`, tier, mode)
+		rows, qerr := tx.Query(`SELECT DISTINCT set_path FROM bench_results WHERE tier = ? AND COALESCE(mode,'') = ?`, tierName, mode)
 		if qerr == nil {
 			var stale []string
 			for rows.Next() {
@@ -91,7 +101,7 @@ func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessio
 			rows.Close()
 			for _, p := range stale {
 				if _, err := tx.Exec(`DELETE FROM bench_results WHERE set_path = ? AND tier = ? AND COALESCE(mode,'') = ?`,
-					p, tier, mode); err != nil {
+					p, tierName, mode); err != nil {
 					return err
 				}
 			}
@@ -113,7 +123,7 @@ func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessio
 			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at,
 			 r8, project, mnemo_version, build_commit, bin_path, db_snapshot, rerank_state, rerank_degraded)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, createdAt,
+			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tierName, mode, sessionsAt, createdAt,
 			r8, r.Project, p.Version, p.Commit, p.BinPath, p.Snapshot, p.Rerank, p.RerankDegraded); err != nil {
 			return err
 		}
@@ -203,6 +213,13 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		}
 		if r8.Valid {
 			r.R8, r.R8Set = r8.Float64, true
+		}
+		// base 档零模型：重排恒 off。盘上若存着 on-local/on-remote（a7b3ee4 只看环境变量
+		// 写进去的，或从另一端的旧库搬来的），读路径按档位归一 —— 这是可复用的修正路径：
+		// 不必改迁移、不必逐库 UPDATE，任何读都能得到同一口径。空串仍表示没记过，不伪造历史。
+		// 只看**行里记的档位**（Parse），不看当前 env/能力开关 —— 那会拿今天的设置改历史数字的读法。
+		if tt, err := tier.Parse(r.Tier); err == nil && !tier.IsPro(tt) && r.Rerank != "" && r.Rerank != "off" {
+			r.Rerank, r.RerankDegraded = "off", 0
 		}
 		out = append(out, r)
 	}

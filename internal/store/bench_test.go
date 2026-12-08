@@ -107,3 +107,70 @@ func TestLatestBenchResultsToleratesOldSchema(t *testing.T) {
 		t.Fatalf("已有列照常读：%+v", r)
 	}
 }
+
+// TestBenchRerankBaseTierNormalized base 档恒 off：写路径与读路径都归一。
+//
+// 为什么要有它（2026-12-08 审查）：a7b3ee4 的落库只看 MNEMO_RERANK_URL，把 base 行写成
+// on-local；而"更早的备份 / 另一端的库"被 promote 时会把错口径带回活库。只修一次数据不算
+// 修正路径 —— 这里把不变量放在唯一的读写两端上，任何库/任何备份读出来都是同一口径。
+func TestBenchRerankBaseTierNormalized(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// ① 写路径：调用方给 on-local 也落成 off（promote 走的就是这条）
+	if err := db.SaveBenchResults("/x/n.jsonl", "base", "", []BenchResult{
+		{Kind: "合计", N: 1, Hit1: 1},
+	}, 1, BenchProvenance{Version: "v9", Commit: "abc", Rerank: "on-local", RerankDegraded: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOnlyRow(t, db); got.Rerank != "off" || got.RerankDegraded != 0 {
+		t.Fatalf("base 行写入应归一成 off/0，拿到 %q/%d", got.Rerank, got.RerankDegraded)
+	}
+
+	// ② 读路径：盘上写错（模拟另一端的旧库）也归一回 off
+	if _, err := db.W().Exec(`UPDATE bench_results SET rerank_state='on-local', rerank_degraded=4 WHERE tier='base'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOnlyRow(t, db); got.Rerank != "off" || got.RerankDegraded != 0 {
+		t.Fatalf("盘上的 on-local 应按档位归一，拿到 %q/%d", got.Rerank, got.RerankDegraded)
+	}
+
+	// ③ 空串（v23 之前没记过）保持空串：不伪造历史
+	if _, err := db.W().Exec(`UPDATE bench_results SET rerank_state='' WHERE tier='base'`); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustOnlyRow(t, db); got.Rerank != "" {
+		t.Fatalf("没记过的行不该被伪造成 off，拿到 %q", got.Rerank)
+	}
+
+	// ④ pro 档不受影响（on-local 是它的正常口径）
+	if err := db.SaveBenchResults("/x/n.jsonl", "pro", "", []BenchResult{
+		{Kind: "合计", N: 1, Hit1: 1},
+	}, 1, BenchProvenance{Version: "v9", Commit: "abc", Rerank: "on-local"}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Tier == "pro" && r.Rerank != "on-local" {
+			t.Fatalf("pro 档不该被归一：%+v", r)
+		}
+	}
+}
+
+func mustOnlyRow(t *testing.T, db *DB) BenchResult {
+	t.Helper()
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("应有 1 行：%+v", rows)
+	}
+	return rows[0]
+}
