@@ -1,6 +1,9 @@
 package retrieve
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // 「家族通道」（**默认开**，`MNEMO_FAMILY_EXPAND=0` 可完全回滚）：命中一个会话时，把与它同族（父 / 子 / 兄弟，各一跳）的会话
 // 整块提到头部。
@@ -20,9 +23,12 @@ import "strings"
 // 与页通道（pageexpand.go）同构：只动名额、不改候选池的生成与排序依据。
 // 差别在触发条件 —— 页靠查询词命中页的 question+keywords，家族靠"这一族里有一条进了候选"。
 //
-// 默认开（2026-12-07 实测后定的）：八套召回集里只有 wf-multihop 变（R@8 0.13→0.43、
-// hit@3 1→3），另七套逐位不动 —— 没有父子边的语料上这条通道结构上不可能开火。
-// 数字与三档参数对照见 docs/环境变量.md §八·补5；任何一次语料变动后都要先用八套集回归。
+// 默认开（2026-12-08 定稿口径）。**现值按默认参数（含 `MNEMO_FAMILY_SKIP_SOURCES=pi`）**：
+// wf-multihop hit@1/3/8 0/0/4 · R@8 0.28（接通道前是 0/0/0 · R@8 0.10），代价是
+// multi-pages hit@1 8→7（R@8 0.59→0.58），其余六套逐位不动 —— 没有父子边的语料上这条
+// 通道结构上不可能开火。12-07 那批 0.13→0.43 是**未加来源过滤**时的读数，已不可复现
+// （见 docs/实测与基线.md 多跳集一节）。
+// 数字与三档参数对照见 docs/环境变量.md §八·补4.5；任何一次语料变动后都要先用八套集回归。
 
 // familyExpandDecay 家族会员借"族里名次最高那条"的分数时的折扣。
 //
@@ -110,10 +116,18 @@ func (r *Recaller) familyExpandRows(rows []candRow, st *Stats) ([]candRow, map[s
 		minIn = 1
 	}
 	seeds := envInt("MNEMO_FAMILY_EXPAND_SEEDS", 20)
+	// 下限也要护住（2026-12-08 审查）：以前只 clamp 上界，`SEEDS=-1` 会让 rows[:-1] panic，
+	// `KEEP=-1` 会让后面 rest[:at] panic —— 一个手滑的环境变量能把 MCP 进程带崩。
+	if seeds < 0 {
+		seeds = 0
+	}
 	if seeds > len(rows) {
 		seeds = len(rows)
 	}
 	keep := envInt("MNEMO_FAMILY_EXPAND_KEEP", 2)
+	if keep < 0 {
+		keep = 0
+	}
 	if keep > len(rows) {
 		keep = len(rows)
 	}
@@ -202,6 +216,16 @@ func (r *Recaller) familyExpandRows(rows []candRow, st *Stats) ([]candRow, map[s
 		if dup || len(fresh) == 0 {
 			continue
 		}
+		// 块内按**原名次**排（2026-12-08 审查）：members 来自 SessionFamilyOf 的
+		// `ORDER BY started_at ASC`，不排序的话 fresh[:maxPer] 留下的是"最早开始的 6 条"，
+		// 名次最好的族员反而被截掉（块占 3~8 名时正好掉出 @8）。不在候选里的排最后。
+		pos := func(sid string) int {
+			if i, ok := rank[sid]; ok {
+				return i
+			}
+			return len(rows) + 1
+		}
+		sort.SliceStable(fresh, func(a, b int) bool { return pos(fresh[a]) < pos(fresh[b]) })
 		if len(fresh) > maxPer {
 			fresh = fresh[:maxPer]
 		}
@@ -228,11 +252,21 @@ func (r *Recaller) familyExpandRows(rows []candRow, st *Stats) ([]candRow, map[s
 	}
 	var ins []candRow
 	for _, block := range blocks {
+		// 每族借**同一份**分：族里名次最高那条 × 折扣（2026-12-08 审查）。
+		// 以前块内两种来源混用 —— 在候选里的用「自身分×0.9」、不在候选里的用千分之一的 base，
+		// 同一块里量纲差几个数量级，Hit.Score 与名次自相矛盾（retrieve.go 那段
+		// 「名次与分数必须同源」的纪律这里没照办）。
+		top := 0.0
 		for _, sid := range block {
-			sc := base
-			if i, ok := rank[sid]; ok && rows[i].score > 0 {
-				sc = rows[i].score * familyExpandDecay
+			if i, ok := rank[sid]; ok && rows[i].score > top {
+				top = rows[i].score
 			}
+		}
+		if top <= 0 {
+			top = base / familyExpandDecay // 整块都不在候选里：退回插入点的分
+		}
+		sc := top * familyExpandDecay
+		for _, sid := range block {
 			famScore[sid] = sc
 			ins = append(ins, candRow{sid: sid, score: sc})
 		}

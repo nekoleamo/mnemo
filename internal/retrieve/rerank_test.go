@@ -293,6 +293,10 @@ func TestRerankRemoteBlockedByDefault(t *testing.T) {
 	// 用例继承之后"空地址"这条分支根本测不到，整包在开发机上红着跑。
 	// 只在 cmd/mnemo 的 TestMain 里清 MNEMO_* 不够 —— 别的包也有同样的坑。
 	t.Setenv("MNEMO_RERANK_URL", "")
+	// 同类泄漏只修了一半（2026-12-08 审查）：RerankRemoteAllowed 读的是 MNEMO_RERANK_REMOTE，
+	// 外壳 export 了 1 也会让"空地址应被拦"直接失败。必须写 "0" —— envInt 把空串当未设、
+	// 会回落到权重文件里的值。
+	t.Setenv("MNEMO_RERANK_REMOTE", "0")
 	ResetRerankRemoteBlocked()
 	// 空地址（没配 MNEMO_RERANK_URL）也算远端：宁严不松
 	if _, err := r.postRerank(ctx, "q", docs); err == nil || !strings.Contains(err.Error(), "远端地址被拦") {

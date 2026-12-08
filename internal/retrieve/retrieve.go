@@ -590,7 +590,7 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 	for _, r := range rows {
 		sids = append(sids, r.sid)
 	}
-	// 家族通道（默认关，见 familyexpand.go）：把家族整块提到头部。
+	// 家族通道（**默认开**，`MNEMO_FAMILY_EXPAND=0` 回滚，见 familyexpand.go）：把家族整块提到头部。
 	// **位置必须在“建 sids / 截断到 Limit”之前**：只在头部 8 条里找种子的话，
 	// 9~40 名里那批子会话永远补不进来（2026-12-07 实测只从 R@8 0.13 抬到 0.19）。
 	// 提升后的会员自己没有分（没被查询命中），借家族里名次最高那条的分打折；
@@ -649,7 +649,12 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 		g := groups[hits[i].SessionID]
 		if g == nil {
 			// 家族通道补进来的会话没被查询命中过，没有 group（也就没有分与 lane）。
-			g = &sessionAgg{lanes: map[string]struct{}{}}
+			//
+			// orN=1 是**故意**的（2026-12-08 审查）：这条命中在词法上是零证据（Matches=0），
+			// 以前它带着 Weak=false 进自动上下文类 mode，绕过了 dropWeakFor 的"宁缺毋滥"口径。
+			// 标成 weak 之后：ModeContext/Fix/Orient/Inject 会丢掉它，recall 的结构化输出
+			// 与评测仍看得见（dropWeakFor 在渲染层，不动召回）。
+			g = &sessionAgg{lanes: map[string]struct{}{}, orN: 1}
 		}
 		sc := g.sum(prs, topN)
 		if f, ok := covFactors[hits[i].SessionID]; ok {

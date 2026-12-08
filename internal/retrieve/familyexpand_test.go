@@ -281,3 +281,27 @@ func TestFamilyExpandLaneReachesHits(t *testing.T) {
 		}
 	}
 }
+
+// TestFamilyExpandNegativeKnobsDoNotPanic 负值旋钮不许把进程带崩。
+//
+// 为什么钉（2026-12-08 审查）：seeds/keep 以前只 clamp 上界，`SEEDS=-1` 让 rows[:-1] panic、
+// `KEEP=-1` 让 rest[:at] panic —— MCP 进程随之崩，而环境变量是运维手写的。
+func TestFamilyExpandNegativeKnobsDoNotPanic(t *testing.T) {
+	db := familyFixture(t)
+	r := New(db)
+	t.Setenv("MNEMO_FAMILY_EXPAND", "1")
+	t.Setenv("MNEMO_FAMILY_EXPAND_SEEDS", "-1")
+	t.Setenv("MNEMO_FAMILY_EXPAND_KEEP", "-1")
+	rows := []candRow{
+		{sid: "noise1", score: 5},
+		{sid: "c1", score: 3},
+		{sid: "c2", score: 2},
+		{sid: "c3", score: 1},
+	}
+	st := &Stats{Cands: map[string]int{}}
+	// 只要不 panic 就算过（seeds=0 时没有种子，行为等价于不展开）
+	_, _ = r.familyExpandRows(rows, st)
+	if len(rows) != 4 {
+		t.Fatalf("不该改动入参：%v", rows)
+	}
+}
