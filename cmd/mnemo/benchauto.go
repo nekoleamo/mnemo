@@ -136,7 +136,7 @@ func autoBenchReport(buf string, quiet bool) string {
 	return strings.Join(keep, "\n") + "\n"
 }
 
-// pruneBenchSnapshots 只留最近 keep 份**自动评测快照**（mnemo-auto-*.db）。
+// pruneBenchSnapshots 只留最近 keep 份**自动评测快照**（bench-auto-*.db）。
 //
 // 两个边界（2026-12-08 审查）：
 //   - 只碰自己的文件名族 `bench-auto-*.db`。它与周任务的 `mnemo-*.db` glob **互斥** ——
