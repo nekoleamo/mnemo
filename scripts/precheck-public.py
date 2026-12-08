@@ -424,6 +424,16 @@ def check_session_ids(files, rep):
             "命中：" + "、".join(hits[:6]) if hits else "非白名单会话前缀：0 命中")
 
 
+def secret_is_fixture(path):
+    """这个路径是否属于"红act 用例需要真实格式假值"的白名单（第 5 条与 H2 共用同一份）。"""
+    return any(path.startswith(p) or path == p for p in SECRET_FIXTURES)
+
+
+def secret_known_fake(path):
+    """历史扫描用：夹具白名单 + 本脚本自身（它必须含"像密钥的"字面量来自检）。"""
+    return secret_is_fixture(path) or path in SELF_SKIP
+
+
 def check_secrets(files, rep):
     files = [f for f in files if f not in SELF_SKIP]
     bad, fixtures = [], []
@@ -435,7 +445,7 @@ def check_secrets(files, rep):
             continue
         for label, rx in SECRET_PATTERNS:
             if rx.search(t):
-                (fixtures if any(f.startswith(p) or f == p for p in SECRET_FIXTURES) else bad).append(f"{f}（{label}）")
+                (fixtures if secret_is_fixture(f) else bad).append(f"{f}（{label}）")
     rep.add("5. 密钥形态", BAD if bad else OK,
             "命中：" + "、".join(bad[:6]) if bad else "真实形态密钥：0 命中")
     if fixtures:
@@ -565,11 +575,27 @@ def check_history(rep):
         "| awk '$1==\"blob\" && $2>500000 {print $2\" \"$3}' | sort -rn | head -5",
         shell=True, capture_output=True, text=True).stdout.strip()
     rep.add("H1. 历史大文件", WARN if big else OK, big or "历史里没有 >500KB 的 blob")
-    keys = subprocess.run(
-        "git grep -lE 'sk-[A-Za-z0-9_-]{20}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' $(git rev-list --all) 2>/dev/null | head -3",
-        shell=True, capture_output=True, text=True).stdout.strip()
-    rep.add("H2. 历史密钥形态", WARN if keys else OK,
-            (keys.splitlines()[0][:120] if keys else "全历史无密钥形态命中"))
+    # H2：历史里的密钥形态。**必须与第 5 条共用 SECRET_FIXTURES**（2026-12-09 审查）：
+    # 裸扫会把 internal/redact 里那批"红act 用例需要的真实格式假值"永久报成 WARN，
+    # 门禁于是永远不可能全绿，公开后同一批字符串还会触发 GitHub Secret Scanning 告警。
+    # 命中全部列出（以前只取第一条，看不出规模），并写明公开后怎么处置。
+    hist = subprocess.run(
+        "git grep -lE 'sk-[A-Za-z0-9_-]{20}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' $(git rev-list --all) 2>/dev/null",
+        shell=True, capture_output=True, text=True).stdout.split()
+    # `git grep <多棵树>` 的输出是 `<rev>:<path>` —— 先剥掉 rev 再判白名单（否则
+    # internal/redact/... 永远匹配不上，夹具全被当成真命中）。
+    def strip_rev(x):
+        return x.split(":", 1)[1] if ":" in x else x
+    uniq = sorted({strip_rev(x) for x in hist})
+    hist_fixtures = [f for f in uniq if secret_known_fake(f)]
+    hist_bad = [f for f in uniq if not secret_known_fake(f)]
+    rep.add("H2. 历史密钥形态", WARN if hist_bad else OK,
+            ("命中（非夹具）：" + "、".join(hist_bad) + " → 公开前必须洗历史；若 GitHub 仍报，在仓库设置里 dismiss")
+            if hist_bad else "全历史无（非夹具）密钥形态命中")
+    if hist_fixtures:
+        rep.add("H2b. 历史里的测试夹具假密钥", INFO,
+                f"{len(hist_fixtures)} 个文件是已知假值（红act 用例需要真实格式）：" + "、".join(hist_fixtures)
+                + " —— 公开后 Secret Scanning 若报警，在仓库设置里 dismiss 这几条，不要改测试")
 
 
 def selftest():
@@ -652,6 +678,10 @@ def selftest():
          not any(rx.search("Users/" + _owner + "x/y") for _, rx in private_markers()))
     want("module_slug 不为多层 group 丢 host",
          "/" not in module_slug().split("/")[0] and "." in module_slug().split("/")[0])
+    want("密钥分流：夹具路径进 INFO、其余进 WARN（第 5 条与 H2 共用）",
+         secret_is_fixture("internal/redact/redact_test.go") and not secret_is_fixture("cmd/mnemo/x.go"))
+    want("历史密钥分流同时跳过本脚本自身（它含自检用的假字面量）",
+         secret_known_fake("scripts/precheck-public.py") and not secret_known_fake("cmd/mnemo/x.go"))
     want("假会话 id 族 01a000xx 与显式假值 01abcdef/01adead0 不报",
          not real_session_ids("01a00005 01a000bd 01abcdef 01adead0"))
 
