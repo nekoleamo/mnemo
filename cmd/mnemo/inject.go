@@ -657,9 +657,7 @@ func injectItemOf(h retrieve.Hit) injectItemJSON {
 func injectJSONOf(r injectResult, _ string, nbytes, budget int) injectJSON {
 	out := injectJSON{Items: []injectItemJSON{}, Bytes: nbytes, Budget: budget,
 		Kept: r.Kept, LatencyMS: r.LatencyMS, Empty: r.Kept == 0 || nbytes == 0}
-	for _, it := range r.Items {
-		out.Items = append(out.Items, it)
-	}
+	out.Items = append(out.Items, r.Items...)
 	return out
 }
 

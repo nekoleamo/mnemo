@@ -1,6 +1,7 @@
 package retrieve
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -24,7 +25,7 @@ func TestNoteStateTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hits, err := New(db).hydrateNotes(nil, []int64{id}, 200)
+	hits, err := New(db).hydrateNotes(context.TODO(), []int64{id}, 200)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +45,7 @@ func TestNoteStateTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hits2, err := New(db).hydrateNotes(nil, []int64{ok2}, 200)
+	hits2, err := New(db).hydrateNotes(context.TODO(), []int64{ok2}, 200)
 	if err != nil {
 		t.Fatal(err)
 	}

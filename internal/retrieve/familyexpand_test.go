@@ -134,6 +134,9 @@ func TestFamilyExpandOffByDefault(t *testing.T) {
 // 而覆盖重排的 key = 原分 × (1-w+w·cov)，w 默认 1.0 —— 头部只要有一条覆盖命中，
 // 整族 key 恒为 0，被压到窗口末尾，"提到第 3 名起"在有条目覆盖的查询上根本不成立。
 // 这个 bug 在 bench 里看不见：wf-multihop 是中文长句，被 longCJKQuery 挡在重排之外。
+// 本用例只钉覆盖重排这一侧的契约（喂进带 lane 的 Hit 就该留在原位）；lane 在生产路径上
+// 到底有没有被写出来，由 TestFamilyExpandLaneReachesHits 从 Recall 走一遍来钉
+// （2026-12-09 审查：以前只有本用例手写 Lanes，测试绿而生产不生效）。
 func TestCoverageRerankKeepsFamilyHits(t *testing.T) {
 	db := newDB(t)
 	r := New(db)
@@ -211,5 +214,70 @@ func TestFamilyExpandSkipSourcesKnob(t *testing.T) {
 	_, famScore := r.familyExpandRows(rows, st)
 	if _, ok := famScore["p2"]; !ok {
 		t.Fatalf("旋钮清空后 pi 族应整块提升（父会话 p2 带上借来的分）：%v", famScore)
+	}
+}
+
+// TestFamilyExpandLaneReachesHits 族员的 lane 必须落到 Hit.Lanes 上（走真实 Recall）。
+//
+// 为什么钉（2026-12-09 审查）：全包只有 familyexpand.go 把 "family_expand" 写进
+// st.Cands（统计计数），从没有代码把它写进 Hit.Lanes —— 于是 coverageRerank 里的
+// hasLane 恒 false，"族员钉住槽位"（B3）在生产路径上一点没生效，族员照样被
+// w=1 的覆盖键压到窗口末尾。以前唯一的覆盖用例是手写 Lanes，测试绿而生产不生效。
+// 这条从 Recall 走一遍：断言 lane 在，且族块留在插入点（keep=2 之后）。
+func TestFamilyExpandLaneReachesHits(t *testing.T) {
+	db := familyFixture(t)
+	r := New(db)
+	t.Setenv("MNEMO_FAMILY_EXPAND", "1")
+	// 三条子会话都被查询命中（族里有 ≥3 条进候选才整块提升），父会话自己没有事件
+	evs := []store.EventRow{
+		{SessionID: "c1", TurnIdx: 1, TS: 11, Role: "user", Kind: "turn", Text: "沙箱里跑构建脚本总失败"},
+		{SessionID: "c2", TurnIdx: 1, TS: 12, Role: "assistant", Kind: "turn", Text: "构建脚本要在沙箱里跑，脚本加超时"},
+		{SessionID: "c3", TurnIdx: 1, TS: 13, Role: "assistant", Kind: "turn", Text: "构建脚本的沙箱配额固定 2G"},
+	}
+	if _, err := db.InsertEvents(evs); err != nil {
+		t.Fatal(err)
+	}
+	hits, st, err := r.Recall(context.Background(), "沙箱 构建 脚本", Options{Limit: 8, Snippet: 40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := map[string]int{}
+	for i, h := range hits {
+		pos[h.SessionID] = i
+	}
+	// 前 keep=2 名本来就不动（familyExpandRows 只把 keep 之后的成员记进 famScore），
+	// 钉槽位只对**被提升的那些**有意义：它们才是覆盖度 0、会被 w=1 压到末尾的那批。
+	for _, sid := range []string{"p1", "c1", "c2", "c3"} {
+		i, ok := pos[sid]
+		if !ok {
+			t.Fatalf("族员 %s 没进结果：%v", sid, pos)
+		}
+		if i < 2 {
+			continue
+		}
+		if !hasLane(hits[i], "family_expand") {
+			t.Fatalf("族员 %s（第 %d 名）的 Hit.Lanes 里没有 family_expand（覆盖重排的钉槽位就看不见它）：%v",
+				sid, i, hits[i].Lanes)
+		}
+	}
+	// 族块应留在插入点（keep=2 起）且内部连续：被覆盖重排打散就是又被压下去了
+	n := st.Cands["family_expand"]
+	if n < 3 { // 父会话 + 至少两条子会话（族里有 ≥3 条进候选才提升）
+		t.Fatalf("家族通道没展开：Cands=%d", n)
+	}
+	if len(hits) < 2+n {
+		t.Fatalf("结果条数不够验证族块：%d（族块 %d）", len(hits), n)
+	}
+	block := map[string]bool{}
+	for _, h := range hits[2 : 2+n] {
+		block[h.SessionID] = true
+	}
+	for _, sid := range []string{"p1", "c1", "c2", "c3"} {
+		if pos[sid] < 2 {
+			continue // 前 keep 名本来就不动，不在插入点里
+		}
+		if !block[sid] {
+			t.Fatalf("族员 %s 被覆盖重排挤出了插入点 2~%d 名：%v", sid, 1+n, pos)
+		}
 	}
 }

@@ -657,6 +657,10 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 		}
 		if f, ok := famScore[hits[i].SessionID]; ok {
 			sc = f // 家族通道补进来的会话没有自己的分：用它在插入点借来的那个
+			// lane 必须落到 Hit 上：coverageRerank 靠它认出族员并钉住槽位
+			// （2026-12-09 审查：以前只有 st.Cands 计数，Hit.Lanes 里没有 → hasLane 恒 false，
+			// 钉槽位形同虚设，族员被 w=1 的覆盖键压到窗口末尾）。
+			hits[i].Lanes = append(hits[i].Lanes, "family_expand")
 		}
 		hits[i].Score = sc
 		hits[i].Matches = g.n
