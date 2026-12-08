@@ -1376,6 +1376,27 @@ func benchBaselineCmd() *cobra.Command {
 						fmt.Fprintf(cmd.ErrOrStderr(), "⚠ %d 组只有单档成绩，文档表对应格会显示 —：%s\n",
 							len(oneSide), strings.Join(oneSide, "、"))
 					}
+					// 第四条拒写（2026-12-08 审查）：在册集少了（某套集一条行都没有）时，
+					// 文档表会把它**整行抹掉**而命令照样成功 —— "唯一出处"就这样少了一套集。
+					if setPath == "" {
+						if manifest, known := evalManifestSets(filepath.Dir(rows[0].set)); known {
+							present := map[string]bool{}
+							for _, m := range rows {
+								present[setBaseName(m.set)] = true
+							}
+							var absent []string
+							for n := range manifest {
+								if !present[n] {
+									absent = append(absent, n)
+								}
+							}
+							sort.Strings(absent)
+							if len(absent) > 0 {
+								return fmt.Errorf("库里少了 %d 套在册集的成绩（%s），文档表会把它们整行抹掉，拒绝覆盖：先补跑 —— `mnemo bench auto --db <活库> --all --tiers base,pro`；不再跑的集请从 eval-sets.txt 删掉；或改用 --md 只看不写",
+									len(absent), strings.Join(absent, "、"))
+							}
+						}
+					}
 				}
 				block := baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"), usedVer, commit, len(all) > 0)
 				if writeDoc == "" {

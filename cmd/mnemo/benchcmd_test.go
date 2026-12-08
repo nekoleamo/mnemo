@@ -468,18 +468,25 @@ func TestBenchBaselineWriteDocRefuses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", []store.BenchResult{
+	// 文档表按 <dir>/eval-sets.txt 的**在册集**核对，所以这里自带一份清单（两套集）。
+	setDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(setDir, "eval-sets.txt"), []byte("needles-950\nnotes-20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	needles := filepath.Join(setDir, "needles-950.jsonl")
+	notes := filepath.Join(setDir, "notes-20.jsonl")
+	if err := db.SaveBenchResults(needles, "base", "", []store.BenchResult{
 		{Kind: "合计", N: 688, Hit1: 628, Hit3: 638, Hit8: 640},
 	}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SaveBenchResults("bench/golden/notes-20.jsonl", "base", "", []store.BenchResult{
+	if err := db.SaveBenchResults(notes, "base", "", []store.BenchResult{
 		{Kind: "合计", N: 20, Hit1: 7, Hit3: 10, Hit8: 10},
 	}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
 		t.Fatal(err)
 	}
 	// 文档表是"两档并排"：只有 base 会被拒写（见下面 ②b），所以正常路径两档都要有。
-	for _, set := range []string{"bench/golden/needles-950.jsonl", "bench/golden/notes-20.jsonl"} {
+	for _, set := range []string{needles, notes} {
 		if err := db.SaveBenchResults(set, "pro", "", []store.BenchResult{
 			{Kind: "合计", N: 20, Hit1: 9, Hit3: 10, Hit8: 10},
 		}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
@@ -498,7 +505,7 @@ func TestBenchBaselineWriteDocRefuses(t *testing.T) {
 	}
 
 	// ① 带 --set：拒写，且文档一个字节都不变
-	if out, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--set", "bench/golden/notes-20.jsonl", "--write-doc", doc); err == nil {
+	if out, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--set", notes, "--write-doc", doc); err == nil {
 		t.Fatalf("单集写文档应报错，实际成功：\n%s", out)
 	}
 	if got, _ := os.ReadFile(doc); string(got) != body {
@@ -512,7 +519,7 @@ func TestBenchBaselineWriteDocRefuses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, set := range []string{"bench/golden/needles-950.jsonl", "bench/golden/notes-20.jsonl"} {
+	for _, set := range []string{needles, notes} {
 		if err := hdb.SaveBenchResults(set, "base", "", []store.BenchResult{
 			{Kind: "合计", N: 10, Hit1: 5, Hit3: 8, Hit8: 9},
 		}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
@@ -938,5 +945,106 @@ func TestBenchAutoTiersBoth(t *testing.T) {
 	// 非法档位直接报错
 	if out, err := runCLI(t, "bench", "auto", "--db", dbPath, "--set", set, "--tiers", "base,foo"); err == nil {
 		t.Fatalf("非法档位应报错：\n%s", out)
+	}
+}
+
+// TestBenchAutoAllAndDedupTiers --all 按 eval-sets.txt 的在册集跑；--tiers 重复档位只跑一次。
+//
+// 2026-12-08 审查：钉地板只能手抄 --files 时，漏一套不会有任何报错（文档表少一行、命令
+// 照样 exit 0）；`--tiers base,base` 也会把同一档跑两遍。
+func TestBenchAutoAllAndDedupTiers(t *testing.T) {
+	t.Setenv("MNEMO_PREFLIGHT", "0")
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	t.Setenv("MNEMO_TIER", "")
+	dbPath, _ := fixtureDB(t)
+
+	setDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(setDir, "eval-sets.txt"),
+		[]byte("# 注释\nset-a\nset-b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000-aaaa-bbbb-cccc-dddddddddddd"}
+`
+	for _, n := range []string{"set-a", "set-b"} {
+		if err := os.WriteFile(filepath.Join(setDir, n+".jsonl"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 重复档位：只应跑一遍（否则后者覆盖前者，日志也会出现两轮）
+	out, err := runCLI(t, "bench", "auto", "--db", dbPath, "--dir", setDir, "--all",
+		"--tiers", "base,base", "--quiet")
+	if err != nil {
+		t.Fatalf("bench auto --all: %v\n%s", err, out)
+	}
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type key struct{ set, tier string }
+	got := map[key]bool{}
+	for _, r := range rows {
+		if r.Kind == "合计" {
+			got[key{setBaseName(r.Set), r.Tier}] = true
+		}
+	}
+	if !got[key{"set-a", "base"}] || !got[key{"set-b", "base"}] {
+		t.Fatalf("--all 应把两套在册集都跑上：%v", got)
+	}
+	if len(got) != 2 {
+		t.Fatalf("重复档位不该产生额外行：%v", got)
+	}
+
+	// 没有 eval-sets.txt 的目录：直接报错（而不是静默跑 0 套）
+	if out, err := runCLI(t, "bench", "auto", "--db", dbPath, "--dir", t.TempDir(), "--all"); err == nil {
+		t.Fatalf("缺 eval-sets.txt 应报错：\n%s", out)
+	}
+}
+
+// TestBenchBaselineWriteDocRefusesMissingSet 在册集少了就不许写文档表。
+//
+// 2026-12-08 审查：漏跑一套集时，文档表会把那一行**整行抹掉**，而命令 exit 0 ——
+// "数字口径的唯一出处"就这样少了一套集，且没人看得出来。
+func TestBenchBaselineWriteDocRefusesMissingSet(t *testing.T) {
+	setDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(setDir, "eval-sets.txt"),
+		[]byte("set-a\nset-b\nset-c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"set-a", "set-b"} { // set-c 没跑
+		for _, tr := range []string{"base", "pro"} {
+			if err := db.SaveBenchResults(filepath.Join(setDir, n+".jsonl"), tr, "", []store.BenchResult{
+				{Kind: "合计", N: 10, Hit1: 5, Hit3: 8, Hit8: 9},
+			}, 100, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dbPath := db.Path()
+	db.Close()
+
+	doc := filepath.Join(t.TempDir(), "baseline.md")
+	body := "<!-- mnemo:baseline:begin（由 mnemo bench baseline --write-doc 生成，别手改）-->\n\n> 旧表\n\n<!-- mnemo:baseline:end -->\n"
+	if err := os.WriteFile(doc, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--write-doc", doc)
+	if err == nil {
+		t.Fatalf("缺在册集应拒写：\n%s", out)
+	}
+	if !strings.Contains(err.Error(), "set-c") {
+		t.Fatalf("拒写要点名缺了哪套集：%v", err)
+	}
+	if got, _ := os.ReadFile(doc); string(got) != body {
+		t.Fatalf("拒写时文档不该被改：\n%s", got)
 	}
 }

@@ -23,7 +23,8 @@ import (
 func benchAutoCmd() *cobra.Command {
 	var dbPath, filesCSV, setPath string
 	var quiet bool
-	var tiersCSV string
+	var tiersCSV, allDir string
+	var allSets bool
 	c := &cobra.Command{
 		Use:   "auto --db <活库> (--files a,b | --set <集>)",
 		Short: "后台自动评测：冻结快照 → 在快照上跑 → 成绩搬回活库",
@@ -34,7 +35,10 @@ func benchAutoCmd() *cobra.Command {
 同一套集过一周就不再是同一批数（docs/实测与基线.md §0 纪律①）。
 
   mnemo bench auto --db ./mnemo.db --files a.jsonl,b.jsonl          # 跟当前档位（MNEMO_TIER / 库 meta）
-  mnemo bench auto --db ./mnemo.db --files a.jsonl,b.jsonl --tiers base,pro   # 两档各跑一遍（同一份快照）
+  mnemo bench auto --db ./mnemo.db --all --tiers base,pro           # 在册集全跑（读 bench/golden/eval-sets.txt）
+
+--all：按 <dir>/eval-sets.txt 的**在册集**跑（默认 dir=bench/golden，已停用的集不会混进来）。
+   钉地板一律用它 —— 手抄 --files 漏一套，文档表就会少一行且命令照样成功。
 
 --tiers：**钉地板必须两档一起**（base / pro 的分数线不同，只跑一档会让文档表少掉半列，
 --write-doc 会拒写）。给 --tiers 时两档跑在同一份刚冻结的快照上，最后统一搬回活库。
@@ -43,6 +47,28 @@ func benchAutoCmd() *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var files []string
+			if allSets {
+				dir := strings.TrimSpace(allDir)
+				if dir == "" {
+					dir = filepath.Join("bench", "golden")
+				}
+				abs, aerr := filepath.Abs(dir)
+				if aerr != nil {
+					return aerr
+				}
+				manifest, known := evalManifestSets(abs)
+				if !known {
+					return fmt.Errorf("%s 里没有 eval-sets.txt：--all 只跑在册集（不想维护清单就用 --files 逐个给）", abs)
+				}
+				names := make([]string, 0, len(manifest))
+				for n := range manifest {
+					names = append(names, n)
+				}
+				sort.Strings(names)
+				for _, n := range names {
+					files = append(files, filepath.Join(abs, n+".jsonl"))
+				}
+			}
 			if setPath != "" {
 				files = append(files, setPath)
 			}
@@ -124,6 +150,8 @@ func benchAutoCmd() *cobra.Command {
 	f.StringVar(&dbPath, "db", defaultDB(), "活库路径（快照从它冻结）")
 	f.StringVar(&filesCSV, "files", "", "逗号分隔的评测集（maintain 传过期的那几套）")
 	f.StringVar(&setPath, "set", "", "单套评测集（界面「跑一次」用）")
+	f.BoolVar(&allSets, "all", false, "跑 <dir>/eval-sets.txt 里的全部在册集（钉地板用它，别手抄 --files）")
+	f.StringVar(&allDir, "dir", "bench/golden", "--all 使用的评测集目录（含 eval-sets.txt）")
 	f.StringVar(&tiersCSV, "tiers", "", "逗号分隔的档位（base,pro）：钉地板必须两档一起；不给则跟当前口径")
 	f.BoolVar(&quiet, "quiet", false, "只保留每集合计行 + ⚠/跳过/口径类警告，其余明细丢掉（非 quiet 原样输出）")
 	return c
@@ -174,6 +202,7 @@ func parseBenchTiers(csv string) ([]string, error) {
 		return []string{""}, nil
 	}
 	var out []string
+	seen := map[string]bool{}
 	for _, t := range strings.Split(csv, ",") {
 		t = strings.TrimSpace(t)
 		if t == "" {
@@ -184,7 +213,12 @@ func parseBenchTiers(csv string) ([]string, error) {
 		if _, err := tier.Parse(t); err != nil {
 			return nil, fmt.Errorf("--tiers 只能是 base / pro（拿到 %q）", t)
 		}
-		out = append(out, strings.ToLower(t))
+		t = strings.ToLower(t)
+		if seen[t] {
+			continue // `--tiers base,base` 不该把同一档跑两遍（后者只会覆盖前者）
+		}
+		seen[t] = true
+		out = append(out, t)
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("--tiers 不能为空（给 base,pro 或干脆不给）")

@@ -27,8 +27,10 @@
 - **钉地板必须两档一起（`bench auto --tiers`）**：`bench auto` 原来只跟当前档位，
   发版后照 docs/发布提示跑单条命令只会钉一档，`--md` 整列 pro 消失、`--write-doc` 还
   exit 0 覆盖"数字口径唯一出处"。现在 `--tiers base,pro` 在同一份刚冻结的快照上两档各跑
-  一遍再统一搬回；`--write-doc` 增加第三条拒写：**缺整档（base 或 pro 一行都没有）直接拒**，
-  个别套集单档只警告。
+  一遍再统一搬回；`--tiers` 重复档位自动去重。`bench auto --all` 按 `eval-sets.txt` 的
+  **在册集**跑（手抄 `--files` 漏一套不再可能）。`--write-doc` 的拒写扩到四条：空表 /
+  单集 / **缺整档**（base 或 pro 一行都没有）/ **少在册集**（某套集一条行都没有，否则它会被
+  整行抹掉）；个别套集只有单档时只警告。
 - **重排口径落库（schema v23，迁移自动）**：`bench_results` 新增 `rerank_state`
   （off / on-local / on-remote）与 `rerank_degraded`（本次降级次数）。以前「重排开没开」
   只有环境变量里有，事后看库只能猜；服务忙时整批降级（实测 paraphrase 23→20）也会被读成
