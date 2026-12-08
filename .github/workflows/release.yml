@@ -22,6 +22,24 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: 私有词表注入（可选 secret，内容不回显）
+        env:
+          WORDS: ${{ secrets.MNEMO_PRIVATE_WORDS }}
+        run: |
+          mkdir -p "$HOME/.config/mnemo"
+          if [ -n "${WORDS:-}" ]; then
+            printf '%s\n' "$WORDS" > "$HOME/.config/mnemo/precheck-private.txt"
+            echo "私有词表已注入（$(grep -c . "$HOME/.config/mnemo/precheck-private.txt") 行）"
+          else
+            echo "⚠️ 私有词表未注入：3d / H3 的词表那部分跳过（家目录与会话 id 照扫）"
+          fi
+
+      # 发布门禁（2026-12-09 审查）：**正式发布走的就是这条 tag 触发的 CI**，本地 publish.sh
+      # 那一步管不到这里 —— 不补的话 CHANGELOG 里「发布前门禁补历史扫描」对外就是空话。
+      # fetch-depth: 0 已给全历史；H3 「命中历史」判 ⚠（人拍板），「扫描没跑成」判 ❌（fail-closed）。
+      - name: 公开门禁（七类工作树 + 历史 H1/H2/H3）
+        run: python3 scripts/precheck-public.py --offline --history
+
       - name: 打产物
         run: |
           chmod +x scripts/package.sh

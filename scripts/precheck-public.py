@@ -76,7 +76,9 @@ def private_markers():
     owner = repo_owner()
     out = [
         ("家目录", re.compile(re.escape(HOME_DIR))),
-        ("私有 Plan 路径", re.compile(r"Documents/Plan")),
+        # 字面量拆开拼：第 3 条不再整文件豁免本脚本（2026-12-09 审查），规则文本本身
+        # 不能把自己判红。
+        ("私有 Plan 路径", re.compile("Documents/" + "Plan")),
     ]
     if owner:
         # 两侧都要边界，且两种分隔符都吃（2026-12-08 审查）：
@@ -358,7 +360,9 @@ def check_gitignore(files, rep):
 
 
 def check_personal(files, rep):
-    files = [f for f in files if f not in SELF_SKIP]
+    # 不再整文件跳过 SELF_SKIP（2026-12-09 审查）：同类 fail-open 只修在密钥侧是不够的 ——
+    # 真家目录 / 真 Plan 路径被粘进本脚本，以前工作树这把扫描看不见。规则文本里的字面量
+    # 已改成拆开拼（见 private_markers），自检夹具同理，所以本脚本现在自己也能过。
     hits = []
     for f in files:
         if not scannable(f):
@@ -379,6 +383,8 @@ def check_personal(files, rep):
     if rx:
         hits = []
         for f in files:
+            # 3d 仍跳过 SELF_SKIP：这条规则的名字本身就可能命中某个私有词（词表在本机，
+            # 我们写字面量的“中性样例”也可能进去了）——“规则文本自指”与“真痕迹漏检”是两回事。
             if f in SELF_SKIP or not scannable(f):
                 continue
             t = read_text(f)
@@ -650,15 +656,37 @@ def check_history(rep):
                 + " —— 公开后 Secret Scanning 若报警，在仓库设置里 dismiss 这几条，不要改测试"
                 + "（scripts/precheck-public.py 只豁免自检用的占位串，别把真凭据写进那里）")
 
-    # H3：历史里的私有词 / 家目录形态 / 真会话 id（2026-12-09 审查）。
-    # 第 3/3d/4 条只看**工作树**：旧版本的词表、注释、实测记录留在旧 blob 里，工作树改干净了
-    # 门禁照样全绿，而仓库一公开那部分就等于已经公开（实测：旧 precheck-public.py 的 8 行
-    # 内置词表 + 十来处注释里的本机词，全在 main 可达历史上）。
-    # 注：这里“命中历史”判 WARN（洗历史是不可逆动作，得由人拍板），
-    # 而“扫描没跑成”判 BAD（fail-closed，见下面 scan_failed 分支）—— 两者不是一回事。
-    rv = subprocess.run(["git", "rev-list", "--all"], capture_output=True, text=True)
+    # H3：历史里的私有词 / 家目录形态 / 真会话 id（2026-12-09 审查）。单列一个函数，
+    # 因为它的判定要能被 selftest 注入故障后断言（fail-closed 不能被改回 fail-open）。
+    check_history_h3(rep)
+
+
+def git_run(args):
+    """跑一条 git 命令并把输出抓下来（H3 的默认执行器；selftest 会换成假的）。"""
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def check_history_h3(rep, run=None):
+    """H3：扫全历史的私有词 / 家目录形态 / 真会话 id。
+
+    第 3/3d/4 条只看**工作树**：旧版本的词表、注释、实测记录留在旧 blob 里，工作树改干净了
+    门禁照样全绿，而仓库一公开那部分就等于已经公开（实测：旧 precheck-public.py 的 8 行
+    内置词表 + 十来处注释里的本机词，全在 main 可达历史上）。
+
+    两种结果严格分开：
+      - **命中历史** → WARN。洗历史是不可逆动作（force push + 重打 tag），由人拍板；
+        判 BAD 等于把发布永久卡死，人只好把 --history 这一步整个去掉。
+      - **扫描没跑成** → BAD（fail-closed）。main 只在 worst()==BAD 时退 1，判 WARN 等于
+        publish.sh 的 `|| exit 1` 拦不住、print_human 还会写“可以公开” —— 那是 fail-open，
+        这一处同一天被改回来过两次，所以 selftest 里有断言钉着。
+
+    run 是 subprocess.run 的替身（selftest 注入故障用），语义与
+    `subprocess.run(args, capture_output=True, text=True)` 一致。
+    """
+    run = run or git_run
+    rv = run(["git", "rev-list", "--all"])
     revs = rv.stdout.split()
-    # rev-list 本身失败（GIT_DIR 坏了、仓库损坏）也要当“没扫成”：否则 revs 为空 → H3 报 0 命中。
+    # rev-list 本身失败（GIT_DIR 坏了、仓库损坏）也算“没扫成”：否则 revs 为空 → H3 报 0 命中。
     scan_failed = rv.returncode != 0
     hist_hits = {}  # path → {版本}
 
@@ -680,36 +708,28 @@ def check_history(rep):
             pats.append(r"Users[\\/]" + re.escape(owner))
         if pats:
             # -c core.quotePath=false：否则非 ASCII 路径会打成 \345\221\275… 读不出来
-            r = subprocess.run(
-                ["git", "-c", "core.quotePath=false", "grep", "-l", "-I", "-i", "-E",
-                 "|".join(pats), *revs],
-                capture_output=True, text=True)
+            r = run(["git", "-c", "core.quotePath=false", "grep", "-l", "-I", "-i", "-E",
+                     "|".join(pats), *revs])
             # rc 不在 (0,1) = 扫描没跑起来（正则不合法、git 太老、对象损坏），**不能当无命中**
             scan_failed = scan_failed or r.returncode not in (0, 1)  # 1 = 没有匹配
             note(r.stdout.splitlines())
         # 会话 id 要**逐条**判白名单（-o 让每行带命中串），不能整文件放过。
         # 不用 SESSION_ID.pattern 直塞：它带 `\b`，而 BSD grep 的 ERE **不认** `\b`
         # （实测 macOS 上整条正则静默零命中）—— 边界改用 git grep 的 `-w`。
-        r = subprocess.run(
-            ["git", "-c", "core.quotePath=false", "grep", "-w", "-o", "-I", "-E",
-             "01a[0-9a-f]{5}", *revs],
-            capture_output=True, text=True)
+        r = run(["git", "-c", "core.quotePath=false", "grep", "-w", "-o", "-I", "-E",
+                 "01a[0-9a-f]{5}", *revs])
         # 这一条同样要查 rc（2026-12-09 审查）：只读 stdout 的话，git 报错会安静地变成
-        # “真会话 id：0 命中”—— 与词表那条修掉的是同一个假绿。
+        # “真会话 id：0 命中”。
         scan_failed = scan_failed or r.returncode not in (0, 1)
         heads = []
         for ln in r.stdout.splitlines():
             head, _, match = ln.rpartition(":")
             if head and real_session_ids(match):
                 heads.append(head)
-        # 不再 skip_self（2026-12-09 审查）：门禁脚本自己也得过会话 id 这条。
+        # 不 skip_self（2026-12-09 审查）：门禁脚本自己也得过会话 id 这条。
         note(heads)
     hist_hits = sorted(hist_hits.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     if scan_failed:
-        # **判 BAD，不是 WARN**（2026-12-09 审查）：main 只在 worst()==BAD 时退 1，
-        # 判 WARN 等于 publish.sh 的 `|| exit 1` 拦不住，而 print_human 还会写“可以公开” ——
-        # 那是 fail-open。“命中历史”仍是 WARN（洗不洗历史要人拍板），但“没扫成”必须硬拦：
-        # 扫描没跑起来时我们连“有没有命中”都不知道。
         rep.add("H3. 历史私有词/家目录/会话 id", BAD,
                 "扫描没跑起来（git grep 报错）—— 这不是“无命中”，修好 git/正则再发")
     else:
@@ -764,7 +784,8 @@ def selftest():
     dirty = {
         "会话 id": ("prefix " + _sid,
                   lambda t: bool(SESSION_ID.search(t))),
-        "私有路径": ("see " + HOME_DIR + "/x and Documents/Plan/22-a/b.md",
+        # 字面量拆开拼：第 3 条不再整文件豁免本脚本，夹具不能把自己判红
+        "私有路径": ("see " + HOME_DIR + "/x and " + "Documents/" + "Plan/22-a/b.md",
                   lambda t: any(rx.search(t) for _, rx in private_markers())),
         "密钥形态": ("sk-abcdefghijklmnopqrstuvwxyz0123 AKIAABCDEFGHIJKLMNOP "
                   "ghp_abcdefghijklmnopqrstuvwxyz",
@@ -800,6 +821,30 @@ def selftest():
     # 谁再往这里粘一个真形态的 id，这条会立刻红。
     want("本脚本自身不落真形态会话 id（第 4 条不再豁免它）",
          real_session_ids(read_text(os.path.abspath(__file__))) == set())
+
+    # H3 的两个关键语义要钉住（2026-12-09 审查）：fail-closed 这一处被改回 fail-open 过两次，
+    # 靠人眼盯着没用。用假执行器模拟"git 报错"，全程不碰真仓库。
+    class _CP:  # subprocess.CompletedProcess 的最小形状
+        def __init__(self, rc, out=""):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+
+    def _fake_git(rev_rc=0, grep_rc=0, grep_out=""):
+        def run(args):
+            if "rev-list" in args:
+                return _CP(rev_rc, "deadbeef\n" if rev_rc == 0 else "")
+            return _CP(grep_rc, grep_out)
+        return run
+
+    rep = Report()
+    check_history_h3(rep, run=_fake_git(grep_rc=128))
+    want("H3：git grep 报错判 BAD（fail-closed，不许改回 WARN）", rep.worst() == BAD)
+    rep = Report()
+    check_history_h3(rep, run=_fake_git(rev_rc=128))
+    want("H3：rev-list 报错也判 BAD（否则 revs 为空就报 0 命中）", rep.worst() == BAD)
+    rep = Report()
+    # 取样 id 同样拆开拼：本脚本自身不许落真形态 id（下面那条断言就是查这个）
+    check_history_h3(rep, run=_fake_git(grep_out="deadbeef:docs/x.md:01a" + "12345\n"))
+    want("H3：有命中判 WARN（洗不洗历史由人拍板，不是 BAD）", rep.worst() == WARN)
 
     # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
     # 被顺手放宽，三个月后没人记得为什么。raw 徽章**必须放行**、裸 `Users/<owner>` **必须报**。
