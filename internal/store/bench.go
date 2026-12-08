@@ -41,8 +41,11 @@ type BenchResult struct {
 	Snapshot string `json:"db_snapshot,omitempty"`   // 跑评测用的库（快照路径；活库也记，但 doctor 另有口径）
 	// v23 重排口径（纪律③）：off / on-local / on-remote；空串 = v23 之前的旧行（不可归因）。
 	// Degraded 本次降级的查询条数（服务忙时重排整批超时→静默放行原顺序），>0 时这组数不可信。
+	// RerankRaw 读路径归一后的**原值**（仅当盘上值与档位矛盾时非空，如 base 行写着 on-local）：
+	// 归一不留痕就等于改了历史数字的口径，日后核对无从判断是哪边错。
 	Rerank         string `json:"rerank_state,omitempty"`
 	RerankDegraded int    `json:"rerank_degraded,omitempty"`
+	RerankRaw      string `json:"rerank_state_raw,omitempty"`
 	Tier           string `json:"tier"`
 	Mode           string `json:"mode,omitempty"`
 	SessionsAt     int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
@@ -69,14 +72,9 @@ type BenchProvenance struct {
 }
 
 func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, sessionsAt int, p BenchProvenance) error {
-	// base 档零模型：重排永远不会发请求，口径恒 off（同 vector-embed 的铁律）。
-	// 写路径也归一：「旧的/别端的备份 promote 进来」是把错口径带回来的唯一通道
-	// （a7b3ee4 只看环境变量，曾把 base 行写成 on-local）。空串仍表示“v23 之前没记过”。
-	// 用 Parse 看的是**这次评测实际的档位**；UsableIn 会掺进当前的 env/能力开关，
-	// 那是当前设置，不是这次测量的历史事实。
-	if tt, err := tier.Parse(tierName); err == nil && !tier.IsPro(tt) && p.Rerank != "" {
-		p.Rerank, p.RerankDegraded = "off", 0
-	}
+	// 写路径**不改写**调用方给的 provenance：盘上就该是「当时测到什么」。
+	// base 档恒 off 这条不变量放在读路径归一（LatestBenchResults 同时留 RerankRaw），
+	// 否则备份库/文档/工具输出三方不一致时没人说得清是谁改的（2026-12-08 审查）。
 	tx, err := d.w.Begin()
 	if err != nil {
 		return err
@@ -217,8 +215,11 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		// base 档零模型：重排恒 off。盘上若存着 on-local/on-remote（a7b3ee4 只看环境变量
 		// 写进去的，或从另一端的旧库搬来的），读路径按档位归一 —— 这是可复用的修正路径：
 		// 不必改迁移、不必逐库 UPDATE，任何读都能得到同一口径。空串仍表示没记过，不伪造历史。
+		// 但**归一必须留痕**：原值进 RerankRaw（--json 可见），列表/doctor 记一行“按档位归一了
+		// N 行”；否则备份库与文档表头对不上时，没人能回答“谁改的”（2026-12-08 审查）。
 		// 只看**行里记的档位**（Parse），不看当前 env/能力开关 —— 那会拿今天的设置改历史数字的读法。
 		if tt, err := tier.Parse(r.Tier); err == nil && !tier.IsPro(tt) && r.Rerank != "" && r.Rerank != "off" {
+			r.RerankRaw = r.Rerank
 			r.Rerank, r.RerankDegraded = "off", 0
 		}
 		out = append(out, r)

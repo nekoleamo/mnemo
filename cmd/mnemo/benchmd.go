@@ -48,7 +48,7 @@ func benchEvidence(db *store.DB) (func(key string) *tier.Evidence, error) {
 		return nil, err
 	}
 	if len(bySet) == 0 {
-		return nil, fmt.Errorf("库里没有 bench 成绩（跑一次 mnemo bench eval --save）")
+		return nil, fmt.Errorf("库里没有 bench 成绩：%s", benchEvalHint())
 	}
 	return func(key string) *tier.Evidence {
 		c, ok := tier.Lookup(key)

@@ -25,7 +25,7 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 	db *store.DB, total int, gap float64, stale time.Duration) {
 	scores, err := benchScores(db)
 	if err != nil || len(scores) == 0 {
-		fmt.Fprintf(out, "· 评测成绩：库里没有落库记录（跑一次 mnemo bench eval --save 就能被体检对上）\n")
+		fmt.Fprintf(out, "· 评测成绩：库里没有落库记录（%s）\n", benchEvalHint())
 		return
 	}
 	now := time.Now().UnixMilli()
@@ -40,6 +40,17 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 	if len(unattributed) > 0 {
 		fmt.Fprintf(out, "· 评测成绩 %d/%d 组没有版本标记（v20 之前跑的）：不可归因、不作地板 → %s\n",
 			len(unattributed), len(scores), strings.Join(unattributed, " · "))
+	}
+	// 归一必须留痕（读路径把 base 行的 on-* 改成 off）：不说一句就是静默改写落库值。
+	var normalized int
+	for _, sc := range scores {
+		if sc.Tot.RerankRaw != "" {
+			normalized++
+		}
+	}
+	if normalized > 0 {
+		fmt.Fprintf(out, "· 评测成绩 %d/%d 行的重排口径按档位归一（盘上是 on-*，base 档零模型恒 off；原值见 bench baseline --json 的 rerank_state_raw）\n",
+			normalized, len(scores))
 	}
 	for _, sc := range scores {
 		score := sc.Line()
@@ -111,6 +122,10 @@ func (b benchScore) Line() string {
 	if b.Tot.RerankDegraded > 0 {
 		s += fmt.Sprintf("（降级 %d 次，数不可归因）", b.Tot.RerankDegraded)
 	}
+	// 读路径会把与档位矛盾的口径归一（base 恒 off）。归一不说原值 = 静默改写。
+	if b.Tot.RerankRaw != "" {
+		s += fmt.Sprintf("（盘上 %s，已按 base 档归一）", b.Tot.RerankRaw)
+	}
 	return s
 }
 
@@ -131,12 +146,12 @@ func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now in
 	if total > 0 && b.SessionsAt > 0 {
 		pct := float64(total-b.SessionsAt) / float64(b.SessionsAt) * 100
 		if pct/100 > gap {
-			return "gap", fmt.Sprintf("跑的时候 %d 个会话，现在 %d 个（%+.1f%%），重跑：mnemo bench eval --set %s --save",
-				b.SessionsAt, total, pct, b.Set)
+			return "gap", fmt.Sprintf("跑的时候 %d 个会话，现在 %d 个（%+.1f%%），重跑：%s",
+				b.SessionsAt, total, pct, benchEvalHint())
 		}
 	}
 	if age > staleFor {
-		return "age", fmt.Sprintf("%s前跑的，重跑：mnemo bench eval --set %s --save", humanAge(age), b.Set)
+		return "age", fmt.Sprintf("%s前跑的，重跑：%s", humanAge(age), benchEvalHint())
 	}
 	return "", fmt.Sprintf("%s前跑的，当时 %d 个会话", humanAge(age), b.SessionsAt)
 }

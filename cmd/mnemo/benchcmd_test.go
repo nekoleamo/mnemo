@@ -614,7 +614,7 @@ func TestBaselineDocBlockRerank(t *testing.T) {
 			pro:  &store.BenchResult{Kind: "合计", N: 688, Hit1: 2, Hit3: 3, Hit8: 4, Rerank: "on-local", RerankDegraded: 3},
 		},
 	}
-	got := baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
+	got := baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc", true)
 	if !strings.Contains(got, "base=off") || !strings.Contains(got, "pro=on-local") {
 		t.Fatalf("两档应按档位分别写口径：\n%s", got)
 	}
@@ -631,7 +631,7 @@ func TestBaselineDocBlockRerank(t *testing.T) {
 		base: &store.BenchResult{Kind: "合计", N: 10, Rerank: "off"},
 		pro:  &store.BenchResult{Kind: "合计", N: 10, Rerank: "off"},
 	})
-	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
+	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc", true)
 	if !strings.Contains(got, "pro 不一致") {
 		t.Fatalf("同档位内口径不同必须标出来：\n%s", got)
 	}
@@ -646,7 +646,7 @@ func TestBaselineDocBlockRerank(t *testing.T) {
 			m.pro.RerankDegraded = 0
 		}
 	}
-	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
+	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc", true)
 	if !strings.Contains(got, "重排未记录") {
 		t.Fatalf("没有重排记录时要明说：\n%s", got)
 	}
@@ -675,21 +675,65 @@ func TestRerankStateOf(t *testing.T) {
 	}
 }
 
-// TestBaselineDocBlockEmptyRows 零行地板不能说成"库太旧/活库"（2026-12-08 审查）。
+// TestBaselineDocBlockEmptyRows 零行地板不能谎报原因（2026-12-08 审查两轮）。
 //
-// 真实原因是地板身份（版本 + commit）不匹配：换构建就会发生。以前会拼出
-// 「快照未记录（活库/旧行）· 重排未记录（v23 之前的旧行）」，把人往"库没迁移"方向带。
+// 两种零行要分开说：① 库里一条成绩都没有 → 指向评测命令；② 有成绩但身份（版本+commit）
+// 不匹配 → 才是"换构建"。以前统统说成"活库/旧行"，默认列表那边又说"先跑 bench eval"，
+// 同一状态两种归因。
 func TestBaselineDocBlockEmptyRows(t *testing.T) {
-	got := baselineDocBlock(nil, "2026-12-08 16:30", "v0.0.1-dev", "none")
-	if !strings.Contains(got, "没有 v0.0.1-dev@none 的成绩行") {
-		t.Fatalf("要直说地板身份没匹配：\n%s", got)
+	// ① 全新库：没有任何成绩行
+	got := baselineDocBlock(nil, "2026-12-08 16:30", "v0.0.1-dev", "none", false)
+	if !strings.Contains(got, "还没有任何成绩行") {
+		t.Fatalf("全新库应指向评测命令：\n%s", got)
 	}
-	if !strings.Contains(got, "--promote") {
-		t.Fatalf("要给可执行的出路：\n%s", got)
+	for _, want := range []string{"db backup", "bench eval", "promote"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("提示链条缺 %q（活库上直接 eval 会被 guardLiveDB 拒）：\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "换构建") {
+		t.Fatalf("没有成绩时不该说「换构建」：\n%s", got)
+	}
+
+	// ② 有成绩但身份不匹配
+	got = baselineDocBlock(nil, "2026-12-08 16:30", "v0.0.1-dev", "none", true)
+	if !strings.Contains(got, "没有 v0.0.1-dev@none 的成绩行") || !strings.Contains(got, "--promote") {
+		t.Fatalf("身份不匹配要直说并给出路：\n%s", got)
 	}
 	for _, bad := range []string{"活库/旧行", "v23 之前的旧行", "schema v"} {
 		if strings.Contains(got, bad) {
-			t.Fatalf("零行地板不该出现 %q 这句归因：\n%s", bad, got)
+			t.Fatalf("不该出现 %q 这句归因：\n%s", bad, got)
 		}
+	}
+}
+
+// TestBenchBaselineNormalizedTrace 读路径归一必须留痕：列表记一行、--json 带原值。
+func TestBenchBaselineNormalizedTrace(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟 a7b3ee4 写坏的行：base 档却记 on-local/9
+	if err := db.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", []store.BenchResult{
+		{Kind: "合计", N: 10, Hit1: 5, Hit3: 8, Hit8: 9},
+	}, 100, store.BenchProvenance{Version: version, Commit: commit, Rerank: "on-local", RerankDegraded: 9}); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := db.Path()
+	db.Close()
+
+	out, err := runCLI(t, "bench", "baseline", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("bench baseline: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "重排口径按档位归一") || !strings.Contains(out, "1 行") {
+		t.Fatalf("归一要在列表里留痕：\n%s", out)
+	}
+	js, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--json")
+	if err != nil {
+		t.Fatalf("bench baseline --json: %v\n%s", err, js)
+	}
+	if !strings.Contains(js, `"rerank_state":"off"`) || !strings.Contains(js, `"rerank_state_raw":"on-local"`) {
+		t.Fatalf("--json 要同时给归一值与盘上原值：\n%s", js)
 	}
 }

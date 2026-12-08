@@ -23,8 +23,11 @@
   口径**按档位记**：base 档零模型、重排恒 off（即使配了地址也从未发一个请求）；
   读路径兼容 v23 之前的旧快照（`bench baseline --promote <上周快照>` 不再报 no such column）；
   地板身份统一成「版本 + commit」，默认列表与 `--md` 不会再给两种地板口径。
-  「base 档恒 off」这一不变量在**读写两端**强制：旧备份/别端的库 promote 进来也会归一，
-  零行地板也不再谎报成「活库/旧行」（真实原因是版本+commit 不匹配）。
+  「base 档恒 off」这一不变量在**读路径**归一（写路径不偷偷改写调用方给的 provenance）：
+  旧备份/别端的库 promote 进来也会被读成 off，且归一**留痕** —— `--json` 的
+  `rerank_state_raw`、`bench baseline` 列表与 doctor 各记一行“N 行按档位归一”。
+  零行地板区分「一条成绩都没有」（指向 `db backup` → `bench eval --db <快照>`）与
+  「版本+commit 不匹配」（指向 `--promote`）；各处的修法提示不再给会在活库上被拒的命令。
 - **家族通道新增来源过滤（默认挡 pi）**：`MNEMO_FAMILY_SKIP_SOURCES=pi` —— pi 的派活子会话
   标题几乎逐字重复，会互相凑够 MIN_IN 把真值挤出前 8（实测活库快照 `wf-multihop`
   R@8 0.08→0.28）。显式设空串 = 一条都不挡（A/B 用），`MNEMO_FAMILY_EXPAND=0` 仍可整条回滚。

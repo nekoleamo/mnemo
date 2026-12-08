@@ -1251,6 +1251,14 @@ func rerankStateOf(tierName string) string {
 	return "on-remote"
 }
 
+// benchEvalHint 评测命令的完整链条（快照上量）。
+//
+// 为什么不能写「跑一次 bench eval --save」：默认 --db 是活库，第一步就被 guardLiveDB 拒（
+// 提示先 db backup），等于把人送进一条走不通的路（2026-12-08 审查）。
+func benchEvalHint() string {
+	return "先 `mnemo db backup --out <快照>`，再 `mnemo bench eval --db <快照> --set <集> --save`，然后 `mnemo bench baseline --promote <快照>`"
+}
+
 // absSetPath 把评测集路径统一成绝对路径（`bench eval` / `bench doc` 落库共用）。
 //
 // 同集混存相对与绝对路径，在 doctor 与趋势页里就是两行（同名、互为“旧成绩”）。
@@ -1335,10 +1343,10 @@ func benchBaselineCmd() *cobra.Command {
 						return fmt.Errorf("--write-doc 不接受 --set：文档表是全部在册评测集的口径，单集写进去会把其它几套从表里抹掉（只看单集用 --md --set）")
 					}
 					if len(rows) == 0 {
-						return fmt.Errorf("库里没有版本 %s@%s 的成绩行，拒绝覆盖文档表：先 `mnemo bench eval --save`（同版本二进制 + 快照），或改用 --md 只看不写", version, commit)
+						return fmt.Errorf("库里没有版本 %s@%s 的成绩行，拒绝覆盖文档表：%s；或改用 --md 只看不写", version, commit, benchEvalHint())
 					}
 				}
-				block := baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"), usedVer, commit)
+				block := baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"), usedVer, commit, len(all) > 0)
 				if writeDoc == "" {
 					fmt.Fprintln(cmd.OutOrStdout(), block)
 					return nil
@@ -1350,7 +1358,7 @@ func benchBaselineCmd() *cobra.Command {
 				return nil
 			}
 			if len(order) == 0 {
-				fmt.Fprintf(cmd.OutOrStdout(), "库里没有 kind='合计' 的成绩行（先跑 mnemo bench eval --set <集> --save）\n")
+				fmt.Fprintf(cmd.OutOrStdout(), "库里没有 kind='合计' 的成绩行：%s\n", benchEvalHint())
 				return nil
 			}
 			if asJSON {
@@ -1367,6 +1375,7 @@ func benchBaselineCmd() *cobra.Command {
 			fmt.Fprintln(w, "| 集 | 档位 | 版本 | n | hit@1/3/8 | MRR | 重排 | 快照 | 跑于 |")
 			fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|")
 			var unattributed int
+			normalized := 0
 			for _, k := range order {
 				r := best[k]
 				ver := r.Version
@@ -1398,10 +1407,18 @@ func benchBaselineCmd() *cobra.Command {
 				fmt.Fprintf(w, "| %s | %s | %s | %d | %d/%d/%d | %s | %s | %s | %s |\n",
 					filepath.Base(r.Set), r.Tier, ver, r.N, r.Hit1, r.Hit3, r.Hit8, mrr, rerankCell(&r), snap,
 					time.UnixMilli(r.CreatedAt).Format("01-02 15:04"))
+				if r.RerankRaw != "" {
+					normalized++
+				}
+			}
+			if normalized > 0 {
+				// 归一必须留痕：盘上值与档位矛盾时列表只显示 off，不说一句就成“静默改写”。
+				fmt.Fprintf(w, "\n· %d 行的重排口径按档位归一（base 档零模型、重排恒 off）；盘上原值见 --json 的 rerank_state_raw\n",
+					normalized)
 			}
 			if unattributed > 0 {
-				fmt.Fprintf(w, "\n· %d 组没有版本标记（v20 之前跑的）：不可归因、不作地板 → 重跑 mnemo bench eval --set <集> --save\n",
-					unattributed)
+				fmt.Fprintf(w, "\n· %d 组没有版本标记（v20 之前跑的）：不可归因、不作地板 → %s\n",
+					unattributed, benchEvalHint())
 			}
 			return nil
 		},
@@ -1538,11 +1555,14 @@ func rerankCell(r *store.BenchResult) string {
 }
 
 // baselineDocBlock 生成文档里那段 Markdown（含生成时间/版本/快照 —— 三者缺一个就不可归因）。
-func baselineDocBlock(rows []baselineMatrix, when, usedVersion, usedCommit string) string {
-	// 零行地板：原因只能是「地板身份不匹配（版本 + commit）」—— 不是库太旧、也不是活库。
-	// 以前这种情况会输出「快照未记录（活库/旧行）· 重排未记录（v23 之前的旧行）」，
-	// 把人往"库没迁移"方向带（2026-12-08 审查：dev 构建对当前 v23 活库跑 --md 就是这样）。
+//
+// hadAny：库里到底有没有任何成绩行（调用方传 `len(all) > 0`）。零行时两种原因必须分开说：
+// “一条都没跑过”要指向评测命令，“有成绩但身份不匹配”才是换构建（2026-12-08 审查）。
+func baselineDocBlock(rows []baselineMatrix, when, usedVersion, usedCommit string, hadAny bool) string {
 	if len(rows) == 0 {
+		if !hadAny {
+			return "> 库里还没有任何成绩行：" + benchEvalHint()
+		}
 		return fmt.Sprintf("> 库里没有 %s@%s 的成绩行：地板身份是「版本 + commit」，换构建就会变。\n> → 先 `mnemo bench baseline` 看默认列表（哪些行是别的构建跑的），再把快照里的成绩搬进来：`mnemo bench baseline --promote <快照>`",
 			usedVersion, usedCommit)
 	}
@@ -1733,11 +1753,12 @@ func checkBaselineDoc(out io.Writer, warn func(string, ...any), ok func(string, 
 	rows, used := baselineRowsFor(all, version, commit, "")
 	rows = dropRetiredSets(rows)
 	if len(rows) == 0 {
-		fmt.Fprintf(out, "· 基线文档：库里没有本版本（%s@%s）的成绩，%s 的表暂时无法核对 → mnemo bench eval --save\n", version, commit, path)
+		fmt.Fprintf(out, "· 基线文档：库里没有本版本（%s@%s）的成绩，%s 的表暂时无法核对 → %s\n",
+			version, commit, path, benchEvalHint())
 		return
 	}
 	got := baselineTableOnly(body[i+len(baselineDocBegin) : j])
-	want := baselineTableOnly(baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"), used, commit))
+	want := baselineTableOnly(baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"), used, commit, len(all) > 0))
 	if got == want {
 		note := ""
 		if used != version {

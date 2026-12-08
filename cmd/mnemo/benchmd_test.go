@@ -23,7 +23,7 @@ func TestModelLsFromBench(t *testing.T) {
 
 	// 没有成绩时要说清怎么办，而不是静默回落到旧数
 	out, err := runCLI(t, "model", "ls", "--db", dbPath, "--format", "md", "--from-bench")
-	if err == nil || !strings.Contains(err.Error(), "bench eval --save") {
+	if err == nil || !strings.Contains(err.Error(), "db backup") || !strings.Contains(err.Error(), "bench eval") {
 		t.Fatalf("没有成绩时应提示先跑 bench：%v\n%s", err, out)
 	}
 

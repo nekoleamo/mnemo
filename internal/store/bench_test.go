@@ -108,11 +108,12 @@ func TestLatestBenchResultsToleratesOldSchema(t *testing.T) {
 	}
 }
 
-// TestBenchRerankBaseTierNormalized base 档恒 off：写路径与读路径都归一。
+// TestBenchRerankBaseTierNormalized base 档恒 off：读路径归一 + **留痕**，写路径不改写。
 //
 // 为什么要有它（2026-12-08 审查）：a7b3ee4 的落库只看 MNEMO_RERANK_URL，把 base 行写成
-// on-local；而"更早的备份 / 另一端的库"被 promote 时会把错口径带回活库。只修一次数据不算
-// 修正路径 —— 这里把不变量放在唯一的读写两端上，任何库/任何备份读出来都是同一口径。
+// on-local；而"更早的备份 / 另一端的库"被 promote 时会把错口径带回活库。修正路径放在读路径，
+// 但**必须留痕**：原值进 RerankRaw（--json 可见），否则备份库/文档/工具三方对不上时没人说得清。
+// 写路径反过来不许偷偷改调用方的 provenance —— 盘上就该是"当时测到什么"。
 func TestBenchRerankBaseTierNormalized(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
 	if err != nil {
@@ -120,30 +121,45 @@ func TestBenchRerankBaseTierNormalized(t *testing.T) {
 	}
 	defer db.Close()
 
-	// ① 写路径：调用方给 on-local 也落成 off（promote 走的就是这条）
+	// ① 写路径：原样落库（on-local/7 不被悄悄改掉）
 	if err := db.SaveBenchResults("/x/n.jsonl", "base", "", []BenchResult{
 		{Kind: "合计", N: 1, Hit1: 1},
 	}, 1, BenchProvenance{Version: "v9", Commit: "abc", Rerank: "on-local", RerankDegraded: 7}); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustOnlyRow(t, db); got.Rerank != "off" || got.RerankDegraded != 0 {
-		t.Fatalf("base 行写入应归一成 off/0，拿到 %q/%d", got.Rerank, got.RerankDegraded)
-	}
-
-	// ② 读路径：盘上写错（模拟另一端的旧库）也归一回 off
-	if _, err := db.W().Exec(`UPDATE bench_results SET rerank_state='on-local', rerank_degraded=4 WHERE tier='base'`); err != nil {
+	var storedState string
+	var storedDegraded int
+	if err := db.R().QueryRow(`SELECT rerank_state, rerank_degraded FROM bench_results`).Scan(&storedState, &storedDegraded); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustOnlyRow(t, db); got.Rerank != "off" || got.RerankDegraded != 0 {
-		t.Fatalf("盘上的 on-local 应按档位归一，拿到 %q/%d", got.Rerank, got.RerankDegraded)
+	if storedState != "on-local" || storedDegraded != 7 {
+		t.Fatalf("写路径不该改写调用方给的 provenance，盘上是 %q/%d", storedState, storedDegraded)
+	}
+	// 读路径：按档位归一，但原值留在 RerankRaw
+	got := mustOnlyRow(t, db)
+	if got.Rerank != "off" || got.RerankDegraded != 0 {
+		t.Fatalf("base 行读出来应是 off/0，拿到 %q/%d", got.Rerank, got.RerankDegraded)
+	}
+	if got.RerankRaw != "on-local" {
+		t.Fatalf("归一必须留痕（原值 on-local），拿到 %q", got.RerankRaw)
 	}
 
-	// ③ 空串（v23 之前没记过）保持空串：不伪造历史
+	// ② 盘上写错（模拟另一端的旧库）同样归一 + 留痕
+	if _, err := db.W().Exec(`UPDATE bench_results SET rerank_state='on-remote', rerank_degraded=4 WHERE tier='base'`); err != nil {
+		t.Fatal(err)
+	}
+	got = mustOnlyRow(t, db)
+	if got.Rerank != "off" || got.RerankRaw != "on-remote" || got.RerankDegraded != 0 {
+		t.Fatalf("盘上 on-remote 应归一成 off 并留原值，拿到 %q/%q/%d", got.Rerank, got.RerankRaw, got.RerankDegraded)
+	}
+
+	// ③ 空串（v23 之前没记过）保持空串：不伪造历史，也不算"归一过"
 	if _, err := db.W().Exec(`UPDATE bench_results SET rerank_state='' WHERE tier='base'`); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustOnlyRow(t, db); got.Rerank != "" {
-		t.Fatalf("没记过的行不该被伪造成 off，拿到 %q", got.Rerank)
+	got = mustOnlyRow(t, db)
+	if got.Rerank != "" || got.RerankRaw != "" {
+		t.Fatalf("没记过的行不该被伪造，拿到 %q/%q", got.Rerank, got.RerankRaw)
 	}
 
 	// ④ pro 档不受影响（on-local 是它的正常口径）
@@ -157,7 +173,7 @@ func TestBenchRerankBaseTierNormalized(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, r := range rows {
-		if r.Tier == "pro" && r.Rerank != "on-local" {
+		if r.Tier == "pro" && (r.Rerank != "on-local" || r.RerankRaw != "") {
 			t.Fatalf("pro 档不该被归一：%+v", r)
 		}
 	}
