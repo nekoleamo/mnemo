@@ -432,6 +432,10 @@ def secret_is_fixture(path):
 # 门禁脚本自身必须含"像密钥的"字面量来自检（第 3 条的三条造脏用例）。豁免**只针对这几个
 # 占位串**，不是整文件（2026-12-09 审查：整文件豁免等于这个 .py 同时躲开工作树与历史两把
 # 密钥扫描 —— 真凭据被顺手写进来就没人拦了）。
+#
+# **改自检里的假值必须同步这里**：selftest 有一条反向断言（拿本文件正文跑 SECRET_PATTERNS，
+# 每个命中串都必须在这份名单里），漏改立刻红 —— 否则第 5 条会把门禁脚本自己判成 BAD，
+# CI 红得像是真泄漏。
 SELF_FIXTURE_LITERALS = (
     "sk-abcdefghijklmnopqrstuvwxyz0123",  # 现值
     "sk-abcdefghijklmnopqrst",            # 历史版本里被拆行写成两段的那个前缀
@@ -723,6 +727,12 @@ def selftest():
     needle = ".ends" + "with(("  # 拆开写，不然这条断言自己会被搜到
     stray = [ln.strip() for ln in src.splitlines() if needle in ln and ".md" in ln]
     want("没有第二份扩展名白名单（应只用 scannable()）", not stray)
+
+    # 5'. 豁免清单与自检字面量的同步（2026-12-09 审查）：本文件正文里被 SECRET_PATTERNS 命中的
+    # 每个串都必须是 SELF_FIXTURE_LITERALS 的成员 —— 自检里换了个假值（改长度、加前缀）而忘了
+    # 同步常量时，第 5 条会把门禁脚本自己判成 BAD，红得像真泄漏。漂移即红。
+    drift = sorted({m for _, rx in SECRET_PATTERNS for m in rx.findall(src) if not self_literal_ok(m)})
+    want("自检假值与 SELF_FIXTURE_LITERALS 同步（本文件里的密钥形态命中全在白名单）", not drift)
 
     print()
     if bad:
