@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -168,7 +169,9 @@ func preflightMaxLoad() float64 {
 func loadVerdict(maxPerCore float64) preflightItem {
 	load, err := loadAvg1()
 	if err != nil {
-		return preflightItem{Name: "机器负载", OK: true, Skip: true, Detail: fmt.Sprintf("读不到负载（%v），跳过", err)}
+		// 读不到负载不能算"通过"：那等于把“机器忙不忙”这条纪律静默关掉。
+		// 走非 OK（preflightGate 把它当软项只警告，不让周任务整条挂掉）。
+		return preflightItem{Name: "机器负载", Detail: fmt.Sprintf("读不到负载（%v）：没法判定机器闲不闲（这条不算通过）", err)}
 	}
 	cores := runtime.NumCPU()
 	per := load / float64(cores)
@@ -194,7 +197,13 @@ func loadAvg1() (float64, error) {
 		}
 		return strconv.ParseFloat(f[0], 64)
 	case "darwin":
-		out, err := exec.Command("sysctl", "-n", "vm.loadavg").Output()
+		// sysctl 在 /usr/sbin，而 cron/launchd/最小 shell 的 PATH 里常常没有它 ——
+		// 用裸名会让 loadVerdict 永远读不到负载（闸门静默失效）。
+		sysctl := "/usr/sbin/sysctl"
+		if _, err := os.Stat(sysctl); err != nil {
+			sysctl = "sysctl"
+		}
+		out, err := exec.Command(sysctl, "-n", "vm.loadavg").Output()
 		if err != nil {
 			return 0, err
 		}
@@ -251,7 +260,13 @@ func rerankVerdict() (bool, string) {
 // 用 `<db>.bench.lock` 而不是数据库锁：评测是**只读**跑快照，锁 sqlite 挡不住并发；
 // 而两个人同时打同一个重排服务，两份数字都不可信。锁文件里写 pid/时间，stale（>2h）自动接管。
 func acquireBenchLock(dbPath string) (preflightItem, func()) {
-	path := filepath.Clean(dbPath + ".bench.lock")
+	// 锁路径用绝对路径：`--db ./snap.db` 与 `--db /tmp/snap.db` 指向同一份文件，
+	// 用 Clean 会得到两个不同的锁文件，互斥形同虚设。
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		abs = filepath.Clean(dbPath)
+	}
+	path := abs + ".bench.lock"
 	if b, err := os.ReadFile(path); err == nil {
 		if ok, holder := lockIsLive(string(b), path); ok {
 			return preflightItem{Name: "并发评测", Detail: fmt.Sprintf("已有评测在跑（%s）→ 等它结束；确认是残留就删 %s", holder, path)}, nil
@@ -291,25 +306,21 @@ func lockIsLive(body, path string) (bool, string) {
 		}
 		return true, fmt.Sprintf("pid 未知（%s）", filepath.Base(path))
 	}
-	// 进程还在吗：信号 0 只是探测，不改状态
+	// 进程还在吗：信号 0 只是探测，不改状态。
+	// Windows 没有 kill -0 语义（Signal(nil) 返回 EWINDOWS），探测不到一律按“还活着”
+	// 处理 —— 宁可让人去删残留锁，也不要两份评测同时跑。
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return false, ""
 	}
+	defer proc.Release()
 	if err := proc.Signal(sigZero()); err != nil {
-		return false, ""
+		if errors.Is(err, os.ErrProcessDone) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("pid %d（无法探活）", pid)
 	}
 	return true, fmt.Sprintf("pid %d", pid)
-}
-
-// benchLockNote benchmark 落库时把"重排是否启用"记进成绩说明（v20 四列之外的软口径）。
-//
-// 不是新列：它只影响"这组数字怎么读"，塞进既有的一行说明里就够（加列要走迁移）。
-func benchLockNote() string {
-	if strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL")) == "" {
-		return "rerank=off"
-	}
-	return "rerank=on"
 }
 
 // preflightGate eval / sweep / inject 这些评测入口的前置裁定。

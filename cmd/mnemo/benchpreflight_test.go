@@ -49,6 +49,10 @@ func TestPreflightSnapshotVerdict(t *testing.T) {
 // TestPreflightLoadVerdict 机器忙时必须拦：重排是失败放行的，忙的时候整批超时降级，
 // 评测只会看到"分数掉了"（实测 paraphrase 23/25/27 → 20/24/27、p95 649ms）。
 func TestPreflightLoadVerdict(t *testing.T) {
+	// 读不到负载时这条细则不再是 OK（否则闸门静默失效）—— 那种环境下没得测，跳过
+	if _, err := loadAvg1(); err != nil {
+		t.Skipf("这台机器读不到负载（%v），跳过阈值测试", err)
+	}
 	// 阈值取 -1：任何负载都超线（不依赖测试机此刻忙不忙）
 	if it := loadVerdict(-1); it.OK {
 		t.Fatalf("阈值 -1 时任何负载都该拦：%+v", it)
@@ -130,7 +134,7 @@ func TestPreflightConcurrentLock(t *testing.T) {
 // TestPreflightStaleLock 残留锁自动接管：评测被 Ctrl-C 打断是常态，不能永久堵住。
 func TestPreflightStaleLock(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "stale.db")
-	// 2 小时前的锁（时间戳在文件内容里，mtime 也一起做旧）
+	// 2 小时前的锁（时间戳在文件内容里；本用例走 at 分支，不看 mtime）
 	old := fmt.Sprintf("pid=999999\nat=%d\n", time.Now().Add(-3*time.Hour).Unix())
 	if err := os.WriteFile(dbPath+".bench.lock", []byte(old), 0o644); err != nil {
 		t.Fatal(err)
@@ -138,6 +142,33 @@ func TestPreflightStaleLock(t *testing.T) {
 	it, release := acquireBenchLock(dbPath)
 	if !it.OK {
 		t.Fatalf("超过 2 小时的残留锁应被接管：%+v", it)
+	}
+	if release != nil {
+		release()
+	}
+}
+
+// TestPreflightStaleLockNoPID 老版本/半截锁文件（没有 pid）：只能按 mtime 判残留。
+//
+// 以前的用例锁里总有 pid，于是 "pid<=0 → 看 mtime" 那段零覆盖（2026-12-08 审查）。
+func TestPreflightStaleLockNoPID(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "halfwritten.db")
+	lock := dbPath + ".bench.lock"
+	if err := os.WriteFile(lock, []byte("at=0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// mtime 在 2 小时内：不能接管（可能是刚写到一半的活锁）
+	if it, _ := acquireBenchLock(dbPath); it.OK {
+		t.Fatalf("新鲜的半截锁不该被接管：%+v", it)
+	}
+	// mtime 做旧 3 小时：接管
+	old := time.Now().Add(-3 * time.Hour)
+	if err := os.Chtimes(lock, old, old); err != nil {
+		t.Fatal(err)
+	}
+	it, release := acquireBenchLock(dbPath)
+	if !it.OK {
+		t.Fatalf("mtime 超过 2 小时的半截锁应被接管：%+v", it)
 	}
 	if release != nil {
 		release()

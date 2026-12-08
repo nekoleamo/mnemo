@@ -103,6 +103,14 @@ func (b benchScore) Line() string {
 	if b.Tot.Version != "" {
 		s += " · " + b.Tot.Version
 	}
+	// v23：重排口径（纪律③）—— 空串是 v23 之前的旧行，不能倒推开/关；
+	// 降级>0 说明服务忙过，整批数字不可归因（2026-12-01 paraphrase 23→20 就是这么来的）。
+	if b.Tot.Rerank != "" {
+		s += " · 重排 " + b.Tot.Rerank
+	}
+	if b.Tot.RerankDegraded > 0 {
+		s += fmt.Sprintf("（降级 %d 次，数不可归因）", b.Tot.RerankDegraded)
+	}
 	return s
 }
 
@@ -230,10 +238,16 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 			countPct(last.SessionHit, last.SessionN), countPct(last.FactHit, last.FactN),
 			float64(last.AvgBytes), last.AvgItems,
 			humanAge(time.Duration(time.Now().UnixMilli()-last.CreatedAt)*time.Millisecond))
-		if last.JudgeN > 0 {
+		if last.JudgeN > 0 || last.JudgeSkipped > 0 {
 			// 语义口径单独一段（2026-12-07）：字面口径量的是逐字子串，卡摘要一改写就把
 			// "模型其实读到了"记成漏。两个数并列，谁掉了看谁。
-			line += fmt.Sprintf(" · 语义判官 %s", countPct(last.JudgeHit, last.JudgeN))
+			// 全量漏回（JudgeN=0 但 JudgeSkipped>0）以前整段不打印，看起来像没配判官 ——
+			// 限流把尺子弄丢了也要说出来（2026-12-08 审查 low）。
+			if last.JudgeN > 0 {
+				line += fmt.Sprintf(" · 语义判官 %s", countPct(last.JudgeHit, last.JudgeN))
+			} else {
+				line += " · 语义判官 0/0（判官没跑成）"
+			}
 			if last.JudgeSkipped > 0 {
 				line += fmt.Sprintf("（判官漏回 %d 条，未计入分母）", last.JudgeSkipped)
 			}
@@ -264,11 +278,6 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 				countPct(prev.SessionHit, prev.SessionN), countPct(last.SessionHit, last.SessionN))
 			continue
 		}
-		// 判官口径单独比：换判官（或从没有判官变成有）等于换了尺子，不能直接说涨跌。
-		if last.JudgeN > 0 && prev.JudgeN > 0 && last.JudgeCmd != prev.JudgeCmd {
-			ok("%s —— 判官换了（%s → %s），语义口径不可直接比", line, oneLine(prev.JudgeCmd, 40), oneLine(last.JudgeCmd, 40))
-			continue
-		}
 		// 预算变了同理：800 B 与 1200 B 里能装的条目数不同，命中数当然不同。
 		// 老记录没有 budget 字段（0）= 当年那个 800 B 的口径。
 		if b1, b2 := budgetOf(*prev), budgetOf(last); b1 != b2 {
@@ -284,6 +293,33 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 		if last.Runs > 1 && prev.Runs > 1 {
 			noise = 1
 		}
+		// 字面口径先判（2026-12-08 审查 low）：判官换尺子的分支以前直接 continue，
+		// 把这一轮真正的字面退化一起吞掉（显示成"判官换了，不可直接比"）。
+		if prev.FactN > 0 && last.FactN > 0 && prev.FactHit-last.FactHit > noise {
+			delta := float64(last.FactHit)/float64(last.FactN)*100 - float64(prev.FactHit)/float64(prev.FactN)*100
+			warn("%s —— 事实命中比上次低 %.0f 个百分点（%d 条；上次 %s）", line, -delta,
+				prev.FactHit-last.FactHit, countPct(prev.FactHit, prev.FactN))
+			continue
+		}
+		if prev.SessionN > 0 && last.SessionN > 0 && prev.SessionHit-last.SessionHit > noise {
+			warn("%s —— 会话命中比上次少 %d 条（上次 %s）", line, prev.SessionHit-last.SessionHit,
+				countPct(prev.SessionHit, prev.SessionN))
+			continue
+		}
+		// 判官口径单独比：换判官（或从没有判官变成有）等于换了尺子，不能直接说涨跌。
+		if last.JudgeN > 0 && prev.JudgeN > 0 && last.JudgeCmd != prev.JudgeCmd {
+			ok("%s —— 判官换了（%s → %s），语义口径不可直接比", line, oneLine(prev.JudgeCmd, 40), oneLine(last.JudgeCmd, 40))
+			continue
+		}
+		// 判官整体没跑成（限流全量漏回）：以前两边都要求 >0，这种"尺子没了"一声不响。
+		if prev.JudgeN > 0 && last.JudgeN == 0 {
+			ok("%s —— 语义判官这次没跑成（上次 %d 条有结论，这次 0 条），语义口径断了", line, prev.JudgeN)
+			continue
+		}
+		if prev.JudgeN == 0 && last.JudgeN > 0 {
+			ok("%s —— 语义判官这次才第一次有结论（%d 条），语义口径没有历史可直比", line, last.JudgeN)
+			continue
+		}
 		// 判官分母变了 = 不可比（2026-12-08 审查 B4）：免费档限流会让 JudgeN 从 58 掉到 37，
 		// 41/58 → 24/37 按条数比就是"掉 17 条"的假退化。先判分母，再判涨跌。
 		if prev.JudgeN > 0 && last.JudgeN > 0 && prev.JudgeN != last.JudgeN {
@@ -297,17 +333,6 @@ func injectFreshCheck(out io.Writer, warn, ok func(string, ...any), db *store.DB
 		// （docs/方法-评测与调参.md §二·9），±2 ~ ±3 的带宽盖不住 4 条抖动，
 		// 于是"比上次少 3 条"几乎每次都会出现，而它不是回归。判官数照旧显示在行里；
 		// 换判官 / 判官分母变了各走上面的独立分支（那是换尺子，不是涨跌）。
-		if prev.FactN > 0 && last.FactN > 0 && prev.FactHit-last.FactHit > noise {
-			delta := float64(last.FactHit)/float64(last.FactN)*100 - float64(prev.FactHit)/float64(prev.FactN)*100
-			warn("%s —— 事实命中比上次低 %.0f 个百分点（%d 条；上次 %s）", line, -delta,
-				prev.FactHit-last.FactHit, countPct(prev.FactHit, prev.FactN))
-			continue
-		}
-		if prev.SessionN > 0 && last.SessionN > 0 && prev.SessionHit-last.SessionHit > noise {
-			warn("%s —— 会话命中比上次少 %d 条（上次 %s）", line, prev.SessionHit-last.SessionHit,
-				countPct(prev.SessionHit, prev.SessionN))
-			continue
-		}
 		ok("%s", line)
 	}
 }

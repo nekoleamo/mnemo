@@ -33,14 +33,18 @@ type BenchResult struct {
 	// v20 成绩归因四列：空串 = v20 之前的旧行（不可归因、不作地板）。
 	// 为什么必须有它们（2026-12-06 复核）：成绩不可归因时，"库里的数是旧版本跑的"
 	// 这件事只能靠人去记；而文档、库内、真机三套数就是这么分叉的。
-	Version    string `json:"mnemo_version,omitempty"` // 跑评测的二进制版本（git describe / release tag）
-	Commit     string `json:"build_commit,omitempty"`  // 该二进制的构建 commit
-	BinPath    string `json:"bin_path,omitempty"`      // 实际被评测的那个二进制路径
-	Snapshot   string `json:"db_snapshot,omitempty"`   // 跑评测用的库（快照路径；活库也记，但 doctor 另有口径）
-	Tier       string `json:"tier"`
-	Mode       string `json:"mode,omitempty"`
-	SessionsAt int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
-	CreatedAt  int64  `json:"created_at"`
+	Version  string `json:"mnemo_version,omitempty"` // 跑评测的二进制版本（git describe / release tag）
+	Commit   string `json:"build_commit,omitempty"`  // 该二进制的构建 commit
+	BinPath  string `json:"bin_path,omitempty"`      // 实际被评测的那个二进制路径
+	Snapshot string `json:"db_snapshot,omitempty"`   // 跑评测用的库（快照路径；活库也记，但 doctor 另有口径）
+	// v23 重排口径（纪律③）：off / on-local / on-remote；空串 = v23 之前的旧行（不可归因）。
+	// Degraded 本次降级的查询条数（服务忙时重排整批超时→静默放行原顺序），>0 时这组数不可信。
+	Rerank         string `json:"rerank_state,omitempty"`
+	RerankDegraded int    `json:"rerank_degraded,omitempty"`
+	Tier           string `json:"tier"`
+	Mode           string `json:"mode,omitempty"`
+	SessionsAt     int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
+	CreatedAt      int64  `json:"created_at"`
 }
 
 // SaveBenchResults 覆盖式写入"某套集 + 档位"的最新结果（同一 set 只留最近一次）。
@@ -57,6 +61,9 @@ type BenchProvenance struct {
 	Commit   string
 	BinPath  string
 	Snapshot string
+	// v23：重排通道口径（off / on-local / on-remote + 本次降级次数）。
+	Rerank         string
+	RerankDegraded int
 }
 
 func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessionsAt int, p BenchProvenance) error {
@@ -96,12 +103,18 @@ func (d *DB) SaveBenchResults(set, tier, mode string, rows []BenchResult, sessio
 		if r.R8Set {
 			r8 = r.R8
 		}
+		// 带 created_at 的行（`bench baseline --promote` 从快照搬过来的）保留原时间戳：
+		// 一律写成 now 会让上周的成绩看起来刚跑过，evalDue/doctor 的过期判定因此永远不触发。
+		createdAt := now
+		if r.CreatedAt > 0 {
+			createdAt = r.CreatedAt
+		}
 		if _, err := tx.Exec(`INSERT INTO bench_results
 			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at,
-			 r8, project, mnemo_version, build_commit, bin_path, db_snapshot)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, now,
-			r8, r.Project, p.Version, p.Commit, p.BinPath, p.Snapshot); err != nil {
+			 r8, project, mnemo_version, build_commit, bin_path, db_snapshot, rerank_state, rerank_degraded)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tier, mode, sessionsAt, createdAt,
+			r8, r.Project, p.Version, p.Commit, p.BinPath, p.Snapshot, p.Rerank, p.RerankDegraded); err != nil {
 			return err
 		}
 	}
@@ -129,6 +142,9 @@ type BenchTrend struct {
 	Version  string `json:"version,omitempty"`
 	Commit   string `json:"commit,omitempty"`
 	Snapshot string `json:"snapshot,omitempty"`
+	// v23：重排口径（off / on-local / on-remote）与本次降级次数。
+	Rerank         string `json:"rerank_state,omitempty"`
+	RerankDegraded int    `json:"rerank_degraded,omitempty"`
 }
 
 // AppendBenchTrend 往 $MNEMO_HOME/trend/bench.jsonl 追加一行（O_APPEND，崩溃最多留半行）。
@@ -157,7 +173,8 @@ func AppendBenchTrend(home string, t BenchTrend) error {
 func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 	rows, err := d.r[0].Query(`SELECT set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms,
 		tier, COALESCE(mode,''), sessions_at, created_at, r8, COALESCE(project,''),
-		COALESCE(mnemo_version,''), COALESCE(build_commit,''), COALESCE(bin_path,''), COALESCE(db_snapshot,'')
+		COALESCE(mnemo_version,''), COALESCE(build_commit,''), COALESCE(bin_path,''), COALESCE(db_snapshot,''),
+		COALESCE(rerank_state,''), COALESCE(rerank_degraded,0)
 		FROM bench_results ORDER BY set_path, tier, kind`)
 	if err != nil {
 		return nil, err
@@ -169,7 +186,7 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		var r8 sql.NullFloat64
 		if err := rows.Scan(&r.Set, &r.Kind, &r.N, &r.Hit1, &r.Hit3, &r.Hit8, &r.MRR, &r.FP,
 			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt, &r8, &r.Project,
-			&r.Version, &r.Commit, &r.BinPath, &r.Snapshot); err != nil {
+			&r.Version, &r.Commit, &r.BinPath, &r.Snapshot, &r.Rerank, &r.RerankDegraded); err != nil {
 			return nil, err
 		}
 		if r8.Valid {

@@ -37,6 +37,13 @@ func TestSessionParentID(t *testing.T) {
 	if got := parentIDOf(map[string]any{}, spec); got != "" {
 		t.Fatalf("没有父边时应该留空，拿到 %q", got)
 	}
+	// 路径里有两个 uuid（目录名 + 文件名）：父会话在**文件名**里，不能被前面的 uuid 抢走
+	// （2026-12-08 审查 medium：filename_id 的 `$` 锚定配上带 .jsonl 的 basename 恒不命中，
+	//  全靠 uuidAnywhere 取第一个 uuid，这种路径就会静默绑到别的会话上）。
+	twoUUID := "/srv/agent/sessions/01a00006-0000-7000-8000-0000000000aa/2026-12-05T02-09-43-496Z_01a00006-0000-7000-8000-000000000001.jsonl"
+	if got := parentIDOf(map[string]any{"parentSession": twoUUID}, spec); got != "01a00006-0000-7000-8000-000000000001" {
+		t.Fatalf("文件名里的 uuid 应优先，拿到 %q", got)
+	}
 }
 
 // TestIndexWritesParentID 端到端：带 parentSession 的语料落库后 sessions.parent_id 有值，
@@ -117,6 +124,19 @@ func TestExcludeDirs(t *testing.T) {
 	// 收进来就是一堆假会话（2026-12-07 审查：以前内置源漏了这一项，库里落了 6~11 条）。
 	if files, err := (Adapter{Spec: spec, Root: dir}).ListFiles(); err != nil || len(files) != 1 {
 		t.Fatalf("内置 pi 应已排除 subagent-artifacts（应只收 1 个，拿到 %d，err=%v）", len(files), err)
+	}
+	// 写成 `subagent-artifacts/`（尾斜杠）不应静默失效：validate 归一化后仍能匹配
+	spec.Exclude = []string{"subagent-artifacts/"}
+	if err := spec.validate(); err != nil {
+		t.Fatalf("尾斜杠应被归一化而不是报错：%v", err)
+	}
+	if files, err := (Adapter{Spec: spec, Root: dir}).ListFiles(); err != nil || len(files) != 1 {
+		t.Fatalf("尾斜杠写法的 exclude 应生效（应只收 1 个，拿到 %d，err=%v）", len(files), err)
+	}
+	// 带路径分隔符的条目直接拒：那种写法永远比不上目录名
+	spec.Exclude = []string{"a/b"}
+	if err := spec.validate(); err == nil {
+		t.Fatal("exclude 带路径分隔符应报错")
 	}
 	// 显式置空 exclude 时才两个都收（守“排除是声明的一部分，不是隐式行为”）
 	spec.Exclude = nil

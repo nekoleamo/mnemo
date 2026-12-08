@@ -300,6 +300,22 @@ func (s *Spec) validate() error {
 	if len(s.Key) == 0 || len(s.Cases) == 0 {
 		return errors.New("缺 key 或 cases")
 	}
+	// exclude 只能是目录名：写成 `subagent-artifacts/`（gitignore 习惯）或带相对路径时
+	// 与 WalkDir 的目录名比较永远不相等 → 静默收进那批假会话。这里直接拒掉并归一化尾斜杠。
+	if len(s.Exclude) > 0 {
+		clean := make([]string, 0, len(s.Exclude))
+		for _, e := range s.Exclude {
+			e = strings.TrimSuffix(strings.TrimSpace(e), "/")
+			if e == "" {
+				return errors.New("exclude 里有空条目")
+			}
+			if strings.ContainsAny(e, `/\`) {
+				return fmt.Errorf("exclude 只能是目录名，不能带路径分隔符（拿到 %q）", e)
+			}
+			clean = append(clean, e)
+		}
+		s.Exclude = clean
+	}
 	if s.Session.FilenameID != "" {
 		re, err := regexp.Compile(s.Session.FilenameID)
 		if err != nil {

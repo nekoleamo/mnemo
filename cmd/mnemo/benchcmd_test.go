@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nekoleamo/mnemo/internal/store"
 )
@@ -160,6 +161,8 @@ func TestLabelIssueCount(t *testing.T) {
 // 为什么守这条：单真值集上 R@8 恒等于 hit@8，掺进平均只会稀释信号 —— 所以它的分母
 // 只算多真值条目（单真值集必须是 "-"）。这条测试同时钉住"两个指标共用同一份真值"。
 func TestBenchEvalMultiTruth(t *testing.T) {
+	// 同 TestBenchEvalSavesProvenance：评测落库与本机 preflight 环境无关，先关掉闸门
+	t.Setenv("MNEMO_PREFLIGHT", "0")
 	dbPath, _ := fixtureDB(t)
 	dir := t.TempDir()
 	set := filepath.Join(dir, "multi.jsonl")
@@ -313,6 +316,9 @@ func TestGenMultiNeedles(t *testing.T) {
 // 2026-12-06 复核的前提就是这个：成绩不可归因时，"库里的数是旧版本跑的"只能靠人记，
 // 而文档、库内、真机三套数就是这么分叉的。
 func TestBenchEvalSavesProvenance(t *testing.T) {
+	// preflight 会读真实环境（本机 shell 常驻 MNEMO_RERANK_URL 时 probe 失败会硬拦）：
+	// 评测落库的用例与前置校验无关，直接关掉闸门（2026-12-08 审查 low）。
+	t.Setenv("MNEMO_PREFLIGHT", "0")
 	dbPath, _ := fixtureDB(t)
 	dir := t.TempDir()
 	set := filepath.Join(dir, "prov.jsonl")
@@ -445,12 +451,12 @@ func TestBenchBaselineWriteDocRefuses(t *testing.T) {
 	}
 	if err := db.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", []store.BenchResult{
 		{Kind: "合计", N: 688, Hit1: 628, Hit3: 638, Hit8: 640},
-	}, 700, store.BenchProvenance{Version: version}); err != nil {
+	}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SaveBenchResults("bench/golden/notes-20.jsonl", "base", "", []store.BenchResult{
 		{Kind: "合计", N: 20, Hit1: 7, Hit3: 10, Hit8: 10},
-	}, 700, store.BenchProvenance{Version: version}); err != nil {
+	}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
 		t.Fatal(err)
 	}
 	dbPath := db.Path()
@@ -511,7 +517,7 @@ func TestBaselineRowsKeepsModesApart(t *testing.T) {
 		{Set: "bench/golden/multi-pages.jsonl", Tier: "pro", Kind: "合计", Mode: "", Version: "v9", N: 14, Hit1: 7},
 		{Set: "bench/golden/multi-pages.jsonl", Tier: "pro", Kind: "合计", Mode: "orient", Version: "v9", N: 20, Hit1: 3},
 	}
-	rows := baselineRows(all, "v9", "")
+	rows := baselineRows(all, "v9", "", "")
 	if len(rows) != 1 {
 		t.Fatalf("应只有一套集：%+v", rows)
 	}
@@ -521,5 +527,96 @@ func TestBaselineRowsKeepsModesApart(t *testing.T) {
 	}
 	if len(m.others) != 1 || m.others[0].Mode != "orient" {
 		t.Fatalf("orient 的行应进 others 备查：%+v", m.others)
+	}
+}
+
+// TestBenchBaselinePromoteKeepsCreatedAt promote 只搬行、不改时间戳，且拒绝同库搬运。
+//
+// 2026-12-08 审查 medium：以前 SaveBenchResults 一律用 now 作 created_at，上周的快照
+// 被搬进活库后就"刚跑过"，evalDue / doctor 的过期判定因此永远不触发；`--promote` 传同一个库
+// 也没有 sameFile 校验，等于纯刷时间戳。
+func TestBenchBaselinePromoteKeepsCreatedAt(t *testing.T) {
+	dir := t.TempDir()
+	snapPath := filepath.Join(dir, "snap.db")
+	snap, err := store.Open(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	when := time.Now().Add(-72 * time.Hour).UnixMilli()
+	if err := snap.SaveBenchResults("bench/golden/needles-950.jsonl", "base", "", []store.BenchResult{
+		{Kind: "合计", N: 688, Hit1: 600, Hit3: 630, Hit8: 640, CreatedAt: when},
+	}, 700, store.BenchProvenance{Version: version, Commit: commit, Snapshot: snapPath}); err != nil {
+		t.Fatal(err)
+	}
+	snap.Close()
+
+	livePath := filepath.Join(dir, "live.db")
+	live, err := store.Open(livePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.Close()
+
+	if out, err := runCLI(t, "bench", "baseline", "--db", livePath, "--promote", snapPath); err != nil {
+		t.Fatalf("promote: %v\n%s", err, out)
+	}
+	rdb, err := store.OpenRead(livePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rdb.Close()
+	rows, err := rdb.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("活库应有 1 行：%+v", rows)
+	}
+	if rows[0].CreatedAt != when {
+		t.Fatalf("promote 应保留原 created_at（%d），拿到 %d", when, rows[0].CreatedAt)
+	}
+
+	// 源与目标是同一个库：拒跑（否则只是把行重写一遍）
+	if out, err := runCLI(t, "bench", "baseline", "--db", livePath, "--promote", livePath); err == nil {
+		t.Fatalf("同库 promote 应报错，实际成功：\n%s", out)
+	}
+}
+
+// TestBaselineDocBlockRerank 文档表头部必须写重排口径；口径不一致/降级过就要明说不可比。
+//
+// 纪律③（docs/实测与基线.md §0）：重排是纯重排器，只动 @1 不动 @8 —— 不知道它开没开，
+// "hit@1 掉了"就无法归因（2026-12-08 审查第 9 条）。
+func TestBaselineDocBlockRerank(t *testing.T) {
+	rows := []baselineMatrix{{
+		set: "/tmp/needles-950.jsonl", n: 688,
+		base: &store.BenchResult{Kind: "合计", N: 688, Hit1: 1, Hit3: 2, Hit8: 3, Rerank: "off"},
+		pro:  &store.BenchResult{Kind: "合计", N: 688, Hit1: 2, Hit3: 3, Hit8: 4, Rerank: "on-local", RerankDegraded: 3},
+	}}
+	got := baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
+	if !strings.Contains(got, "重排不一致") {
+		t.Fatalf("两档重排口径不同必须标出来：\n%s", got)
+	}
+	if !strings.Contains(got, "降级 3 次") || !strings.Contains(got, "不可归因") {
+		t.Fatalf("降级过要标不可归因：\n%s", got)
+	}
+
+	// 同一口径、无降级：只写口径名
+	rows[0].pro.Rerank = "off"
+	rows[0].pro.RerankDegraded = 0
+	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
+	if !strings.Contains(got, "重排 off") || strings.Contains(got, "降级") {
+		t.Fatalf("同口径时只写名字、不写降级：\n%s", got)
+	}
+
+	// 旧行（v23 之前）：部分行没记录就要说“部分”，全部没记录才写未记录
+	rows[0].base.Rerank = ""
+	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
+	if !strings.Contains(got, "部分行未记录") {
+		t.Fatalf("部分行没重排记录时要标出来：\n%s", got)
+	}
+	rows[0].pro.Rerank = ""
+	got = baselineDocBlock(rows, "2026-12-08 15:00", "v9", "abc")
+	if !strings.Contains(got, "重排未记录") {
+		t.Fatalf("没有重排记录时要明说：\n%s", got)
 	}
 }

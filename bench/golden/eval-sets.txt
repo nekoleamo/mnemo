@@ -17,6 +17,8 @@ en-holdout
 multi-pages
 
 # wf-multihop：真值跨 parent/child 会话（一次 wf.dev-review 的父会话 + 各路审查子会话）。
-# 2026-12-07 重钉：0/3/5 · R@8 0.43（家族通道默认开，MNEMO_FAMILY_EXPAND=0 可完全回滚）。
+# 现值以 docs/实测与基线.md 为唯一出处：2026-12-08 整库重钉是 0/0/4 · R@8 0.28
+# （家族通道默认开，MNEMO_FAMILY_SKIP_SOURCES=pi 挡掉 pi 派活子会话；MNEMO_FAMILY_EXPAND=0 可完全回滚）。
+# 已作废读数：2026-12-07 的 0/3/5 · R@8 0.43 在后续重钉里不可复现，不要再当现状引用。
 # 历史：接入家族通道之前是 0/0/0 —— 当时检索不沿父子边扩，那个 0 就是缺口的度量。
 wf-multihop

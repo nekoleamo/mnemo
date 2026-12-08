@@ -45,7 +45,11 @@ import (
 //
 // v17（2026-12-01）：bench_results 加 project —— 记下这次评测用的是哪个 project 口径
 // （线上 CLI/MCP/inject 用 cwd 的目录名，旧 bench 用空串；实测 notes-20 hit@1 差 2 条）。
-const SchemaVersion = 22
+//
+// v23（2026-12-08）：bench_results 加 rerank_state / rerank_degraded —— 重排是纯重排器
+// （只动 @1 不动 @8），它的在/不在与“整批降级几次”以前从来不落库，
+// 外部基准那几次归因只能靠猜（纪律③）。
+const SchemaVersion = 23
 
 // schemaSQL 建库脚本（唯一完整基线；空库直接应用它，存量库靠 ensureColumns 对齐）。
 //
@@ -255,6 +259,9 @@ func columnSteps() []columnStep {
 		// v22 —— 父会话：wf 子会话的 transcript 在 ~/.pi/agent/local/wf/sessions/**，
 		// 它们的 cwd 常是 worktree/临时目录，不建父子边就既归不了项目、也沿不了链。
 		{"sessions", "parent_id", `ALTER TABLE sessions ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''`},
+		// v23 —— 重排口径（纪律③）：off/on-local/on-remote + 本次降级次数。
+		{"bench_results", "rerank_state", `ALTER TABLE bench_results ADD COLUMN rerank_state TEXT NOT NULL DEFAULT ''`},
+		{"bench_results", "rerank_degraded", `ALTER TABLE bench_results ADD COLUMN rerank_degraded INTEGER NOT NULL DEFAULT 0`},
 	}
 }
 

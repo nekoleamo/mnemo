@@ -327,7 +327,9 @@ func parentIDOf(root map[string]any, spec Spec) string {
 	if !strings.ContainsAny(v, "/\\") {
 		return v
 	}
-	base := filepath.Base(v)
+	// 先去掉后缀再匹配：pi.yaml 的 filename_id 以 `$` 锚定，带 `.jsonl` 的 basename
+	// 永远比不上，主匹配路径会静默失效、一律落到下面的 uuidAnywhere 启发式。
+	base := strings.TrimSuffix(filepath.Base(v), spec.Suffix)
 	if spec.Session.FilenameID != "" {
 		if m := spec.filenameRe().FindStringSubmatch(base); m != nil {
 			return m[1]

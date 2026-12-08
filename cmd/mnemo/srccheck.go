@@ -65,6 +65,10 @@ func srcCheckCmd(dbPath *string) *cobra.Command {
 				if c.side > 0 {
 					fmt.Fprintf(out, "          （另有 %d 个子代理转录 agent-*.jsonl，内容只有 scaffold，不计入）\n", c.side)
 				}
+				if len(sp.Exclude) > 0 {
+					// 打印实际生效的名单：yaml 里写错（尾斜杠/带路径）以前会静默失效
+					fmt.Fprintf(out, "          exclude：%s（整枝跳过）\n", strings.Join(sp.Exclude, " · "))
+				}
 			}
 			fmt.Fprintln(out, "\n（文件 = 默认根下的 *"+suffixOrAny(specs)+" 个数，最多数 500 个就停；结论为“没有这个目录”= 你不用那个 harness，忽略即可）")
 			return nil

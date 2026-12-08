@@ -738,10 +738,7 @@ func benchEvalCmd() *cobra.Command {
 				prov := benchProvenance(dbPath)
 				// set_path 统一成绝对路径：历史记录就是这么存的（早期一直是绝对路径），
 				// 混着存会让同一套集在 doctor / 趋势页里变成两行（同名、互为“旧成绩”）。
-				absSet := setPath
-				if p, aerr := filepath.Abs(setPath); aerr == nil {
-					absSet = p
-				}
+				absSet := absSetPath(setPath)
 				if err := db.SaveBenchResults(absSet, effectiveTierOf(db), mode, rowsToSave, sessionsAt,
 					prov); err != nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "落库失败（不影响本次结果）：%v\n", err)
@@ -788,6 +785,7 @@ func benchEvalCmd() *cobra.Command {
 							Version:  version,
 							Commit:   commit,
 							Snapshot: prov.Snapshot,
+							Rerank:   prov.Rerank, RerankDegraded: prov.RerankDegraded,
 						}
 						if err := store.AppendBenchTrend(dataRoot(), tr); err != nil {
 							fmt.Fprintf(cmd.ErrOrStderr(), "趋势历史没写进去（不影响本次结果）：%v\n", err)
@@ -918,7 +916,12 @@ func benchScheduleCmd() *cobra.Command {
 				var files []string
 				for _, r := range registered {
 					if isDir(r) {
-						fs, _ := sweepSets(r)
+						fs, serr := sweepSets(r)
+						if serr != nil {
+							// 目录不可读/清单坏了不能打印成「展开 0 套」——那看起来一切正常。
+							fmt.Fprintf(out, "  %s（目录，展开失败：%v）\n", r, serr)
+							continue
+						}
 						fmt.Fprintf(out, "  %s（目录，展开 %d 套）\n", r, len(fs))
 						files = append(files, fs...)
 					} else {
@@ -1042,6 +1045,9 @@ func benchSweepCmd() *cobra.Command {
 				}
 			}
 			if len(files) == 0 {
+				if filesCSV != "" {
+					return fmt.Errorf("--files 解析出 0 套集（原文 %q）", filesCSV)
+				}
 				return fmt.Errorf("%s 里没有 *.jsonl", abs)
 			}
 			// 前置校验（不拿并发锁：sweep 是串行跑子 eval，锁会让每个子评测把自己锁在门外）
@@ -1199,13 +1205,16 @@ func containsStr(xs []string, want string) bool {
 	return false
 }
 
-// benchProvenance 这次评测"谁跑的、跑在哪"（v20 的四列）。
+// benchProvenance 这次评测"谁跑的、跑在哪、重排开没开"（v20 四列 + v23 重排口径）。
 //
 // 版本取构建 stamp（`scripts/ldflags.sh` 注入的 -X main.version），commit 同源；
 // bin_path 取**当前进程**而不是安装位：要记的是"实际跑这次评测的那个二进制"。
 // 库路径记绝对路径（活库也照记）—— 它回答"跑在哪"，读的人再去和快照名片对照。
 func benchProvenance(dbPath string) store.BenchProvenance {
-	p := store.BenchProvenance{Version: version, Commit: commit}
+	p := store.BenchProvenance{
+		Version: version, Commit: commit,
+		Rerank: rerankStateOf(), RerankDegraded: int(retrieve.RerankDegraded()),
+	}
 	if p.Version == "" {
 		p.Version = "unknown"
 	}
@@ -1216,6 +1225,31 @@ func benchProvenance(dbPath string) store.BenchProvenance {
 		p.Snapshot = abs
 	} else {
 		p.Snapshot = dbPath
+	}
+	return p
+}
+
+// rerankStateOf 本次评测的重排口径：off / on-local / on-remote。
+//
+// 为什么不写进 mode：mode 是"评测模式"（orient 等），重排是通道开关，两回事；
+// 而"开了但整批降级"必须与"本来就是关的"分开（纪律③）。
+func rerankStateOf() string {
+	url := strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL"))
+	if url == "" {
+		return "off"
+	}
+	if retrieve.RerankIsLocal(url) {
+		return "on-local"
+	}
+	return "on-remote"
+}
+
+// absSetPath 把评测集路径统一成绝对路径（`bench eval` / `bench doc` 落库共用）。
+//
+// 同集混存相对与绝对路径，在 doctor 与趋势页里就是两行（同名、互为“旧成绩”）。
+func absSetPath(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		return a
 	}
 	return p
 }
@@ -1237,7 +1271,9 @@ func benchBaselineCmd() *cobra.Command {
 没有版本标记的旧行（v0.5.x 之前跑的）只列出来并标「不可归因」，不参与比较 ——
 它们的分数可能来自另一个二进制、另一份语料，混进来只会让"提升"变成幻觉。
 
-只读：活库也能看，但它不是一次评测（不会改写任何行）。`,
+只读默认：列/--json/--md 不改写任何行（活库也能看，但它不是一次评测）；
+--promote 会往目标库 DELETE+INSERT 成绩行，--write-doc 会重写文档标记区 ——
+这两条不是只读操作，别当安全命令随手跑在任何库上。`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			db, err := store.Open(dbPath)
 			if err != nil {
@@ -1279,7 +1315,7 @@ func benchBaselineCmd() *cobra.Command {
 			}
 			// --md / --write-doc：文档里那段表（只认同版本行 —— 不能把别的二进制的数写进"唯一出处"）
 			if asMD || writeDoc != "" {
-				rows := baselineRows(all, version, setPath)
+				rows, usedVer := baselineRowsFor(all, version, commit, setPath)
 				if setPath == "" {
 					// 只写"还算数"的集：queries / queries-v2 已停用（2 字题面、真值不唯一），
 					// 放进"数字口径的唯一出处"只会让人拿它们的分母算比例。
@@ -1292,10 +1328,10 @@ func benchBaselineCmd() *cobra.Command {
 						return fmt.Errorf("--write-doc 不接受 --set：文档表是全部在册评测集的口径，单集写进去会把其它几套从表里抹掉（只看单集用 --md --set）")
 					}
 					if len(rows) == 0 {
-						return fmt.Errorf("库里没有本版本（%s）的成绩行，拒绝覆盖文档表：先 `mnemo bench eval --save`（同版本二进制 + 快照），或改用 --md 只看不写", version)
+						return fmt.Errorf("库里没有版本 %s@%s 的成绩行，拒绝覆盖文档表：先 `mnemo bench eval --save`（同版本二进制 + 快照），或改用 --md 只看不写", version, commit)
 					}
 				}
-				block := baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"))
+				block := baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"), usedVer, commit)
 				if writeDoc == "" {
 					fmt.Fprintln(cmd.OutOrStdout(), block)
 					return nil
@@ -1303,7 +1339,7 @@ func benchBaselineCmd() *cobra.Command {
 				if err := writeBaselineDoc(writeDoc, block); err != nil {
 					return err
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "已写入 %s 的标记区（版本 %s）\n", writeDoc, version)
+				fmt.Fprintf(cmd.OutOrStdout(), "已写入 %s 的标记区（版本 %s）\n", writeDoc, usedVer)
 				return nil
 			}
 			if len(order) == 0 {
@@ -1321,8 +1357,8 @@ func benchBaselineCmd() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "地板口径：kind=合计 · mnemo_version == %s · 最新一条\n\n", version)
-			fmt.Fprintln(w, "| 集 | 档位 | 版本 | n | hit@1/3/8 | MRR | 快照 | 跑于 |")
-			fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|")
+			fmt.Fprintln(w, "| 集 | 档位 | 版本 | n | hit@1/3/8 | MRR | 重排 | 快照 | 跑于 |")
+			fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|")
 			var unattributed int
 			for _, k := range order {
 				r := best[k]
@@ -1335,17 +1371,19 @@ func benchBaselineCmd() *cobra.Command {
 				}
 				snap := "活库"
 				if r.Snapshot != "" {
-					snap = filepath.Base(r.Snapshot)
+					// 非空路径不等于快照：活库也会被 benchProvenance 记下绝对路径。
 					if m, ok := readSnapshotMarker(r.Snapshot); ok {
-						snap = fmt.Sprintf("%s（%s 冻结）", snap, time.UnixMilli(m.At).Format("01-02 15:04"))
+						snap = fmt.Sprintf("%s（%s 冻结）", filepath.Base(r.Snapshot), time.UnixMilli(m.At).Format("01-02 15:04"))
+					} else {
+						snap = filepath.Base(r.Snapshot) + "（活库/未冻结）"
 					}
 				}
 				mrr := "—"
 				if r.MRR > 0 {
 					mrr = fmt.Sprintf("%.2f", r.MRR)
 				}
-				fmt.Fprintf(w, "| %s | %s | %s | %d | %d/%d/%d | %s | %s | %s |\n",
-					filepath.Base(r.Set), r.Tier, ver, r.N, r.Hit1, r.Hit3, r.Hit8, mrr, snap,
+				fmt.Fprintf(w, "| %s | %s | %s | %d | %d/%d/%d | %s | %s | %s | %s |\n",
+					filepath.Base(r.Set), r.Tier, ver, r.N, r.Hit1, r.Hit3, r.Hit8, mrr, rerankCell(&r), snap,
 					time.UnixMilli(r.CreatedAt).Format("01-02 15:04"))
 			}
 			if unattributed > 0 {
@@ -1382,15 +1420,18 @@ type baselineMatrix struct {
 	others []store.BenchResult
 }
 
-// baselineRows 取"本版本最新一条合计行"，按套集折叠成矩阵（顺序跟 set 名排序，文档 dif 才是人读得懂的）。
-func baselineRows(all []store.BenchResult, wantVersion, setFilter string) []baselineMatrix {
+// baselineRows 取"本版本（版本 + commit）最新一条合计行"，按套集折叠成矩阵（顺序跟 set 名排序，文档 dif 才是人读得懂的）。
+//
+// 身份带 commit：dev 构建的 version 恒为 0.0.1-dev，只按版本判会让不同 commit 的 dev
+// 构建互相冒充同版本地板（commit 记了却不参与判定，2026-12-08 审查 medium）。
+func baselineRows(all []store.BenchResult, wantVersion, wantCommit, setFilter string) []baselineMatrix {
 	// mode 也进去重 key（2026-12-07 审查 low）：`bench eval --mode orient --save` 与默认 mode
 	// 的分母可以不同（库内 multi-pages/pro 就有 n=20 与 n=14 两行），只按 (集,档位) 去重
 	// 会让它们互相顶掉。文档表只认默认 mode，其它 mode 进 others 备查。
 	type key struct{ set, tier, mode string }
 	best := map[key]store.BenchResult{}
 	for _, r := range all {
-		if r.Kind != "合计" || r.Version != wantVersion {
+		if r.Kind != "合计" || r.Version != wantVersion || r.Commit != wantCommit {
 			continue
 		}
 		if setFilter != "" && filepath.Base(r.Set) != filepath.Base(setFilter) && r.Set != setFilter {
@@ -1435,6 +1476,22 @@ func baselineRows(all []store.BenchResult, wantVersion, setFilter string) []base
 	return out
 }
 
+// baselineRowsFor 文档表用：开发构建（`v0.5.3-dirty`）没成绩时退化到去 `-dirty` 的版本核对。
+//
+// 与 checkBaselineDoc 同一口径 —— 否则 doctor 报「不一致 → 跑 --write-doc」，而 --write-doc
+// 只认严格版本，同一二进制下必失败（2026-12-08 审查 medium）。第二个返回值是实际用的版本。
+func baselineRowsFor(all []store.BenchResult, ver, cm, setFilter string) ([]baselineMatrix, string) {
+	if rows := baselineRows(all, ver, cm, setFilter); len(rows) > 0 {
+		return rows, ver
+	}
+	if base := strings.TrimSuffix(ver, "-dirty"); base != ver {
+		if rows := baselineRows(all, base, cm, setFilter); len(rows) > 0 {
+			return rows, base
+		}
+	}
+	return nil, ver
+}
+
 // baselineCell 一格成绩：`633 / 638 / 640`，多证据集再带上 R@8。
 func baselineCell(r *store.BenchResult) string {
 	if r == nil {
@@ -1447,31 +1504,90 @@ func baselineCell(r *store.BenchResult) string {
 	return s
 }
 
+// rerankCell 一格重排口径：空 = v23 之前的旧行（—）；降级>0 时附次数。
+func rerankCell(r *store.BenchResult) string {
+	if r == nil || r.Rerank == "" {
+		return "—"
+	}
+	if r.RerankDegraded > 0 {
+		return fmt.Sprintf("%s（降级 %d）", r.Rerank, r.RerankDegraded)
+	}
+	return r.Rerank
+}
+
 // baselineDocBlock 生成文档里那段 Markdown（含生成时间/版本/快照 —— 三者缺一个就不可归因）。
-func baselineDocBlock(rows []baselineMatrix, when string) string {
+func baselineDocBlock(rows []baselineMatrix, when, usedVersion, usedCommit string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "> 生成于 %s · 二进制 `mnemo %s` · schema v%d", when, version, store.SchemaVersion)
+	fmt.Fprintf(&b, "> 生成于 %s · 二进制 `mnemo %s`（commit `%s`）· schema v%d", when, usedVersion, usedCommit, store.SchemaVersion)
 	// 快照：所有行应当取自同一份；不一致就直说，别让读者以为是同一批。
-	snaps := map[string]bool{}
+	// 非空路径不等于快照：活库也会被 benchProvenance 记下绝对路径，必须看名片。
+	var frozen, liveSnaps []string
 	for _, m := range rows {
 		for _, r := range []*store.BenchResult{m.base, m.pro} {
-			if r != nil && r.Snapshot != "" {
-				snaps[filepath.Base(r.Snapshot)] = true
+			if r == nil || r.Snapshot == "" {
+				continue
+			}
+			name := filepath.Base(r.Snapshot)
+			if _, ok := readSnapshotMarker(r.Snapshot); ok {
+				if !slicesContains(frozen, name) {
+					frozen = append(frozen, name)
+				}
+			} else if !slicesContains(liveSnaps, name) {
+				liveSnaps = append(liveSnaps, name)
 			}
 		}
 	}
-	var names []string
-	for k := range snaps {
+	sort.Strings(frozen)
+	sort.Strings(liveSnaps)
+	switch {
+	case len(frozen) == 1:
+		fmt.Fprintf(&b, " · 快照 `%s`", frozen[0])
+	case len(frozen) > 1:
+		fmt.Fprintf(&b, " · 快照 %s（**不是同一份**，跨行比数要小心）", strings.Join(frozen, " / "))
+	case len(liveSnaps) == 0:
+		b.WriteString(" · 快照未记录（活库/旧行）")
+	}
+	if len(liveSnaps) > 0 {
+		fmt.Fprintf(&b, " · %s（**活库/未冻结，不可归因**）", strings.Join(liveSnaps, " / "))
+	}
+	// 重排口径（纪律③）：它是纯重排器，只动 @1 不动 @8。同批行口径不一致就不能跨行比；
+	// 降级次数>0 说明服务忙过，这组数不可归因（2026-12-01 实测 paraphrase 23→20 就是这么来的）。
+	states := map[string]bool{}
+	degraded := 0
+	missing := false
+	for _, m := range rows {
+		for _, r := range []*store.BenchResult{m.base, m.pro} {
+			if r == nil {
+				continue
+			}
+			if r.Rerank != "" {
+				states[r.Rerank] = true
+			} else {
+				missing = true
+			}
+			if r.RerankDegraded > degraded {
+				degraded = r.RerankDegraded
+			}
+		}
+	}
+	names := make([]string, 0, len(states))
+	for k := range states {
 		names = append(names, k)
 	}
 	sort.Strings(names)
 	switch {
 	case len(names) == 1:
-		fmt.Fprintf(&b, " · 快照 `%s`", names[0])
+		fmt.Fprintf(&b, " · 重排 %s", names[0])
+		if missing {
+			b.WriteString("（部分行未记录）")
+		}
 	case len(names) > 1:
-		fmt.Fprintf(&b, " · 快照 %s（**不是同一份**，跨行比数要小心）", strings.Join(names, " / "))
+		fmt.Fprintf(&b, " · 重排不一致（%s）**不可直接比**", strings.Join(names, " / "))
 	default:
-		b.WriteString(" · 快照未记录（活库/旧行）")
+		b.WriteString(" · 重排未记录（v23 之前的旧行）")
+	}
+	if degraded > 0 {
+		fmt.Fprintf(&b, "（降级 %d 次 → 这组数不可归因）", degraded)
 	}
 	b.WriteString("\n\n")
 	b.WriteString("| 集 | n | base hit@1 / @3 / @8 | pro hit@1 / @3 / @8 |\n")
@@ -1555,24 +1671,16 @@ func checkBaselineDoc(out io.Writer, warn func(string, ...any), ok func(string, 
 		return
 	}
 	// 与 --write-doc 同一口径：停用的集（queries / queries-v2）不进文档表，比对也不能要求它们在场。
-	rows := dropRetiredSets(baselineRows(all, version, ""))
-	// 开发构建（`v0.5.3-dirty`）跑 doctor 是常态：它和 `v0.5.3` 是同一批代码 + 本地未提交改动，
-	// 拿"没有本版本成绩"把体检搞红只会训练人忽略这条。退化到去掉 -dirty 的版本去核对，并把
-	// 这件事说出来（不是静默等价）。
-	used := version
+	// 开发构建（`v0.5.3-dirty`）跑 doctor 是常态：baselineRowsFor 与 --write-doc 共用同一处退化，
+	// 否则会给出"跑 --write-doc"这条在同一二进制下必被拒的修法（2026-12-08 审查 medium）。
+	rows, used := baselineRowsFor(all, version, commit, "")
+	rows = dropRetiredSets(rows)
 	if len(rows) == 0 {
-		base := strings.TrimSuffix(version, "-dirty")
-		if base != version {
-			rows = dropRetiredSets(baselineRows(all, base, ""))
-			used = base
-		}
-	}
-	if len(rows) == 0 {
-		fmt.Fprintf(out, "· 基线文档：库里没有本版本（%s）的成绩，%s 的表暂时无法核对 → mnemo bench eval --save\n", version, path)
+		fmt.Fprintf(out, "· 基线文档：库里没有本版本（%s@%s）的成绩，%s 的表暂时无法核对 → mnemo bench eval --save\n", version, commit, path)
 		return
 	}
 	got := baselineTableOnly(body[i+len(baselineDocBegin) : j])
-	want := baselineTableOnly(baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04")))
+	want := baselineTableOnly(baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"), used, commit))
 	if got == want {
 		note := ""
 		if used != version {
@@ -1619,6 +1727,12 @@ func clipLine(s string, n int) string {
 // 「不可归因」的 12-05 旧行，文档表也没法生成。promote 是两者之间唯一的桥，
 // 而且**只搬签字完整的行**（有版本、有快照路径）；活库自己不再跑评测。
 func promoteBaseline(live *store.DB, snapPath string) (int, error) {
+	// 源与目标同一个库：搬运只会把行重写一遍（以前还会把时间戳刷成 now），不是一次测量。
+	if sfi, err := os.Stat(snapPath); err == nil {
+		if lfi, err2 := os.Stat(live.Path()); err2 == nil && os.SameFile(sfi, lfi) {
+			return 0, fmt.Errorf("--promote 的源与目标指向同一个库（%s）：搬运不会带来新成绩，拒绝执行", snapPath)
+		}
+	}
 	snap, err := store.OpenRead(snapPath)
 	if err != nil {
 		return 0, err
@@ -1639,7 +1753,8 @@ func promoteBaseline(live *store.DB, snapPath string) (int, error) {
 			continue // 没签字的不搬：搬过去只是换一堆"不可归因"
 		}
 		g := group{r.Set, r.Tier, r.Mode, store.BenchProvenance{
-			Version: r.Version, Commit: r.Commit, BinPath: r.BinPath, Snapshot: r.Snapshot}}
+			Version: r.Version, Commit: r.Commit, BinPath: r.BinPath, Snapshot: r.Snapshot,
+			Rerank: r.Rerank, RerankDegraded: r.RerankDegraded}}
 		if _, ok := groups[g]; !ok {
 			order = append(order, g)
 		}
