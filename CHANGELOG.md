@@ -5,6 +5,18 @@
 
 ## 未发布
 
+**2026-12-09 分发渠道上线与发布门禁**
+
+- **Homebrew / Scoop 上线**：`brew install nekoleamo/mnemo/mnemo`、
+  `scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo` + `scoop install mnemo`；
+  清单由 `scripts/gen-packaging.sh` 从当次 release 渲染（版本与 sha256 都取自产物）。
+- **`SHA256SUMS` 覆盖两个安装脚本**：release 以前传 11 项资产、校验和只覆盖 6 项
+  （5 个 tar.gz + Windows zip），现在 `install.sh` / `install.ps1` 各有一行 ——
+  要执行的东西同样可校验。(`install.sh` 自己只 awk 挑本平台那一行，多出两行不影响安装。)
+- **发布前门禁补历史扫描**：`scripts/publish.sh` 改跑 `precheck-public.py --offline --history`，
+  H3 扫全历史的私有词 / 家目录形态 / 真会话 id。命中判 ⚠（洗不洗历史要人拍板），
+  扫描本身没跑成判 ❌（fail-closed；以前那是 fail-open，`|| exit 1` 拦不住）。
+
 **2026-12-08 整库重钉与家族通道来源过滤**
 
 - **地板整库重钉（同一份快照 + 重排开 + 同一批二进制）**：`multi-pages` 重造为 12 题

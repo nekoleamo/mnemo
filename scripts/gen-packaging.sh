@@ -66,7 +66,7 @@ echo "✓ 已渲染："
 ls -1 "$out"
 cat <<EOF
 
-发布（两个渠道都还没上线，这是上线时要做的动作）：
+发布（两个渠道**均已上线**，发版后只需更新清单）：
 
   Homebrew tap（现役：nekoleamo/homebrew-mnemo）
     # 仓库布局：Formula/mnemo.rb（渲染产物直接拷进去）

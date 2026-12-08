@@ -103,7 +103,9 @@ SESSION_ID = re.compile(r"\b01a[0-9a-f]{5}\b")
 SESSION_ID_ALLOW_PREFIX = "01a000"
 # 显式假值（`01abcdef` / `01adead0` 这类占位串，肉眼可辨）：单测夹具用它们，
 # 这样"夹具不被门禁打红"和"真 id 一定被打红"两件事同时成立。
-SESSION_ID_ALLOW_EXACT = {"01abcdef", "01adead0"}
+# `01adead1`/`01adead2` 也是同一族：它们是本脚本自检用过的取样值（现在改成拆开拼，
+# 但历史提交里还留着整串），当成显式假值才能让 H3 对旧 blob 不报假警。
+SESSION_ID_ALLOW_EXACT = {"01abcdef", "01adead0", "01adead1", "01adead2"}
 
 # 本脚本自己必然包含上面那些模式（规则得写出来），扫它只会自指。
 SELF_SKIP = {"scripts/precheck-public.py"}
@@ -428,7 +430,9 @@ def real_session_ids(text):
 
 
 def check_session_ids(files, rep):
-    files = [f for f in files if f not in SELF_SKIP]
+    # 不再整文件跳过 SELF_SKIP（2026-12-09 审查）：密钥那条已经改成「只放行具体占位串」，
+    # 会话 id 这条却整文件豁免 —— 真会话 id 被粘进门禁脚本即完全漏检。
+    # 自检需要的取样值要么是 SESSION_ID_ALLOW_EXACT 里的显式假值，要么在源码里拆开拼。
     hits = []
     for f in files:
         if not scannable(f):
@@ -650,18 +654,19 @@ def check_history(rep):
     # 第 3/3d/4 条只看**工作树**：旧版本的词表、注释、实测记录留在旧 blob 里，工作树改干净了
     # 门禁照样全绿，而仓库一公开那部分就等于已经公开（实测：旧 precheck-public.py 的 8 行
     # 内置词表 + 十来处注释里的本机词，全在 main 可达历史上）。
-    # 判 WARN 而不是 BAD：洗历史是不可逆动作（force push + 重打 tag），得由人来决定；
-    # 判 BAD 等于把发布永久卡死，人只好把 --history 这一步整个去掉，这条检查就白写了。
-    revs = subprocess.run(["git", "rev-list", "--all"], capture_output=True, text=True).stdout.split()
+    # 注：这里“命中历史”判 WARN（洗历史是不可逆动作，得由人拍板），
+    # 而“扫描没跑成”判 BAD（fail-closed，见下面 scan_failed 分支）—— 两者不是一回事。
+    rv = subprocess.run(["git", "rev-list", "--all"], capture_output=True, text=True)
+    revs = rv.stdout.split()
+    # rev-list 本身失败（GIT_DIR 坏了、仓库损坏）也要当“没扫成”：否则 revs 为空 → H3 报 0 命中。
+    scan_failed = rv.returncode != 0
     hist_hits = {}  # path → {版本}
 
-    def note(lines, skip_self=False):
+    def note(lines):
         for entry in lines:
             rev, _, path = entry.partition(":")  # `<rev>:<path>`（-l/-o 都是这个头部）
             if not path:
                 continue
-            if skip_self and path in SELF_SKIP:
-                continue  # 门禁脚本自检里必须写着会话 id 取样值（与第 4 条的口径一致）
             hist_hits.setdefault(path, set()).add(rev[:7])
 
     if revs:
@@ -673,34 +678,40 @@ def check_history(rep):
         if owner:
             # 两侧都要形态：`/Users/<owner>` 与相对形态 `Users/<owner>`（历史注释里就是这么写的）
             pats.append(r"Users[\\/]" + re.escape(owner))
-        word_scan_failed = False
         if pats:
             # -c core.quotePath=false：否则非 ASCII 路径会打成 \345\221\275… 读不出来
             r = subprocess.run(
                 ["git", "-c", "core.quotePath=false", "grep", "-l", "-I", "-i", "-E",
                  "|".join(pats), *revs],
                 capture_output=True, text=True)
-            # 扫描错误（正则不合法、git 太老）不能当“无命中”：报出来，别给绿灯
-            word_scan_failed = r.returncode not in (0, 1)  # 1 = 没有匹配
+            # rc 不在 (0,1) = 扫描没跑起来（正则不合法、git 太老、对象损坏），**不能当无命中**
+            scan_failed = scan_failed or r.returncode not in (0, 1)  # 1 = 没有匹配
             note(r.stdout.splitlines())
         # 会话 id 要**逐条**判白名单（-o 让每行带命中串），不能整文件放过。
         # 不用 SESSION_ID.pattern 直塞：它带 `\b`，而 BSD grep 的 ERE **不认** `\b`
         # （实测 macOS 上整条正则静默零命中）—— 边界改用 git grep 的 `-w`。
-        out = subprocess.run(
+        r = subprocess.run(
             ["git", "-c", "core.quotePath=false", "grep", "-w", "-o", "-I", "-E",
              "01a[0-9a-f]{5}", *revs],
-            capture_output=True, text=True).stdout.splitlines()
+            capture_output=True, text=True)
+        # 这一条同样要查 rc（2026-12-09 审查）：只读 stdout 的话，git 报错会安静地变成
+        # “真会话 id：0 命中”—— 与词表那条修掉的是同一个假绿。
+        scan_failed = scan_failed or r.returncode not in (0, 1)
         heads = []
-        for ln in out:
+        for ln in r.stdout.splitlines():
             head, _, match = ln.rpartition(":")
             if head and real_session_ids(match):
                 heads.append(head)
-        note(heads, skip_self=True)
-    else:
-        word_scan_failed = False
+        # 不再 skip_self（2026-12-09 审查）：门禁脚本自己也得过会话 id 这条。
+        note(heads)
     hist_hits = sorted(hist_hits.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-    if word_scan_failed:
-        rep.add("H3. 历史私有词/家目录/会话 id", WARN, "扫描没跑起来（git grep 报错）—— 这不是“无命中”")
+    if scan_failed:
+        # **判 BAD，不是 WARN**（2026-12-09 审查）：main 只在 worst()==BAD 时退 1，
+        # 判 WARN 等于 publish.sh 的 `|| exit 1` 拦不住，而 print_human 还会写“可以公开” ——
+        # 那是 fail-open。“命中历史”仍是 WARN（洗不洗历史要人拍板），但“没扫成”必须硬拦：
+        # 扫描没跑起来时我们连“有没有命中”都不知道。
+        rep.add("H3. 历史私有词/家目录/会话 id", BAD,
+                "扫描没跑起来（git grep 报错）—— 这不是“无命中”，修好 git/正则再发")
     else:
         rep.add("H3. 历史私有词/家目录/会话 id", WARN if hist_hits else OK,
                 ("命中（工作树干净 ≠ 历史干净，需 filter-repo 洗）："
@@ -746,8 +757,12 @@ def selftest():
         want(f"TRACKED_ALLOW 放过 {f}", not TRACKED_BAD_RX.search(f))
 
     # 3. 三类内容规则各自的“造脏 → 必报”
+    # 自检里**不能再出现**真形态的会话 id 字面量（2026-12-09 审查）：第 4 条与 H3 不再
+    # 整文件豁免本脚本，留一个真形态字面量就等于“真 id 粘进来也漏检”的那扇门还开着。
+    # 所以阳性用例的取样值在源码里拆开拼，白名单假值（SESSION_ID_ALLOW_EXACT）才写整串。
+    _sid = "01a" + "dead3"
     dirty = {
-        "会话 id": ("prefix 01adead1 and 01adead2",
+        "会话 id": ("prefix " + _sid,
                   lambda t: bool(SESSION_ID.search(t))),
         "私有路径": ("see " + HOME_DIR + "/x and Documents/Plan/22-a/b.md",
                   lambda t: any(rx.search(t) for _, rx in private_markers())),
@@ -778,7 +793,13 @@ def selftest():
     want("私有词 ERE 能组合多个词", private_word_ere(["aa", "bb"]) == "(aa|bb)")
     for name, (text, fn) in dirty.items():
         want(f"{name}：造脏能报", fn(text))
-    want("真会话 id 能取出来", real_session_ids("prefix 01adead1 and 01adead2") == {"01adead1", "01adead2"})
+    want("真会话 id 能取出来", real_session_ids("prefix " + _sid + " and 01abcdef") == {_sid})
+    want("白名单假值不被报（01abcdef / 01adead0 / 01a000 族）",
+         real_session_ids("01abcdef 01adead0 01a000ff") == set())
+    # 第 4 条不再整文件豁免本脚本（2026-12-09 审查）：那就得钉住"本脚本自身干净"——
+    # 谁再往这里粘一个真形态的 id，这条会立刻红。
+    want("本脚本自身不落真形态会话 id（第 4 条不再豁免它）",
+         real_session_ids(read_text(os.path.abspath(__file__))) == set())
 
     # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
     # 被顺手放宽，三个月后没人记得为什么。raw 徽章**必须放行**、裸 `Users/<owner>` **必须报**。
