@@ -28,17 +28,45 @@ func covRerankOK(query, norm string) bool {
 	// 必须看起来是「一句人话的问题」：带问号。实测这一条是分水岭 ——
 	// 外部集 LongMemEval 的问句 60/60 带问号，而本机英文评测集（en-80 / en-holdout，都是
 	// 关键词串）只有 16/60 与 2/60；不加这条闸门，覆盖重排会把它们的 hit@1 从 37/29 打到 27/17。
-	if !strings.Contains(query, "?") && envInt("MNEMO_COV_RERANK_QONLY", 1) == 1 {
+	// 短查询（2~3 词、纯 ASCII）=「标识符 / 配置项」的形状（`defaultModel settings`），
+	// **不要求问号**，也不受下面那条 4 词下限约束。
+	// 为什么（2026-12-08，multi-pages）：多证据集全部是 1~5 词的英文标识符查询、一个问号都没有，
+	// 于是覆盖重排从来不在它上面开火；放开后 hit@1 7→8、hit@3 10→12、MRR 0.65→0.72。
+	// 而 12~20 词的 en-80 / en-holdout 走的还是"带问号才重排"那条老路，一位不动（这一点必须
+	// 量：把它们也放进来会掉 18 条 @1）。
+	shortEN := envInt("MNEMO_COV_RERANK_SHORT_EN", 1) == 1 && isShortENQuery(norm)
+	if !strings.Contains(query, "?") && envInt("MNEMO_COV_RERANK_QONLY", 1) == 1 && !shortEN {
 		return false
 	}
 	if longCJKQuery(norm) || strings.ContainsAny(norm, "/\\_=()$[]{}<>|;") {
 		return false
 	}
 	words := strings.Fields(norm)
-	if len(words) < envInt("MNEMO_COV_RERANK_MIN_WORDS", 4) {
+	if len(words) < envInt("MNEMO_COV_RERANK_MIN_WORDS", 4) && !shortEN {
 		return false
 	}
 	return len(contentTerms(norm)) >= 2
+}
+
+// covRerankShortWords 短查询的词数上限（2~3 词）：再多就是"一句话"，该走问号那条闸。
+const covRerankShortWords = 3
+
+// isShortENQuery 只用来给覆盖重排开一道口子，不参与打分：短、纯 ASCII（可带数字与 . - '）。
+func isShortENQuery(norm string) bool {
+	words := strings.Fields(norm)
+	if len(words) < 2 || len(words) > covRerankShortWords {
+		return false
+	}
+	for _, r := range norm {
+		switch {
+		case r == ' ' || r == '-' || r == '.' || r == '\'':
+		case r >= '0' && r <= '9':
+		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // sessionCoverage 一批会话各自的「实词覆盖比例」（会话里出现过的查询实词 / 实词总数）。

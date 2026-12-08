@@ -92,6 +92,7 @@ var weights = []WeightSpec{
 	{"MNEMO_OR_COVER_GATE", "融合", "1", "英文兜底的会话级实词覆盖闸门（精度：hit@1 2→21/60；关掉只作消融。它治不了弃答）", "int"},
 	{"MNEMO_OR_COVER_MIN", "融合", "0.4", "覆盖闸门要求的实词比例（0.4：LME hit@1 27/hit@8 45；0.5 同 hit@1 但 @8 少 2；0.3 起名次明显变差）", "float"},
 	{"MNEMO_COV_RERANK_WEAK_ONLY", "融合", "0", "名次重排是否只在第一名是 weak（仅兜底轮支撑）时生效。**2026-12-05 默认改 0**：配合 `TOP1_MAX_COV=0.65`（默认）与事件级覆盖后不再需要它判 inexactness；单关这一项（不配合准入闸）会伤 en-80 hit@1 43→38", "int"},
+	{"MNEMO_COV_RERANK_SHORT_EN", "融合", "1", "短英文查询（2~3 词、纯 ASCII，如 `defaultModel settings`）不要求问号也进覆盖重排。2026-12-08 实测：multi-pages hit@1 7→8、hit@3 10→12、MRR 0.65→0.72；12~20 词的 en-80/en-holdout 一位不动（它们走问号那条闸），needles 628/638/640→628/640/640", "int"},
 	{"MNEMO_COV_RERANK_QONLY", "融合", "1", "名次重排只对带问号的查询生效（本机英文关键词集不带问号，不加这刀会掉 10 条 @1）", "int"},
 	{"MNEMO_COV_RERANK", "融合", "1", "名次层重排：头部按会话级实词覆盖重排（只动名次；英文 ≥4 词才启用）", "int"},
 	{"MNEMO_COV_RERANK_MIN_WORDS", "融合", "4", "名次重排要求的最少词数", "int"},
