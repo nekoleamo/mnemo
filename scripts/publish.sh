@@ -116,6 +116,7 @@ cat <<'NOTE'
 
 ⚠ 发布后必须重钉（新 tag / 新构建 = 地板身份已变，旧成绩全部失配）：
   mnemo bench auto --db <活库> --all --tiers base,pro   # 在册集 × 两档，同一份快照；完了搬回
+    （--all 读仓库里的 bench/golden/eval-sets.txt：要在源码树里跑，或加 --dir <评测集目录>）
   mnemo bench baseline --write-doc docs/实测与基线.md
 否则 doctor 报「本版本没有成绩、表暂时无法核对」，--md 是空表、--write-doc 拒写。
 （纪律见 docs/实测与基线.md 顶部第 4 条。）

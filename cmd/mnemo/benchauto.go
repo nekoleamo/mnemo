@@ -37,7 +37,8 @@ func benchAutoCmd() *cobra.Command {
   mnemo bench auto --db ./mnemo.db --files a.jsonl,b.jsonl          # 跟当前档位（MNEMO_TIER / 库 meta）
   mnemo bench auto --db ./mnemo.db --all --tiers base,pro           # 在册集全跑（读 bench/golden/eval-sets.txt）
 
---all：按 <dir>/eval-sets.txt 的**在册集**跑（默认 dir=bench/golden，已停用的集不会混进来）。
+--all：按 <dir>/eval-sets.txt 的**在册集**跑（已停用的集不会混进来）。不给 --dir 时依次试
+   cwd/bench/golden、cwd 的上级目录、库同目录 —— 脱离进程（maintain/cron/UI）的 cwd 不保证是仓库根。
    钉地板一律用它 —— 手抄 --files 漏一套，文档表就会少一行且命令照样成功。
 
 --tiers：**钉地板必须两档一起**（base / pro 的分数线不同，只跑一档会让文档表少掉半列，
@@ -48,18 +49,11 @@ func benchAutoCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var files []string
 			if allSets {
-				dir := strings.TrimSpace(allDir)
-				if dir == "" {
-					dir = filepath.Join("bench", "golden")
+				abs, tried := resolveEvalSetsDir(strings.TrimSpace(allDir), dbPath)
+				if abs == "" {
+					return fmt.Errorf("找不到评测集清单 eval-sets.txt（试过：%s）：用 `--dir <评测集目录>` 指一下，或用 --files 逐个给", strings.Join(tried, "、"))
 				}
-				abs, aerr := filepath.Abs(dir)
-				if aerr != nil {
-					return aerr
-				}
-				manifest, known := evalManifestSets(abs)
-				if !known {
-					return fmt.Errorf("%s 里没有 eval-sets.txt：--all 只跑在册集（不想维护清单就用 --files 逐个给）", abs)
-				}
+				manifest, _ := evalManifestSets(abs)
 				names := make([]string, 0, len(manifest))
 				for n := range manifest {
 					names = append(names, n)
@@ -151,7 +145,7 @@ func benchAutoCmd() *cobra.Command {
 	f.StringVar(&filesCSV, "files", "", "逗号分隔的评测集（maintain 传过期的那几套）")
 	f.StringVar(&setPath, "set", "", "单套评测集（界面「跑一次」用）")
 	f.BoolVar(&allSets, "all", false, "跑 <dir>/eval-sets.txt 里的全部在册集（钉地板用它，别手抄 --files）")
-	f.StringVar(&allDir, "dir", "bench/golden", "--all 使用的评测集目录（含 eval-sets.txt）")
+	f.StringVar(&allDir, "dir", "", "--all 使用的评测集目录（含 eval-sets.txt；默认从 cwd/上级/库同目录里找）")
 	f.StringVar(&tiersCSV, "tiers", "", "逗号分隔的档位（base,pro）：钉地板必须两档一起；不给则跟当前口径")
 	f.BoolVar(&quiet, "quiet", false, "只保留每集合计行 + ⚠/跳过/口径类警告，其余明细丢掉（非 quiet 原样输出）")
 	return c
@@ -191,6 +185,54 @@ func autoBenchReport(buf string, quiet bool) string {
 		return ""
 	}
 	return strings.Join(keep, "\n") + "\n"
+}
+
+// resolveEvalSetsDir 找 `--all` 的评测集目录。
+//
+// 优先显式 --dir；否则依次试 cwd/bench/golden、从 cwd 逐级向上、库同目录 ——
+// maintain / cron / UI 的脱离进程 cwd 不保证是仓库根（2026-12-08 审查：在 /tmp 跑
+// `bench auto --all` 直接失败，而提示里连 --dir 都没提）。返回空串时带上试过的路径。
+func resolveEvalSetsDir(explicit, dbPath string) (string, []string) {
+	var tried []string
+	try := func(p string) (string, bool) {
+		if p == "" {
+			return "", false
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", false
+		}
+		tried = append(tried, abs)
+		if _, err := os.Stat(filepath.Join(abs, "eval-sets.txt")); err == nil {
+			return abs, true
+		}
+		return "", false
+	}
+	if explicit != "" {
+		if d, ok := try(explicit); ok {
+			return d, tried
+		}
+		return "", tried
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		dir := cwd
+		for i := 0; i < 8; i++ { // 最多爬 8 级（/a/b/c 这种层级足够）
+			if d, ok := try(filepath.Join(dir, "bench", "golden")); ok {
+				return d, tried
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
+		if d, ok := try(filepath.Join(dir, "bench", "golden")); ok {
+			return d, tried
+		}
+	}
+	return "", tried
 }
 
 // parseBenchTiers 解析 --tiers：空 = 沿当前口径（返回 [""]），否则只接受 base / pro。

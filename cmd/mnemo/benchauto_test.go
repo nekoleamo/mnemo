@@ -90,3 +90,49 @@ func TestAutoBenchReportKeepsWarnings(t *testing.T) {
 		t.Fatal("非 quiet 应原样输出")
 	}
 }
+
+// TestResolveEvalSetsDir --all 的清单目录不能只看 cwd（脱离进程的 cwd 不保证是仓库根）。
+//
+// 2026-12-08 审查：在 /tmp 跑 `bench auto --all` 直接失败，提示里连 --dir 都没提。
+// 现在依次试 cwd/bench/golden、从 cwd 逐级向上、库同目录。
+func TestResolveEvalSetsDir(t *testing.T) {
+	// ① 从子目录向上找到仓库根
+	repo := t.TempDir()
+	gd := filepath.Join(repo, "bench", "golden")
+	if err := os.MkdirAll(gd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gd, "eval-sets.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(repo, "sub", "deeper")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sub)
+	if got, _ := resolveEvalSetsDir("", ""); got != gd {
+		t.Fatalf("应从子目录向上找到 %s，拿到 %q", gd, got)
+	}
+
+	// ② 库同目录兜底（cwd 在别处）
+	other := t.TempDir()
+	ogd := filepath.Join(other, "bench", "golden")
+	if err := os.MkdirAll(ogd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ogd, "eval-sets.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	empty := t.TempDir()
+	t.Chdir(empty)
+	if got, _ := resolveEvalSetsDir("", filepath.Join(other, "mnemo.db")); got != ogd {
+		t.Fatalf("应回退到库同目录 %s，拿到 %q", ogd, got)
+	}
+
+	// ③ 显式 --dir 不存在：空串 + 试过的路径（错误文案要能告诉人 --dir）
+	missing := filepath.Join(t.TempDir(), "nope")
+	got, tried := resolveEvalSetsDir(missing, "")
+	if got != "" || len(tried) == 0 {
+		t.Fatalf("显式目录缺清单应返回空串并带试过路径：got=%q tried=%v", got, tried)
+	}
+}
