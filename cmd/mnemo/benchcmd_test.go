@@ -1102,3 +1102,103 @@ func TestBenchAutoDry(t *testing.T) {
 		t.Fatalf("dry 不该落库：%+v", rows)
 	}
 }
+
+// TestBaselineDocBlockLiveDBSnapshot 活库不能被当成快照写进文档（2026-12-08 审查 medium）。
+//
+// 非空 Snapshot ≠ 快照：benchProvenance 对活库也记绝对路径。以前只看"非空"就写
+// 「· 快照 `live.db`」，等于在"数字口径的唯一出处 + 纪律①只在快照上量"那一页
+// 把活库数标成快照。判定必须走 readSnapshotMarker（同 --md 表格那一列）。
+func TestBaselineDocBlockLiveDBSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	live := filepath.Join(dir, "live.db")
+	if err := os.WriteFile(live, []byte("not a db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(dir, "bench-auto-20261209-031217-34549.db")
+	if err := os.WriteFile(snap, []byte("not a db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSnapshotMarker(snap, live, store.SchemaVersion); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := []baselineMatrix{{
+		set: "/tmp/needles-950.jsonl", n: 688,
+		base: &store.BenchResult{Kind: "合计", N: 688, Hit1: 628, Hit3: 638, Hit8: 640, Rerank: "off", Snapshot: live},
+		pro:  &store.BenchResult{Kind: "合计", N: 688, Hit1: 632, Hit3: 641, Hit8: 643, Rerank: "on-local", Snapshot: live},
+	}}
+	got := baselineDocBlock(rows, "2026-12-09 04:00", "v9", "abc", true)
+	if strings.Contains(got, "快照 `live.db`") {
+		t.Fatalf("活库被标成快照：\n%s", got)
+	}
+	if !strings.Contains(got, "活库/未冻结") {
+		t.Fatalf("无名片要明说活库/未冻结（不可归因）：\n%s", got)
+	}
+
+	// 有名片的快照：照常写「快照 `名字`」
+	for _, r := range []*store.BenchResult{rows[0].base, rows[0].pro} {
+		r.Snapshot = snap
+	}
+	got = baselineDocBlock(rows, "2026-12-09 04:00", "v9", "abc", true)
+	if !strings.Contains(got, "快照 `"+filepath.Base(snap)+"`") {
+		t.Fatalf("有名片的快照要写出名字：\n%s", got)
+	}
+}
+
+// TestBenchBaselineWriteDocDirtyVersion --write-doc 必须与 doctor 共用同一处 -dirty 退化
+// （2026-12-08 审查 medium）。
+//
+// 开发构建上 doctor 会退化到去 `-dirty` 的版本核对并提示「跑 --write-doc」；而这条命令
+// 以前只认严格版本，同一条提示原样执行必失败（"库里没有本版本的成绩行"）——
+// 用户拿不到出路，文档表也永远更新不了。
+func TestBenchBaselineWriteDocDirtyVersion(t *testing.T) {
+	oldV, oldC := version, commit
+	version, commit = "v9.9.9-dirty", "c0ffee"
+	defer func() { version, commit = oldV, oldC }()
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 文档表按 <dir>/eval-sets.txt 的在册集核对，自带一份两套集的清单
+	setDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(setDir, "eval-sets.txt"), []byte("needles-950\nnotes-20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 库里只有**去掉 -dirty** 的 v9.9.9 行（模拟"上周用发版二进制跑的成绩"）
+	for _, set := range []string{filepath.Join(setDir, "needles-950.jsonl"), filepath.Join(setDir, "notes-20.jsonl")} {
+		for tier, r := range map[string]store.BenchResult{
+			"base": {Kind: "合计", N: 688, Hit1: 628, Hit3: 638, Hit8: 640},
+			"pro":  {Kind: "合计", N: 688, Hit1: 632, Hit3: 641, Hit8: 643},
+		} {
+			if err := db.SaveBenchResults(set, tier, "", []store.BenchResult{r},
+				700, store.BenchProvenance{Version: "v9.9.9", Commit: "c0ffee"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dbPath := db.Path()
+	db.Close()
+
+	const begin = "<!-- mnemo:baseline:begin（由 mnemo bench baseline --write-doc 生成，别手改）-->"
+	const end = "<!-- mnemo:baseline:end -->"
+	doc := filepath.Join(t.TempDir(), "baseline.md")
+	if err := os.WriteFile(doc, []byte("# 基线\n\n"+begin+"\n\n> 旧表\n\n"+end+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCLI(t, "bench", "baseline", "--db", dbPath, "--write-doc", doc)
+	if err != nil {
+		t.Fatalf("dirty 版本应退化到去 -dirty 的 v9.9.9 写文档，实际报错：%v\n%s", err, out)
+	}
+	body, _ := os.ReadFile(doc)
+	if !strings.Contains(string(body), "mnemo v9.9.9`（commit `c0ffee`）") {
+		t.Fatalf("块首要写**实际用的**版本 v9.9.9：\n%s", body)
+	}
+	if strings.Contains(string(body), "v9.9.9-dirty") {
+		t.Fatalf("退化后不该再把 -dirty 写进块首（那是没成绩的身份）：\n%s", body)
+	}
+	if !strings.Contains(out, "版本 v9.9.9") {
+		t.Fatalf("命令输出要写明用的是哪个版本：%s", out)
+	}
+}
