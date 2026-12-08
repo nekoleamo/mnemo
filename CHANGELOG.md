@@ -30,6 +30,15 @@
   一遍再统一搬回；`--tiers` 重复档位自动去重。`bench auto --all` 按 `eval-sets.txt` 的
   **在册集**跑（手抄 `--files` 漏一套不再可能）；不给 `--dir` 时依次找 cwd/bench/golden、
   cwd 的上级目录、库同目录 —— maintain/cron/UI 的脱离进程 cwd 不保证是仓库根。
+- **`mnemo inject` 不带 `--hook` 时记成「手动跑」（entrance=cli）**：以前 `--hook` 默认
+  `session_start`，于是人手敲的 `mnemo inject` 被记成钩子触发的"会话开头"，`feedback adopt`
+  的时机分桶里混进调试噪声。现在不传 = `hook=cli` + `entrance=cli`；`--hook` 拼错直接报错
+  （以前静默落回 `session_start`）。**旧读数怎么读**：v0.5.4 之前的 `session_start` 桶里
+  含手动跑的记录，按时间分段看（真钩子注入的占比在那之前不可靠）。
+- **`mnemo src add` 不许静默顶替内置源**：`--id pi|claude|codex` 现在要 `--force` 才写同名
+  yaml（否则会把内置源的默认根与 `MNEMO_*_ROOT` 覆盖一起顶掉）；`--root` 归一成绝对路径并按
+  YAML 字符串转义（含 `#` 或冒号的路径不再被截断），落盘前用同一套解析器回读校验；
+  `--kind` 只认 `jsonl`（以前库侧写 `foo`、yaml 侧写 `jsonl`，两边互相矛盾）。
 - **家族通道补进来的会话现在真的钉在位子上**：`bench` 与线上召回里，族员的 lane 之前只记在
   统计里、没落到命中项上，覆盖重排看不到它们、把它们当「覆盖度 0」压到窗口末尾 —— 即
   「族里有 3 条进候选就整块提前」这条在有条目覆盖的查询上没生效。现在 lane 随命中一起出来，
