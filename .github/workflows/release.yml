@@ -29,7 +29,8 @@ jobs:
           mkdir -p "$HOME/.config/mnemo"
           if [ -n "${WORDS:-}" ]; then
             printf '%s\n' "$WORDS" > "$HOME/.config/mnemo/precheck-private.txt"
-            echo "私有词表已注入（$(grep -c . "$HOME/.config/mnemo/precheck-private.txt") 行）"
+            # `grep -c` 在文件无内容时返 1，而 Actions 的 run 是 `bash -e` —— 会被误判成“一步红”
+            echo "私有词表已注入（$(grep -c . "$HOME/.config/mnemo/precheck-private.txt" || true) 行，内容不回显）"
           else
             echo "⚠️ 私有词表未注入：3d / H3 的词表那部分跳过（家目录与会话 id 照扫）"
           fi
@@ -37,8 +38,11 @@ jobs:
       # 发布门禁（2026-12-09 审查）：**正式发布走的就是这条 tag 触发的 CI**，本地 publish.sh
       # 那一步管不到这里 —— 不补的话 CHANGELOG 里「发布前门禁补历史扫描」对外就是空话。
       # fetch-depth: 0 已给全历史；H3 「命中历史」判 ⚠（人拍板），「扫描没跑成」判 ❌（fail-closed）。
-      - name: 公开门禁（七类工作树 + 历史 H1/H2/H3）
-        run: python3 scripts/precheck-public.py --offline --history
+      # **不带 --offline**（2026-12-09 审查）：第 7 条（匿名探 README/install 里的 URL）是唯一能
+      # 发现“安装链断了”的检查，而发布路径上必须真验一次 —— CI 有网，且探的是 main 分支路径，
+      # 不依赖本次 tag 的资产。本地 publish.sh 仍保持 --offline（不让维护者的网络/代理干扰门禁）。
+      - name: 公开门禁（七类 + 历史 H1/H2/H3；含安装链匿名可达）
+        run: python3 scripts/precheck-public.py --history
 
       - name: 打产物
         run: |

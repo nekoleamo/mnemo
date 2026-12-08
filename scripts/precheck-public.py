@@ -109,6 +109,14 @@ SESSION_ID_ALLOW_PREFIX = "01a000"
 # 但历史提交里还留着整串），当成显式假值才能让 H3 对旧 blob 不报假警。
 SESSION_ID_ALLOW_EXACT = {"01abcdef", "01adead0", "01adead1", "01adead2"}
 
+# 门禁脚本历史版本里的"规则文本自指"（H3 用）：check 3 的正则与自检夹具就是这几个字面量，
+# 它们从第一天起就随本文件公开，不构成泄漏。**只放行这几个具体字面量**，不是整文件豁免 ——
+# 真 Plan 路径（带子目录的那种）或真私有词粘进来，照样进 WARN（2026-12-09 审查）。
+SELF_HIST_LITERALS = (
+    "Documents/" + "Plan",              # 规则文本本身（re.compile 里那个前缀）
+    "Documents/" + "Plan/22-a/b.md",    # 自检夹具
+)
+
 # 本脚本自己必然包含上面那些模式（规则得写出来），扫它只会自指。
 SELF_SKIP = {"scripts/precheck-public.py"}
 
@@ -688,7 +696,9 @@ def check_history_h3(rep, run=None):
     revs = rv.stdout.split()
     # rev-list 本身失败（GIT_DIR 坏了、仓库损坏）也算“没扫成”：否则 revs 为空 → H3 报 0 命中。
     scan_failed = rv.returncode != 0
-    hist_hits = {}  # path → {版本}
+    hist_hits = {}   # path → {版本}
+    self_notes = set()  # 命中只落在门禁脚本自己的规则文本/夹具上（INFO，不算泄漏）
+    ere, owner = "", ""  # revs 为空时下面不会赋值；结论行要照实写"扫了哪些"
 
     def note(lines):
         for entry in lines:
@@ -698,6 +708,11 @@ def check_history_h3(rep, run=None):
             hist_hits.setdefault(path, set()).add(rev[:7])
 
     if revs:
+        # 覆盖面必须与第 3/3d 条一致（2026-12-09 审查）：以前 pats 只有私有词与家目录，
+        # 私有 Plan 路径不在里面 —— 而它在历史里正好有一批命中（旧版门禁脚本的规则文本），
+        # H3 却报「0 命中」，两把扫描的结论当场对不上。
+        # 这里只能拼**ERE**：`private_markers()` 返回的是 Python 正则（带 `(?:`），
+        # BSD/GNU grep 都不认 —— 所以按形态手拼，字面量照旧拆开拼（本脚本自己要能过第 3 条）。
         pats = []
         ere = private_word_ere(load_private_words())
         if ere:
@@ -706,13 +721,24 @@ def check_history_h3(rep, run=None):
         if owner:
             # 两侧都要形态：`/Users/<owner>` 与相对形态 `Users/<owner>`（历史注释里就是这么写的）
             pats.append(r"Users[\\/]" + re.escape(owner))
+        pats.append("Documents/" + "Plan")
         if pats:
+            # -o 要命中串：这样才能"只放行门禁脚本里那几个自指字面量"，而不是整文件豁免
+            # （与密钥侧 H2 同一手法）。输出形状 `<rev>:<path>:<match>`。
             # -c core.quotePath=false：否则非 ASCII 路径会打成 \345\221\275… 读不出来
-            r = run(["git", "-c", "core.quotePath=false", "grep", "-l", "-I", "-i", "-E",
+            r = run(["git", "-c", "core.quotePath=false", "grep", "-o", "-I", "-i", "-E",
                      "|".join(pats), *revs])
             # rc 不在 (0,1) = 扫描没跑起来（正则不合法、git 太老、对象损坏），**不能当无命中**
             scan_failed = scan_failed or r.returncode not in (0, 1)  # 1 = 没有匹配
-            note(r.stdout.splitlines())
+            for ln in r.stdout.splitlines():
+                head, _, match = ln.rpartition(":")
+                rev, _, path = head.partition(":")
+                if not path:
+                    continue
+                if path in SELF_SKIP and match in SELF_HIST_LITERALS:
+                    self_notes.add(path)  # 规则文本自指：报 INFO，不算命中
+                    continue
+                hist_hits.setdefault(path, set()).add(rev[:7])
         # 会话 id 要**逐条**判白名单（-o 让每行带命中串），不能整文件放过。
         # 不用 SESSION_ID.pattern 直塞：它带 `\b`，而 BSD grep 的 ERE **不认** `\b`
         # （实测 macOS 上整条正则静默零命中）—— 边界改用 git grep 的 `-w`。
@@ -729,15 +755,33 @@ def check_history_h3(rep, run=None):
         # 不 skip_self（2026-12-09 审查）：门禁脚本自己也得过会话 id 这条。
         note(heads)
     hist_hits = sorted(hist_hits.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    # 跑过哪些形态要照实写（2026-12-09 审查）：词表没注入时（CI 默认态）私有词那部分根本
+    # 没扫，却并进同一句「0 命中」= 假绿。与 3d「未配置私有词表」同一口径。
+    scanned = []
+    if ere:
+        scanned.append(f"私有词（{len(load_private_words())} 个）")
+    if owner:
+        scanned.append("家目录形态")
+    scanned.append("私有 Plan 路径")
+    scanned.append("真会话 id")
     if scan_failed:
         rep.add("H3. 历史私有词/家目录/会话 id", BAD,
                 "扫描没跑起来（git grep 报错）—— 这不是“无命中”，修好 git/正则再发")
+    elif hist_hits:
+        rep.add("H3. 历史私有词/家目录/会话 id", WARN,
+                "命中（工作树干净 ≠ 历史干净，需 filter-repo 洗）："
+                + "、".join(f"{p}（{len(r)} 个版本）" for p, r in hist_hits[:6])
+                + (f" 等 {len(hist_hits)} 个文件" if len(hist_hits) > 6 else ""))
     else:
-        rep.add("H3. 历史私有词/家目录/会话 id", WARN if hist_hits else OK,
-                ("命中（工作树干净 ≠ 历史干净，需 filter-repo 洗）："
-                 + "、".join(f"{p}（{len(r)} 个版本）" for p, r in hist_hits[:6])
-                 + (f" 等 {len(hist_hits)} 个文件" if len(hist_hits) > 6 else ""))
-                if hist_hits else "全历史的私有词 / 家目录形态 / 真会话 id：0 命中")
+        detail = "全历史的 " + " / ".join(scanned) + "：0 命中"
+        if not ere:
+            detail += "（私有词表未配置 → 词表那部分没扫，与 3d 同口径）"
+        rep.add("H3. 历史私有词/家目录/会话 id", OK, detail)
+    if self_notes and not scan_failed:
+        rep.add("H3b. 历史里的门禁脚本自指", INFO,
+                f"{len(self_notes)} 个文件（{'、'.join(sorted(self_notes))}）的历史版本里含规则文本/夹具字面量"
+                "（规则文本里的私有 Plan 前缀与自检夹具）—— 它们本来就随本文件公开，不算泄漏；"
+                "真路径或真私有词贴进本脚本仍会进 H3 的 ⚠")
 
 
 def selftest():
@@ -845,6 +889,20 @@ def selftest():
     # 取样 id 同样拆开拼：本脚本自身不许落真形态 id（下面那条断言就是查这个）
     check_history_h3(rep, run=_fake_git(grep_out="deadbeef:docs/x.md:01a" + "12345\n"))
     want("H3：有命中判 WARN（洗不洗历史由人拍板，不是 BAD）", rep.worst() == WARN)
+
+    # 门禁脚本自己的规则文本不算泄漏（否则每次发布都挂着一条 ⚠，人就开始无视它）
+    rep = Report()
+    check_history_h3(rep, run=_fake_git(
+        grep_out="deadbeef:scripts/precheck-public.py:" + SELF_HIST_LITERALS[0] + "\n"))
+    # worst() 把 INFO 排在 OK 之上（INFO 要让人看见），所以这里断言的是"不是 WARN/BAD"
+    want("H3：门禁脚本自指只报 INFO（不是 WARN/BAD）", rep.worst() == INFO)
+    want("H3b：自指要单独列一行（别让它悄悄消失）",
+         any(r["check"].startswith("H3b") for r in rep.rows))
+    # 但真私有词贴进本脚本仍然要报（只放行具体字面量，不是整文件豁免）
+    rep = Report()
+    check_history_h3(rep, run=_fake_git(
+        grep_out="deadbeef:scripts/precheck-public.py:somerealprivateword\n"))
+    want("H3：真私有词贴进门禁脚本仍判 WARN", rep.worst() == WARN)
 
     # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
     # 被顺手放宽，三个月后没人记得为什么。raw 徽章**必须放行**、裸 `Users/<owner>` **必须报**。

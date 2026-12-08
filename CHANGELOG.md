@@ -14,8 +14,11 @@
   （5 个 tar.gz + Windows zip），现在 `install.sh` / `install.ps1` 各有一行 ——
   要执行的东西同样可校验。(`install.sh` 自己只 awk 挑本平台那一行，多出两行不影响安装。)
 - **发布前门禁补历史扫描**：`scripts/publish.sh` 改跑 `precheck-public.py --offline --history`，
-  H3 扫全历史的私有词 / 家目录形态 / 真会话 id。命中判 ⚠（洗不洗历史要人拍板），
+  H3 扫全历史的私有词 / 家目录形态 / 私有 Plan 路径 / 真会话 id。命中判 ⚠（洗不洗历史要人拍板），
   扫描本身没跑成判 ❌（fail-closed；以前那是 fail-open，`|| exit 1` 拦不住）。
+  **打 tag 触发的 CI（`.github/workflows/release.yml`）同样跑这条**（且不带 `--offline`，
+  顺带验安装链匿名可达）—— 那才是正式发布路径；它的私有词表要靠仓库 secret
+  `MNEMO_PRIVATE_WORDS` 注入，不配时降级为“词表那部分跳过”并在结论里写明。
 
 **2026-12-08 整库重钉与家族通道来源过滤**
 
