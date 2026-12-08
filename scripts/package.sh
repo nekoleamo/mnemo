@@ -17,8 +17,19 @@ ver="${1:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.0.1-dev)}
 ldflags="$(sh scripts/ldflags.sh "$ver")"
 out="dist/${ver}"
 
+# 已有的 RELEASE-NOTES.md 要保住（2026-12-09 踩到）：这个脚本整目录 rm -rf，手写的发布说明
+# 会被悄悄删掉，而 `publish.sh` 正是读 dist/<tag>/RELEASE-NOTES.md 当 release notes。
+notes_bak=""
+if [ -f "$out/RELEASE-NOTES.md" ]; then
+  notes_bak="$(mktemp)"
+  cp "$out/RELEASE-NOTES.md" "$notes_bak"
+fi
 rm -rf "$out"
 mkdir -p "$out"
+if [ -n "$notes_bak" ]; then
+  cp "$notes_bak" "$out/RELEASE-NOTES.md"
+  rm -f "$notes_bak"
+fi
 outabs="$(cd "$out" && pwd)"
 
 # 平台矩阵：macOS 与 Linux 是主力，Windows 是"同一台机器上同时用两个系统"的常见情况
