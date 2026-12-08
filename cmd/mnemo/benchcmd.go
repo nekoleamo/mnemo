@@ -1346,6 +1346,36 @@ func benchBaselineCmd() *cobra.Command {
 					if len(rows) == 0 {
 						return fmt.Errorf("库里没有版本 %s@%s 的成绩行，拒绝覆盖文档表：%s；或改用 --md 只看不写", version, commit, benchEvalHint())
 					}
+					// 第三条拒写（2026-12-08 审查）：一次只钉一档（`bench auto` 不给 --tiers）
+					// 会让另半张表变成“—”，而这里只判 len(rows)==0 就 exit 0 冲掉唯一出处。
+					hasBase, hasPro := false, false
+					var oneSide []string
+					for _, m := range rows {
+						if m.base != nil {
+							hasBase = true
+						} else {
+							oneSide = append(oneSide, filepath.Base(m.set)+" 缺 base")
+						}
+						if m.pro != nil {
+							hasPro = true
+						} else {
+							oneSide = append(oneSide, filepath.Base(m.set)+" 缺 pro")
+						}
+					}
+					if !hasBase || !hasPro {
+						missing := "pro"
+						switch {
+						case !hasBase && !hasPro:
+							missing = "base / pro"
+						case !hasBase:
+							missing = "base"
+						}
+						return fmt.Errorf("库里缺 %s 整档的成绩行，拒绝覆盖文档表（一次只钉一档会把另半张表抹成 —）：先按两档重跑 `mnemo bench auto --db <活库> --tiers base,pro --files <集…>`，或改用 --md 只看不写", missing)
+					}
+					if len(oneSide) > 0 {
+						fmt.Fprintf(cmd.ErrOrStderr(), "⚠ %d 组只有单档成绩，文档表对应格会显示 —：%s\n",
+							len(oneSide), strings.Join(oneSide, "、"))
+					}
 				}
 				block := baselineDocBlock(rows, time.Now().Format("2006-01-02 15:04"), usedVer, commit, len(all) > 0)
 				if writeDoc == "" {

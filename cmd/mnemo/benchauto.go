@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/tier"
 )
 
 // bench auto：后台自动评测的**唯一入口**（maintain 的定期评测、界面的「跑一次」）。
@@ -22,6 +23,7 @@ import (
 func benchAutoCmd() *cobra.Command {
 	var dbPath, filesCSV, setPath string
 	var quiet bool
+	var tiersCSV string
 	c := &cobra.Command{
 		Use:   "auto --db <活库> (--files a,b | --set <集>)",
 		Short: "后台自动评测：冻结快照 → 在快照上跑 → 成绩搬回活库",
@@ -31,9 +33,11 @@ func benchAutoCmd() *cobra.Command {
 为什么不能在活库上直接跑：活库上有后台维护在重建页/卡、当前会话还在涨，
 同一套集过一周就不再是同一批数（docs/实测与基线.md §0 纪律①）。
 
-  mnemo bench auto --db ./mnemo.db --files a.jsonl,b.jsonl
-  mnemo bench auto --db ./mnemo.db --set bench/golden/needles-950.jsonl
+  mnemo bench auto --db ./mnemo.db --files a.jsonl,b.jsonl          # 跟当前档位（MNEMO_TIER / 库 meta）
+  mnemo bench auto --db ./mnemo.db --files a.jsonl,b.jsonl --tiers base,pro   # 两档各跑一遍（同一份快照）
 
+--tiers：**钉地板必须两档一起**（base / pro 的分数线不同，只跑一档会让文档表少掉半列，
+--write-doc 会拒写）。给 --tiers 时两档跑在同一份刚冻结的快照上，最后统一搬回活库。
 --quiet：只保留每集合计行 + ⚠/跳过/口径类警告（后台日志要能回答"这组数可不可信"），
 其余明细丢掉；不加 --quiet 原样输出子命令的逐集结果。`,
 		Args: cobra.NoArgs,
@@ -50,6 +54,10 @@ func benchAutoCmd() *cobra.Command {
 			if len(files) == 0 {
 				return fmt.Errorf("要 --files a,b 或 --set <集>")
 			}
+			tiers, err := parseBenchTiers(tiersCSV)
+			if err != nil {
+				return err
+			}
 			out := cmd.OutOrStdout()
 
 			// 1) 冻结快照（放到 weekly-snap：与周任务同一处目录、**互斥的文件名前缀**）。
@@ -58,27 +66,43 @@ func benchAutoCmd() *cobra.Command {
 			// （2026-12-08 审查：`mnemo-auto-` 仍然匹配该 glob，等于没分开）。
 			dir := filepath.Join(dataRoot(), "weekly-snap")
 			snap := filepath.Join(dir, fmt.Sprintf("bench-auto-%s-%d.db", time.Now().Format("20060102-150405"), os.Getpid()))
-			ver, err := backupSnapshot(dbPath, snap)
-			if err != nil {
-				return fmt.Errorf("冻结快照失败：%w", err)
+			ver, berr := backupSnapshot(dbPath, snap)
+			if berr != nil {
+				return fmt.Errorf("冻结快照失败：%w", berr)
 			}
-			fmt.Fprintf(out, "已冻结快照 %s（schema v%d），在它上面跑 %d 套\n", filepath.Base(snap), ver, len(files))
+			fmt.Fprintf(out, "已冻结快照 %s（schema v%d），在它上面跑 %d 套%s\n",
+				filepath.Base(snap), ver, len(files), tierSuffix(tiers))
 
-			// 2) 快照上跑：走用户同一条 `bench sweep`（子 eval 各自 preflight + 落库 + 逐集趋势）
+			// 2) 快照上跑：走用户同一条 `bench sweep`（子 eval 各自 preflight + 落库 + 逐集趋势）。
 			// 始终让 sweep 打全（含每集 | 合计 | 行），由我们按 quiet 过滤：
 			// 传 --quiet 给它会把每集成绩一起吞掉，日志就失去证据价值（2026-12-08 审查）。
-			args := []string{"bench", "sweep", "--db", snap, "--files", strings.Join(files, ","), "--save"}
-			var buf strings.Builder
-			sub := rootCmd()
-			sub.SetOut(&buf)
-			sub.SetErr(&buf)
-			sub.SetArgs(args)
-			err = sub.ExecuteContext(cmd.Context())
-			// 子命令输出无论成败都要落地：spawn 出去的后台任务，stdout/stderr 是唯一证据
-			// （2026-12-08 审查：以前成功路径直接丢掉，日志里连每集 | 合计 | 那行都没有）。
-			fmt.Fprint(out, autoBenchReport(buf.String(), quiet))
-			if err != nil {
-				return fmt.Errorf("快照上评测失败（快照留着：%s）：%w", snap, err)
+			// 档位：给了 --tiers 就**在同一份快照上**逐档跑（跨档比的前提是同一批数）；
+			// 不给则沿当前口径（MNEMO_TIER / 库 meta）—— maintain / UI 走的是这条。
+			prevTier, hadTier := os.LookupEnv("MNEMO_TIER")
+			defer func() {
+				if hadTier {
+					_ = os.Setenv("MNEMO_TIER", prevTier)
+				} else {
+					_ = os.Unsetenv("MNEMO_TIER")
+				}
+			}()
+			for _, t := range tiers {
+				if t != "" {
+					_ = os.Setenv("MNEMO_TIER", t)
+				}
+				args := []string{"bench", "sweep", "--db", snap, "--files", strings.Join(files, ","), "--save"}
+				var buf strings.Builder
+				sub := rootCmd()
+				sub.SetOut(&buf)
+				sub.SetErr(&buf)
+				sub.SetArgs(args)
+				err = sub.ExecuteContext(cmd.Context())
+				// 子命令输出无论成败都要落地：spawn 出去的后台任务，stdout/stderr 是唯一证据
+				// （2026-12-08 审查：以前成功路径直接丢掉，日志里连每集 | 合计 | 那行都没有）。
+				fmt.Fprint(out, autoBenchReport(buf.String(), quiet))
+				if err != nil {
+					return fmt.Errorf("快照上评测失败（%s，快照留着：%s）：%w", tierLabel(t), snap, err)
+				}
 			}
 
 			// 3) 搬回活库：promote 保留原 created_at 与原始 provenance（不在活库上重写历史）
@@ -100,6 +124,7 @@ func benchAutoCmd() *cobra.Command {
 	f.StringVar(&dbPath, "db", defaultDB(), "活库路径（快照从它冻结）")
 	f.StringVar(&filesCSV, "files", "", "逗号分隔的评测集（maintain 传过期的那几套）")
 	f.StringVar(&setPath, "set", "", "单套评测集（界面「跑一次」用）")
+	f.StringVar(&tiersCSV, "tiers", "", "逗号分隔的档位（base,pro）：钉地板必须两档一起；不给则跟当前口径")
 	f.BoolVar(&quiet, "quiet", false, "只保留每集合计行 + ⚠/跳过/口径类警告，其余明细丢掉（非 quiet 原样输出）")
 	return c
 }
@@ -138,6 +163,48 @@ func autoBenchReport(buf string, quiet bool) string {
 		return ""
 	}
 	return strings.Join(keep, "\n") + "\n"
+}
+
+// parseBenchTiers 解析 --tiers：空 = 沿当前口径（返回 [""]），否则只接受 base / pro。
+//
+// 为什么默认不是"两档都跑"：maintain 的定期评测与界面的「跑一次」本来就跟着进程档位走
+// （确认页明确写着"成绩记这一档"）。钉地板（发版后重钉）才需要 --tiers base,pro。
+func parseBenchTiers(csv string) ([]string, error) {
+	if strings.TrimSpace(csv) == "" {
+		return []string{""}, nil
+	}
+	var out []string
+	for _, t := range strings.Split(csv, ",") {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		// 用 tier.Parse 而不是裸比较：档位的合法取值只有能力表那一处说了算
+		// （包外裸比较会被 TestNoRawTierCompare 拦下，也避免"加了新档位这里不跟"）。
+		if _, err := tier.Parse(t); err != nil {
+			return nil, fmt.Errorf("--tiers 只能是 base / pro（拿到 %q）", t)
+		}
+		out = append(out, strings.ToLower(t))
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("--tiers 不能为空（给 base,pro 或干脆不给）")
+	}
+	return out, nil
+}
+
+// tierSuffix / tierLabel 只用于打日志（不给档位时用"当前档位"）。
+func tierSuffix(tiers []string) string {
+	if len(tiers) == 1 && tiers[0] == "" {
+		return "（当前档位）"
+	}
+	return "（两档：" + strings.Join(tiers, " / ") + "）"
+}
+
+func tierLabel(t string) string {
+	if t == "" {
+		return "当前档位"
+	}
+	return "tier=" + t
 }
 
 // pruneBenchSnapshots 只留最近 keep 份**自动评测快照**（bench-auto-*.db）。

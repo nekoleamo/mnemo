@@ -478,6 +478,14 @@ func TestBenchBaselineWriteDocRefuses(t *testing.T) {
 	}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
 		t.Fatal(err)
 	}
+	// 文档表是"两档并排"：只有 base 会被拒写（见下面 ②b），所以正常路径两档都要有。
+	for _, set := range []string{"bench/golden/needles-950.jsonl", "bench/golden/notes-20.jsonl"} {
+		if err := db.SaveBenchResults(set, "pro", "", []store.BenchResult{
+			{Kind: "合计", N: 20, Hit1: 9, Hit3: 10, Hit8: 10},
+		}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	dbPath := db.Path()
 	db.Close()
 
@@ -495,6 +503,30 @@ func TestBenchBaselineWriteDocRefuses(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(doc); string(got) != body {
 		t.Fatalf("单集被写进去了：\n%s", got)
+	}
+
+	// ②b 缺整档：拒写（一次只钉一档会把另半张表抹成 —）
+	// 2026-12-08 审查：拒写以前只判 len(rows)==0，只跑 base 也能 exit 0 覆盖唯一出处。
+	half := filepath.Join(t.TempDir(), "half.db")
+	hdb, err := store.Open(half)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, set := range []string{"bench/golden/needles-950.jsonl", "bench/golden/notes-20.jsonl"} {
+		if err := hdb.SaveBenchResults(set, "base", "", []store.BenchResult{
+			{Kind: "合计", N: 10, Hit1: 5, Hit3: 8, Hit8: 9},
+		}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hdb.Close()
+	if out, err := runCLI(t, "bench", "baseline", "--db", half, "--write-doc", doc); err == nil {
+		t.Fatalf("缺 pro 整档应拒写，实际成功：\n%s", out)
+	} else if !strings.Contains(err.Error(), "tiers base,pro") {
+		t.Fatalf("拒写提示要给出两档重跑命令：%v", err)
+	}
+	if got, _ := os.ReadFile(doc); string(got) != body {
+		t.Fatalf("半表被写进去了：\n%s", got)
 	}
 
 	// ② 正常路径：全部在册集一起写
@@ -851,5 +883,60 @@ func TestBenchAutoFreezeRunPromote(t *testing.T) {
 	}
 	if got.N != 1 || got.Hit1 != 1 {
 		t.Fatalf("成绩不对：%+v", got)
+	}
+}
+
+// TestBenchAutoTiersBoth 钉地板必须两档一起：`--tiers base,pro` 在同一份快照上跑两遍。
+//
+// 2026-12-08 审查：纪律④/发布提示只给了单条 `bench auto --files …`，而它一次只跑一档 ——
+// 只钉 base 后 `--md` 少掉整列 pro，`--write-doc` 以前还会 exit 0 覆盖文档表。
+func TestBenchAutoTiersBoth(t *testing.T) {
+	t.Setenv("MNEMO_PREFLIGHT", "0")
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	t.Setenv("MNEMO_TIER", "")
+	dbPath, _ := fixtureDB(t)
+	set := filepath.Join(t.TempDir(), "tiers.jsonl")
+	body := `{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000-aaaa-bbbb-cccc-dddddddddddd"}
+`
+	if err := os.WriteFile(set, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "bench", "auto", "--db", dbPath, "--set", set, "--tiers", "base,pro", "--quiet")
+	if err != nil {
+		t.Fatalf("bench auto --tiers: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "两档") {
+		t.Fatalf("应打出两档口径：\n%s", out)
+	}
+	// 同一份快照跑两档：只该留 1 份快照
+	snaps, _ := filepath.Glob(filepath.Join(os.Getenv("MNEMO_HOME"), "weekly-snap", "bench-auto-*.db"))
+	if len(snaps) != 1 {
+		t.Fatalf("两档应共用同一份快照：%v", snaps)
+	}
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, r := range rows {
+		if r.Kind == "合计" && filepath.Base(r.Set) == "tiers.jsonl" {
+			got[r.Tier] = true
+		}
+	}
+	if !got["base"] || !got["pro"] {
+		t.Fatalf("活库应同时有 base 与 pro 的成绩：%v", got)
+	}
+	// 环境变量要还原（auto 内部会临时设 MNEMO_TIER）
+	if v := os.Getenv("MNEMO_TIER"); v != "" {
+		t.Fatalf("auto 跑完应还原 MNEMO_TIER，实际 %q", v)
+	}
+	// 非法档位直接报错
+	if out, err := runCLI(t, "bench", "auto", "--db", dbPath, "--set", set, "--tiers", "base,foo"); err == nil {
+		t.Fatalf("非法档位应报错：\n%s", out)
 	}
 }
