@@ -977,6 +977,10 @@ func TestBenchAutoAllAndDedupTiers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bench auto --all: %v\n%s", err, out)
 	}
+	// 真跑也要打出解析到的清单路径：兜底捡到另一份 eval-sets.txt 时能归因（2026-12-09 审查）
+	if want := "清单：" + filepath.Join(setDir, "eval-sets.txt"); !strings.Contains(out, want) {
+		t.Fatalf("真跑输出缺清单路径 %q：\n%s", want, out)
+	}
 	db, err := store.OpenRead(dbPath)
 	if err != nil {
 		t.Fatal(err)

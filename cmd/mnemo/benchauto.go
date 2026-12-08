@@ -50,6 +50,7 @@ func benchAutoCmd() *cobra.Command {
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var files []string
+			setsDir := "" // --all 解析到的清单目录（真跑也要打出来，否则事后无法归因用了哪份清单）
 			if allSets {
 				abs, tried := resolveEvalSetsDir(strings.TrimSpace(allDir), dbPath)
 				if abs == "" {
@@ -64,6 +65,7 @@ func benchAutoCmd() *cobra.Command {
 				for _, n := range names {
 					files = append(files, filepath.Join(abs, n+".jsonl"))
 				}
+				setsDir = abs
 			}
 			if setPath != "" {
 				files = append(files, setPath)
@@ -110,6 +112,11 @@ func benchAutoCmd() *cobra.Command {
 			}
 			fmt.Fprintf(out, "已冻结快照 %s（schema v%d），在它上面跑 %d 套%s\n",
 				filepath.Base(snap), ver, len(files), tierSuffix(tiers))
+			// 兜底命中（从 cwd 逐级向上 / 库同目录找到的那份）只有打出来才可归因：
+			// 否则误捡到另一份 eval-sets.txt 时，日志只写「跑 N 套」，没人能看出是哪份清单。
+			if setsDir != "" {
+				fmt.Fprintf(out, "清单：%s\n", filepath.Join(setsDir, "eval-sets.txt"))
+			}
 
 			// 2) 快照上跑：走用户同一条 `bench sweep`（子 eval 各自 preflight + 落库 + 逐集趋势）。
 			// 始终让 sweep 打全（含每集 | 合计 | 行），由我们按 quiet 过滤：
