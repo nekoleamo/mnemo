@@ -565,7 +565,10 @@ def check_eval_leak(rep):
 def repo_private():
     """仓库现在是不是 private（未登录 API：private/不存在 → 404）。"""
     try:
-        req = urllib.request.Request(f"https://api.github.com/repos/{repo_owner()}/mnemo",
+        # 仓库名走 repo_name()（remote 为准）：写死 "mnemo" 的话，换名/fork 后这条 404 →
+        # 被当成"还没公开" → 第 7 条从 BAD 降成 WARN，可见性判定就 fail-open 了
+        # （而 CI 现在正式靠第 7 条验公开可达性）。
+        req = urllib.request.Request(f"https://api.github.com/repos/{repo_owner()}/{repo_name()}",
                                      headers={"User-Agent": "mnemo-precheck"})
         with urllib.request.urlopen(req, timeout=10) as r:
             d = json.loads(r.read().decode("utf-8", "ignore"))
@@ -721,7 +724,11 @@ def check_history_h3(rep, run=None):
         if owner:
             # 两侧都要形态：`/Users/<owner>` 与相对形态 `Users/<owner>`（历史注释里就是这么写的）
             pats.append(r"Users[\\/]" + re.escape(owner))
-        pats.append("Documents/" + "Plan")
+        # 必须能**吃子目录**：git grep -o 只输出命中前缀，若模式只到私有 Plan 前缀本身，
+        # 那么真路径（前缀 + 子目录）的命中串也是那个前缀 —— 与规则文本一模一样，于是被当成
+        # 自指放行（2026-12-09 审查）。字符类里不放引号/括号，这样规则文本里那一处的命中
+        # 正好停在前缀上（= 白名单第一个串），而带子目录的真路径命中更长的串 → 进 WARN。
+        pats.append("Documents/" + "Plan" + r"(/[[:alnum:]._-]*)*")
         if pats:
             # -o 要命中串：这样才能"只放行门禁脚本里那几个自指字面量"，而不是整文件豁免
             # （与密钥侧 H2 同一手法）。输出形状 `<rev>:<path>:<match>`。
@@ -903,6 +910,11 @@ def selftest():
     check_history_h3(rep, run=_fake_git(
         grep_out="deadbeef:scripts/precheck-public.py:somerealprivateword\n"))
     want("H3：真私有词贴进门禁脚本仍判 WARN", rep.worst() == WARN)
+    # 带子目录的真 Plan 路径不能被当成"规则文本自指"放行（-o 只回命中前缀时最容易漏掉）
+    rep = Report()
+    check_history_h3(rep, run=_fake_git(
+        grep_out="deadbeef:scripts/precheck-public.py:" + "Documents/" + "Plan/22-secret\n"))
+    want("H3：带子目录的真 Plan 路径仍判 WARN（自指只放行那两个具体串）", rep.worst() == WARN)
 
     # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
     # 被顺手放宽，三个月后没人记得为什么。raw 徽章**必须放行**、裸 `Users/<owner>` **必须报**。
