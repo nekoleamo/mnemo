@@ -31,7 +31,7 @@ func covRerankOK(query, norm string) bool {
 	// 短查询（2~3 词、纯 ASCII）=「标识符 / 配置项」的形状（`defaultModel settings`），
 	// **不要求问号**，也不受下面那条 4 词下限约束。
 	// 为什么（2026-12-08，multi-pages）：多证据集全部是 1~5 词的英文标识符查询、一个问号都没有，
-	// 于是覆盖重排从来不在它上面开火；放开后 hit@1 7→8、hit@3 10→12、MRR 0.65→0.72。
+	// 于是覆盖重排从来不在它上面开火；放开后 hit@1 7→8、hit@3 10→12、MRR 0.61→0.67（base 0.57→0.63）。
 	// 而 12~20 词的 en-80 / en-holdout 走的还是"带问号才重排"那条老路，一位不动（这一点必须
 	// 量：把它们也放进来会掉 18 条 @1）。
 	shortEN := envInt("MNEMO_COV_RERANK_SHORT_EN", 1) == 1 && isShortENQuery(norm)

@@ -22,7 +22,7 @@ func srcCmd() *cobra.Command {
 	var dbPath string
 	c := &cobra.Command{
 		Use:   "src",
-		Short: "采集源：列出 / 停用 / 启用（退役用「停用」，别删源）",
+		Short: "采集源：列出 / 新增 / 停用 / 启用（退役用「停用」，别删源）",
 		Long: `采集源管理。
 
   mnemo src ls                  # id / 状态 / 根目录 / 会话数 / 上次成功

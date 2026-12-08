@@ -173,7 +173,7 @@ func advancedCmd() *cobra.Command {
 		{"model", "模型统一配置：ls / set / on / off / test"},
 		{"feedback", "反馈摘要：零命中查询 / 被反复问的查询"},
 		{"card", "会话卡：title/结论/文件/命令（maintain 会重建）"},
-		{"src", "采集源：ls / disable / enable（退役一个源用 disable，别删源）"},
+		{"src", "采集源：ls / add（登记自定义源）/ disable / enable（退役一个源用 disable，别删源）"},
 		{"deep", "深挖重排的运维面：deep cache（离线预计算高频查询，缓存命中省一次模型往返）"},
 		{"fact", "事实层：build（两段式抽取）/ ls / rm / stats（只进 reflect，不参与召回）"},
 		{"llm", "两段式模型能力的自动化：status（缺什么/待处理多少）· run（export → 你的 llm_cmd → import）"},
