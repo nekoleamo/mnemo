@@ -91,6 +91,24 @@ func TestAutoBenchReportKeepsWarnings(t *testing.T) {
 	}
 }
 
+// TestAutoBenchReportKeepsDocLine 文档集的成绩行在 quiet 下必须留着。
+//
+// 2026-12-09 审查：sweep 对 doc 集打的是 `doc-30.jsonl [doc] 11/19/26 MRR 0.52（n=30, …）`
+// —— docTotalLine 把「合计」那格换成了数字，整行不含白名单里的任何词，于是被过滤掉，
+// 后台日志里这套集彻底消失（maintain 跑的正是 `bench auto --quiet`）。
+func TestAutoBenchReportKeepsDocLine(t *testing.T) {
+	buf := strings.Join([]string{
+		"en-80.jsonl              | **合计** | 59 | 39 | 48 | 55 |",
+		"doc-30.jsonl             [doc] 11/19/26 MRR 0.52（n=30, p50/p95 95/136 ms）",
+	}, "\n")
+	got := autoBenchReport(buf, true)
+	for _, want := range []string{"en-80", "doc-30", "[doc]", "11/19/26"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("quiet 过滤丢了文档集那行（%q）：\n%s", want, got)
+		}
+	}
+}
+
 // TestResolveEvalSetsDir --all 的清单目录不能只看 cwd（脱离进程的 cwd 不保证是仓库根）。
 //
 // 2026-12-08 审查：在 /tmp 跑 `bench auto --all` 直接失败，提示里连 --dir 都没提。

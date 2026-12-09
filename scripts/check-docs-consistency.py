@@ -52,7 +52,11 @@ LOAD_WORDS = ("负载", "load", "/核", "核）", "uptime")
 # 它们本来就不需要负载口径（增量是同一次测量内部比的）。
 # 只认"p50/p95 = 数字 ms"这种读数：`p95 +61 ms` / `p95 40~130 ms` / `p95 ≤51 ms` 分别是增量、
 # 预算区间与红线承诺，都不是"某次测量读出来的延迟"，不该要求负载口径。
-LATENCY_RX = re.compile(r"p(?:50|95)[^A-Za-z\n]{0,12}?(?<![+~≤>→])\d+\s*(?:/\s*\d+\s*)?ms")
+LATENCY_RX = re.compile(
+    r"p(?:50|95)[^A-Za-z\n]{0,12}?(?<![+~≤>→≥])(?<![0-9])\d+\s*(?:/\s*\d+\s*)?ms"          # p50 30 ms
+    # 倒序写法（30 ms p50）：`(?<![0-9])` 不可省 —— 否则会在「≥100 ms」里从第二个 0 开始匹配，
+    # 于是把「≥100 ms 撞 p95 40~130 ms 的预算」这句预算句误判成一次没写负载的读数。
+    r"|(?<![+~≤>→≥])(?<![0-9])\d+\s*(?:/\s*\d+\s*)?ms[^A-Za-z\n]{0,12}?p(?:50|95)")
 
 
 def read(rel):
@@ -124,21 +128,32 @@ def mcp_tools_bytes(binary):
 
 def check_tools_bytes(rep, binary, measured):
     # 文档承诺的是「`result` 载荷 compact」这个口径；其它三个口径只用来解释差异。
+    #
+    # 2026-12-09 审查（两处）：① 正则只认三位数 —— 工具面涨到 1000 B 以上时文档改写成
+    # 「1024 B」就一处也匹配不到，脚本打「无断言」绿灯；② 以前用 `n >= 500` 把别的字节数
+    # （二进制体积、快照大小）剔掉，四位数时那个阀值同时放行了错误值。现在按**上下文**判：
+    # 只有同一段话里出现「工具面 / tools-list / 载荷 / payload / result」的才算这条 claim。
+    CTX_WORDS = ("工具面", "tool surface", "tools/list", "载荷", "payload", "`result`")
     claims = []
     for rel in face_files():
         text = read(rel)
         if text is None:
             continue
-        # markdown 的 **632 B** 与站点的 632 B 都算（站点模板里常写成 <b>632 B</b> 或纯文本）
-        for m in re.finditer(r"(\*\*|\b)(\d{3}) B(\*\*)?", text):
-            claims.append((rel, int(m.group(2)), m.group(0).strip()))
+        for m in re.finditer(r"\d{3,5} B\b", text):
+            ctx = text[max(0, m.start() - 100):m.end() + 100]
+            if not any(w in ctx for w in CTX_WORDS):
+                continue
+            claims.append((rel, int(m.group(0).split()[0]), m.group(0)))
     if not claims:
-        rep.add("1. 工具面字节", True, "门面里没写字节数（无断言）", skip=True)
+        # 以前这里 skip 绿灯：正则一失效就永久静默。现在直接红 —— 门面上"没有字节承诺"
+        # 本身就是不该发生的（三个数字里就包含它）。
+        rep.add("1. 工具面字节", False,
+                "门面里找不到「工具面 / tools-list 的 result 载荷」字节数：承诺丢了（或正则失效）")
         return
     if measured is None:
         rep.add("1. 工具面字节", True, f"没有可跑的二进制（{binary}），量不出 tools/list", skip=True)
         return
-    bad = [(rel, n, raw) for rel, n, raw in claims if n != measured["result"] and n >= 500]  # 小于 500 的是别的字节数
+    bad = [(rel, n, raw) for rel, n, raw in claims if n != measured["result"]]
     detail = (f"文档写 {claims[0][1]} B，实测 result 载荷 compact {measured['result']} B"
               f"（tools {measured['tools']} / 单个 tool {measured['tool']} / 整个响应 {measured['response']}）")
     if bad:
@@ -279,24 +294,39 @@ def check_artifact_bytes(rep):
     if not sizes:
         rep.add("4. 产物字节", True, "没有 dist/ 产物（先跑 scripts/package.sh）", skip=True)
         return
+    # 期望值**从 README 读**，不在脚本里写死常量（2026-12-09 审查）：写死时二进制涨到 18.0，
+    # 即使 README 已同步成 18.0，这条仍红且文案写「README 写 17.7」（实测并不读 README）。
+    # 口径：README 的「三个数字」那段里，`**17.7 MiB** 单二进制（darwin/arm64）` 与
+    # `19.1 MiB（darwin/amd64）` 两种写法都要认；拿不到期望值就算门禁漏了，直接红。
     text = read("README.md") or ""
+    # 两种写法都要认：
+    #   ① `17.7 MiB（darwin/arm64）· 19.1 MiB（darwin/amd64，将…）`（逐平台写明）
+    #   ② `**17.7 / 19.1 MiB** —— darwin arm64 / amd64`（合写一行）
+    want = {}
+    for key, os_arch in (("darwin_arm64", "darwin/arm64"), ("darwin_amd64", "darwin/amd64")):
+        m = re.search(r"(\d+\.\d)\s*MiB\s*[（(]?" + re.escape(os_arch), text)
+        if m:
+            want[key] = m.group(1)
+    if len(want) < 2:
+        m = re.search(r"(\d+\.\d)\s*/\s*(\d+\.\d)\s*MiB[^\n]{0,60}?arm64\s*/\s*amd64", text)
+        if m:
+            want = {"darwin_arm64": m.group(1), "darwin_amd64": m.group(2)}
+    if len(want) < 2:
+        rep.add("4. 产物字节", False,
+                f"README 里取不到两个平台的体积承诺（arm64={want.get('darwin_arm64')} / amd64={want.get('darwin_amd64')}）")
+        return
     checks = []
-    for pat, arch in ((r"\*\*17\.7 MiB\*\*|17\.7 MiB", "darwin_arm64"), (r"19\.1 MiB", "darwin_amd64")):
-        pass
-    # README 的口径是"arm64 17.7 MiB / amd64 19.1 MiB"（darwin）
     for name, size in sorted(sizes.items()):
-        mib = size / 1024 / 1024
-        if "darwin_arm64" in name:
-            checks.append(("17.7", name, mib))
-        elif "darwin_amd64" in name:
-            checks.append(("19.1", name, mib))
+        for key in ("darwin_arm64", "darwin_amd64"):
+            if key in name:
+                checks.append((want[key], name, size / 1024 / 1024))
     if not checks:
         rep.add("4. 产物字节", True, "dist/ 里没有 darwin 产物", skip=True)
         return
     bad = []
-    for want, name, mib in checks:
-        if f"{mib:.1f}" != want:
-            bad.append(f"{name} 实测 {mib:.1f} MiB，README 写 {want}")
+    for want_mib, name, mib in checks:
+        if f"{mib:.1f}" != want_mib:
+            bad.append(f"{name} 实测 {mib:.1f} MiB，README 写 {want_mib}")
     detail = "；".join(f"{n.split('/')[-1]} {mib:.1f} MiB" for _, n, mib in checks)
     if bad:
         rep.add("4. 产物字节", False, " / ".join(bad))
@@ -309,18 +339,32 @@ def check_artifact_bytes(rep):
 
 # ---------------------------------------------------------------- 5. 延迟带负载
 
+def text_lines(rel, text):
+    """按行给检查器用：markdown 一行一行看；HTML 先按块拆行（表格一行就是一条 <tr>）。
+
+    2026-12-09 审查：站点的读数在表格里（`<td>召回 p50</td><td>30 ms</td><td>33 ms</td>`），
+    以前直接把 HTML 原文按 \\n 切 —— 整张表挤在一行、标签夹在数字之间，`p50 … ms` 永远匹配不上，
+    于是站点上手写的延迟读数没有任何断言。按 </tr></p></li></div> 拆行后单词紧邻数字，正则才看得见。
+    """
+    if not rel.endswith((".html", ".htm")):
+        return text.split("\n")
+    t = re.sub(r"(?i)</(?:tr|p|li|div|section|h[1-6]|details|summary|table|thead|tbody|ul)\s*>", "\n", text)
+    t = re.sub(r"<[^>]+>", " ", t)
+    return [ln.strip() for ln in t.split("\n")]
+
+
 def check_latency_load(rep):
     bad = []
-    for rel in PROSE + FACE:
+    for rel in PROSE + face_files():
         text = read(rel)
         if text is None:
             continue
-        lines = text.split("\n")
+        lines = text_lines(rel, text)
         for i, line in enumerate(lines):
             # 命中串里带 +/~/≤/→ 的一律不是"读数"（增量、预算区间、红线承诺），跳过
             hit = False
             for m in LATENCY_RX.finditer(line):
-                if not re.search(r"[+~≤>→]", m.group(0)):
+                if not re.search(r"[+~≤≥>→]", m.group(0)):
                     hit = True
             if not hit:
                 continue

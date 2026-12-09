@@ -184,9 +184,11 @@ func benchAutoCmd() *cobra.Command {
 
 // autoBenchReport 把子命令输出整理成要打的文本。
 //
-// quiet（maintain 用）只保留六类行：每集「合计」、失败、⚠ 开头（机器负载 / 重排被拦、
+// quiet（maintain 用）只保留七类行：每集「合计」、失败、⚠ 开头（机器负载 / 重排被拦、
 // 降级）、「跳过」、「未计入分母」、「不可归因」—— 前两类回答"跑出多少"，后四类回答
-// "这组数可不可信"，后台日志两样都要有。其余明细（分类表、漏召归因）丢掉；非 quiet 原样输出。
+// "这组数可不可信"，后台日志两样都要有；另加 `[doc]`（文档集的成绩行，见 docTotalLine：
+// 它把「合计」那格换成了 hit@1/3/8 的数字，**不含「合计」字样**，只靠上面那六类会被整行过滤掉）。
+// 其余明细（分类表、漏召归因）丢掉；非 quiet 原样输出。
 func autoBenchReport(buf string, quiet bool) string {
 	if !quiet {
 		return buf
@@ -201,6 +203,10 @@ func autoBenchReport(buf string, quiet bool) string {
 		case strings.HasPrefix(t, "⚠"):
 			keep = append(keep, ln)
 		case strings.Contains(t, "合计"):
+			keep = append(keep, ln)
+		case strings.Contains(t, "[doc]"):
+			// 文档集的合计行被 docTotalLine 改写成 `doc-30.jsonl [doc] 11/19/26 MRR 0.52（…）`，
+			// 里面没有「合计」二字 —— 不单列这一条，quiet 下这套集就彻底从后台日志里消失。
 			keep = append(keep, ln)
 		case strings.Contains(t, "失败"):
 			keep = append(keep, ln)

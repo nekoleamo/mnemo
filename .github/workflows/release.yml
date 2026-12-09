@@ -165,31 +165,36 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: 配 SSH（Gitee 部署公钥）
+      - name: 配凭据（Gitee 令牌，走 HTTPS 而不是 SSH）
         env:
-          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
-          if [ -z "${GITEE_SSH_KEY}" ]; then
-            echo "::error::缺 GITEE_SSH_KEY：三仓代码/清单镜像未跑（附件镜像不受影响）。"
-            echo "::error::在 Gitee 加一把只对这三个仓库有写权限的部署公钥，私钥放本仓库 secret GITEE_SSH_KEY。"
+          # 2026-12-09 起走 HTTPS + 令牌（以前是 SSH 部署公钥）：
+          #   ① 本机实测 HTTPS 令牌 push 可用（`git push --dry-run` → up-to-date）；
+          #   ② SSH 那边要 `ssh-keyscan` 写 known_hosts（无校验的 TOFU，中间人可接管 push），
+          #      而且 GitHub runner 到 gitee.com:22 是否可达不由我们控制 —— 上一版发版正是在
+          #      「配 SSH」那一步无输出地 exit 1（stderr 被 2>/dev/null 吞了），镜像整段没跑。
+          # 令牌从 URL 进 git，日志里会被 Actions 自动打码；不要 echo 它。
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "::error::缺 GITEE_TOKEN：三仓代码/清单镜像未跑（附件镜像不受影响）。"
+            echo "::error::到 Gitee → 设置 → 私人令牌（勾 projects）建一个，加到本仓库 secret GITEE_TOKEN。"
             exit 1
           fi
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "${GITEE_SSH_KEY}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -t ed25519 gitee.com >> ~/.ssh/known_hosts 2>/dev/null
           git config --global user.name "mnemo release bot"
           git config --global user.email "noreply@localhost"
+          git config --global advice.detachedHead false
 
       - name: 主仓 refs 镜像
         env:
           GITEE_USER: ${{ secrets.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           user="${GITEE_USER:-null_593_5354}"
           # 不用 `git push --mirror`：它连 refs/remotes/origin/* 一起推，而 Gitee 拒绝 hidden ref
           # （`! [remote rejected] origin/main`），结局是"refs 都上去了但退出码 1"。
           # 显式 refspec + --prune：分支与 tag 全量对齐，远端多出来的分支跟着删。
-          git push --force --prune "git@gitee.com:${user}/mnemo.git" \
+          remote="https://${user}:${GITEE_TOKEN}@gitee.com/${user}/mnemo.git"
+          git push --force --prune "$remote" \
             "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
 
       - name: 渲染 Gitee 版清单（哈希取自本次 release 的 SHA256SUMS）
@@ -206,6 +211,7 @@ jobs:
       - name: 提交清单到 Gitee 的 tap / bucket
         env:
           GITEE_USER: ${{ secrets.GITEE_USER }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           set -eu
           user="${GITEE_USER:-null_593_5354}"
@@ -213,16 +219,19 @@ jobs:
           publish() { # <仓库> <目标路径> <源文件>
             local repo="$1" dst="$2" src="$3" dir
             dir="$(mktemp -d)"
-            git clone -q "git@gitee.com:${user}/${repo}.git" "$dir/repo"
+            git clone -q "https://${user}:${GITEE_TOKEN}@gitee.com/${user}/${repo}.git" "$dir/repo"
             mkdir -p "$(dirname "$dir/repo/$dst")"
             cp "$src" "$dir/repo/$dst"
-            if git -C "$dir/repo" diff --quiet; then
+            # 用 git status 判，不用 `git diff --quiet`（2026-12-09 审查）：目标文件在清单仓里
+            # 尚不存在时（新建 tap/bucket 或换路径），diff 对未跟踪文件恒返回 0 → 打印
+            # "已是本次内容，跳过" 且不提交，镜像清单永远建不出来。
+            if [ -z "$(git -C "$dir/repo" status --porcelain -- "$dst")" ]; then
               echo "· ${repo}: 清单已是本次内容，跳过"
               rm -rf "$dir"; return 0
             fi
             git -C "$dir/repo" add "$dst"
             git -C "$dir/repo" commit -q -m "清单: ${ver}（Gitee 版，由 gen-packaging.sh --mirror gitee 渲染）"
-            git -C "$dir/repo" push -q origin HEAD
+            git -C "$dir/repo" push -q "https://${user}:${GITEE_TOKEN}@gitee.com/${user}/${repo}.git" HEAD
             echo "· ${repo}: 已更新 $dst"
             rm -rf "$dir"
           }

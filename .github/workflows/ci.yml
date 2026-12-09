@@ -64,6 +64,15 @@ jobs:
           go build -o bin/mnemo ./cmd/mnemo
           python3 scripts/check-docs-consistency.py --offline --binary ./bin/mnemo
 
+      - name: actionlint（workflow 静态检查）
+        if: runner.os == 'Linux'
+        # 装在本机却没人跑过的门禁等于没有（2026-12-09 审查：本轮才第一次装）。
+        # 版本钉住：actionlint 自己的规则集会随版本变，漂了就会让“历史绿”变得不可比。
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" -version
+          "$(go env GOPATH)/bin/actionlint"
+
       - name: 脚本语法
         if: runner.os == 'Linux'
         run: |
@@ -118,3 +127,51 @@ jobs:
           $errs = $null
           [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path scripts/install.ps1), [ref]$null, [ref]$errs)
           if ($errs) { $errs | ForEach-Object { Write-Host $_ }; exit 1 }
+
+  # Windows 渠道的**真装**：以前 Scoop 只做到字节级校验（hash 对得上、zip 里 mnemo.exe 在根），
+  # “scoop install 能不能跑通”一直是欠账（本机没有 Windows）。这里装的不是某个 release 的
+  # 产物，而是本 job 现打的同名 zip —— 验的是“清单形状 + Scoop 语义”，不依赖 tag 是否还在。
+  scoop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 打 Windows 产物并渲染清单（用仓库里那份真模板）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $v = "0.0.0-ci"
+          New-Item -ItemType Directory -Force -Path dist/ci, dist/ci/bucket | Out-Null
+          $env:GOOS = "windows"; $env:GOARCH = "amd64"
+          go build -trimpath -tags nofips -ldflags "-s -w -X main.version=$v" -o dist/ci/mnemo.exe ./cmd/mnemo
+          Compress-Archive -Path dist/ci/mnemo.exe -DestinationPath "dist/ci/mnemo_v${v}_windows_amd64.zip" -Force
+          $zip = (Resolve-Path "dist/ci/mnemo_v${v}_windows_amd64.zip").Path
+          $hash = "sha256:" + (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $m = Get-Content packaging/scoop/mnemo.json.tmpl -Raw
+          $m = $m.Replace("@@VERSION@@", $v).Replace("@@SHA_WINDOWS_AMD64@@", $hash)
+          $fileUrl = "file:///" + ($zip -replace '\\', '/')
+          $m = [regex]::Replace($m, '"url":\s*"[^"]+"', '"url": "' + $fileUrl + '"')
+          Set-Content -NoNewline -Path dist/ci/bucket/mnemo.json -Value $m
+          Get-Content dist/ci/bucket/mnemo.json
+
+      - name: scoop install + 跑一次 version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          iwr -useb get.scoop.sh | iex
+          scoop --version
+          scoop bucket add ci "$(Resolve-Path dist/ci/bucket)"
+          scoop install mnemo
+          $out = mnemo version
+          $out
+          if (-not ($out -match "0\.0\.0-ci")) { throw "装出来的不是本 job 刚打的产物：$out" }
+
+      - name: scoop uninstall
+        shell: pwsh
+        run: scoop uninstall mnemo

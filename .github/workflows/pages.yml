@@ -1,6 +1,11 @@
 name: pages
 
-# 官网发布：`site/**` 或两份 README 有改动就重建站点（也可手动触发）。
+# 官网发布：`site/**` / 两份 README 有改动就重建站点；**发版也重建** —— 站点上的版本号是
+# 构建时 `git describe --tags` 注入的，只在 site/README 变动时重建的话，一次不碰这些文件的
+# 发版之后线上就会一直显示上一个 tag（而 site/README.md 写着「线上永远等于 tag」）。
+# 发版那一路用 `release: published` 而不是 `push: tags`：push 的 `paths` 过滤器对 tag 推送
+# **同样生效**（tag 指的就是已有提交，变更集为空）→ 加了 tags 也未必触发，那是个假修。
+# 也可手动触发。
 #
 # 一次性设置（只在仓库里做一次，workflow 改不了它）：
 #   Settings → Pages → **Source = GitHub Actions**
@@ -16,6 +21,8 @@ on:
       - "README.md"
       - "README.en.md"
       - ".github/workflows/pages.yml"
+  release:
+    types: [published]   # 发版 = 版本号变了，页脚那个数字要跟着走
   workflow_dispatch:
 
 # 最小权限：只有 Pages 需要的三项。contents:read 是 checkout 的下限，
@@ -58,6 +65,8 @@ jobs:
                   p.write_text(nt, encoding="utf-8")
                   n += k
           print(f"替换 {n} 处")
+          if n == 0:
+              sys.exit("✗ 一处版本标记都没替换到：site/*.html 里的 data-version 被改动了？发出去就是旧占位号")
           PYINJ
           grep -o 'data-version>[^<]*<' site/index.html | head -2
 

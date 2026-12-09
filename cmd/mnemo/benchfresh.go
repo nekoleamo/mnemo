@@ -148,15 +148,21 @@ func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now in
 		return "retired", "已停用（不在 eval-sets.txt 白名单里），成绩只作历史参考"
 	}
 	age := time.Duration(now-b.CreatedAt) * time.Millisecond
+	// 提示里的重跑命令必须与集种类同源（2026-12-09 审查）：doc 集用会话读取器（`bench eval`）
+	// 跑只会得到 0 条并 exit 0 —— 正好是 benchkind.go 里写明要避免的静默空成绩。
+	hint := benchEvalHint()
+	if b.Tot.Kind == benchSetDoc {
+		hint = benchDocHint()
+	}
 	if total > 0 && b.SessionsAt > 0 {
 		pct := float64(total-b.SessionsAt) / float64(b.SessionsAt) * 100
 		if pct/100 > gap {
 			return "gap", fmt.Sprintf("跑的时候 %d 个会话，现在 %d 个（%+.1f%%），重跑：%s",
-				b.SessionsAt, total, pct, benchEvalHint())
+				b.SessionsAt, total, pct, hint)
 		}
 	}
 	if age > staleFor {
-		return "age", fmt.Sprintf("%s前跑的，重跑：%s", humanAge(age), benchEvalHint())
+		return "age", fmt.Sprintf("%s前跑的，重跑：%s", humanAge(age), hint)
 	}
 	return "", fmt.Sprintf("%s前跑的，当时 %d 个会话", humanAge(age), b.SessionsAt)
 }

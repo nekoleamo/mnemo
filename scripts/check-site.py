@@ -124,22 +124,42 @@ def main():
         return 1
     css = read(css_path)
 
-    # 1. 零外部资源：只检查"会加载外部东西"的属性，锚文本里的外链是正常的
+    # 1. 零外部资源：“会加载外部东西”的属性一律拦外域，<a href> 例外（文档链接不是资源）。
+    #
+    # 2026-12-09 审查：以前只看扩展名（`.css/.js/.woff/.png…`），`<script src="https://cdn.example/track">`
+    # 这种不带扩展名的统计/信标地址就能绕过去 —— 而页面承诺的是"不采集访问统计、不加载任何第三方资源"。
+    # 现在按**标签+属性**判：`src` 出现在任何元素上、或 `href` 出现在非 <a> 元素上（link/preload/iframe…），
+    # 只要是外域/协议相对就是硬伤；外链一律只看 <a href>。
     for page in pages:
         html = read(os.path.join(SITE, page))
-        offenders = []
-        for m in re.finditer(r'(?:src|href)\s*=\s*"([^"]+)"', html):
-            u = m.group(1)
-            if u.startswith(("http://", "https://")) and "github.com" not in u and "gitee.com" not in u:
-                offenders.append(u)
+        hard, soft = [], []
+        for tag_m in re.finditer(r"<([a-zA-Z][\w-]*)((?:[^>\"']|\"[^\"]*\"|'[^']*')*)>", html):
+            tag = tag_m.group(1).lower()
+            attrs = tag_m.group(2)
+            for a_m in re.finditer(r'(src|href|data-src|poster)\s*=\s*["\']([^"\']+)["\']', attrs):
+                attr, u = a_m.group(1).lower(), a_m.group(2).strip()
+                if u.startswith(("data:", "mailto:", "#")):
+                    continue
+                ext = u.startswith(("http://", "https://", "//"))
+                if not ext:
+                    continue
+                if tag == "a" and attr == "href":
+                    # 锚文本的外链不是资源：只把非白名单域名记进备注，不进硬伤
+                    if "github.com" not in u and "gitee.com" not in u:
+                        soft.append(u)
+                    continue
+                hard.append(f"<{tag} {attr}={u}>")
+        # 行内 style / <style> 里的 url(...) 同样算资源
         for m in re.finditer(r'url\(\s*["\']?([^)"\']+)', html):
-            u = m.group(1)
-            if u.startswith(("http://", "https://")):
-                offenders.append(u)
-        # 外部样式/脚本就是硬伤；<a href> 指向 GitHub/Gitee 是文档链接，放行
-        hard = [u for u in offenders if re.search(r"\.(css|js|woff2?|ttf|png|jpg|svg)$", u)]
-        add(f"零外部资源 · {page}", not hard,
-            "没有任何外域样式/脚本/字体/图片" if not hard else f"外域资源：{hard[:3]}")
+            u = m.group(1).strip()
+            if u.startswith(("http://", "https://", "//")):
+                hard.append(f"url({u})")
+        detail = "没有任何外域样式/脚本/字体/图片"
+        if hard:
+            detail = f"外域资源：{hard[:3]}"
+        elif soft:
+            detail += f"（锚文本外链 {len(soft)} 处，非资源）"
+        add(f"零外部资源 · {page}", not hard, detail)
 
     # 2. 对比度
     for label, fg, bg, need in PAIRS:

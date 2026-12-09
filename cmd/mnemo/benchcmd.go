@@ -1295,6 +1295,17 @@ func benchEvalHint() string {
 	return "先 `mnemo db backup --out <快照>`，再 `mnemo bench eval --db <快照> --set <集> --save`，然后 `mnemo bench baseline --promote <快照>`"
 }
 
+// benchDocHint 文档集的重跑链条（`doc-30` 这类真值是文件，不吃会话读取器）。
+//
+// 为什么单列（2026-12-09 审查）：doc 集已进 `benchScores`，过期提示以前无差别地给 `bench eval` ——
+// 那会用会话读取器读一个文档集，得到 0 条并 exit 0，人在日志里看到的是一组“新成绩”。
+// 另外先点名索引：`defaultExcludes` 只影响**新**索引，旧脏行（.pi / site 那类）不会自动消失，
+// 脏索引上量的 doc-30 会比真值低两条（2026-12-09 实测 11/17/24 vs 11/19/26）。
+func benchDocHint() string {
+	return "先 `mnemo db backup --out <快照>`，再 `mnemo bench doc --db <快照> --set <集> --save`，然后 `mnemo bench baseline --promote <快照>`" +
+		"（索引脏就先 `mnemo doc rm --all` → `doc index .` → `vector build --kind doc`）"
+}
+
 // absSetPath 把评测集路径统一成绝对路径（`bench eval` / `bench doc` 落库共用）。
 //
 // 同集混存相对与绝对路径，在 doctor 与趋势页里就是两行（同名、互为“旧成绩”）。
