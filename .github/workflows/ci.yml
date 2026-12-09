@@ -183,4 +183,8 @@ jobs:
 
       - name: scoop uninstall
         shell: pwsh
-        run: scoop uninstall mnemo
+        run: |
+          # 新 step 不继承上一步的 PATH（安装脚本只改当前会话的 $env:PATH）
+          $env:PATH = "$HOME\scoop\shims;$env:PATH"
+          scoop uninstall mnemo
+          if (Get-Command mnemo -ErrorAction SilentlyContinue) { throw "卸载后 mnemo 仍在 PATH 里" }
