@@ -27,8 +27,12 @@ import (
 // 883 段，30 条里 17 条 phrase 已被复制）。注意 `doc rm <子目录>` 是 no-op、
 // `doc index --exclude` 不持久（maintain 重索引时不带 Excludes），排除只能落在
 // 这张表里。
+//
+// `.backups` 同理：它是仓内归档（旧版 CHANGELOG 全文、退役方案的拷贝），带真实读数与题面片段。
+// 2026-12-09 实测：把 1043 行的旧 CHANGELOG 归档进去后，下一次 `doc index .` 就把它收进了
+// 文档层 —— 与“仓内不建 docs/archive”是同一条理由，只是换了个目录名。
 var defaultExcludes = []string{
-	".git", ".pi", "node_modules", "dist", "build", "vendor", ".venv", "venv",
+	".git", ".pi", ".backups", "node_modules", "dist", "build", "vendor", ".venv", "venv",
 	"__pycache__", ".next", ".cache", "target", "bin", "obj", "Pods",
 }
 

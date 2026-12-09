@@ -5,80 +5,42 @@
 ## 跑起来
 
 ```bash
-go build -trimpath -ldflags="-s -w" -o ./bin/mnemo ./cmd/mnemo
+go build -trimpath -tags nofips -ldflags="-s -w" -o ./bin/mnemo ./cmd/mnemo
 go vet ./... && gofmt -l . && staticcheck ./... && go test ./...
 ```
 
-CI（`.github/workflows/ci.yml`）跑同样这四条，两个平台：`ubuntu-latest` 与 `macos-latest`。
-**提 PR 前请本地全绿**；`gofmt -l .` 有输出就是没格式化。
+CI 跑同样这几条（ubuntu + macos）。`gofmt -l .` 有输出就是没格式化；staticcheck 要与 Go 配对
+（CI 固定 `staticcheck@2026.2.2`，旧版报 `export data version` 这种假错，装错了也不提醒你）。
 
-> **staticcheck 的版本要与 Go 版本配对**。旧版 staticcheck 读不了新 Go 的导出数据，报的是
-> `internal error in importing … export data version 5 is greater than maximum supported version 2`，
-> 不是代码问题；装了也不报错就会变成"本地静默跳过、CI 才发现"（v0.3.0 就这么返工过一次）。
-> 现在 CI 固定 `staticcheck@2026.2.2`（配 Go 1.27），本地装同一个版本：
-> `go install honnef.co/go/tools/cmd/staticcheck@2026.2.2 && staticcheck -version`。
-
-## 跑测试的两个坑（都踩过）
-
-```bash
-go test ./...        # 25 包全绿，全量约 60 s
-```
-
-1. **测试绝不能真的跑后台维护**。`inject`/`mcp` 路径里有"顺带维护"的 spawn（`Setsid` 脱离），
-   用例走到那里就会拉起一个继承真实 `$HOME` 的 `mnemo maintain` 子进程，开始索引你本机的
-   `~/.pi/agent/sessions`。2026-11-27 实测：一次 `go test ./cmd/mnemo` 留下 **86 个**这样的孤儿、
-   合计 **约 600% CPU**（6 个核跑满），表现是"一改代码整机卡住"。现在 `TestMain` 钉住
-   `MNEMO_MAINT=0 / MNEMO_AUTODETECT=0 / MNEMO_REFRESH_DERIVED=0`，**别删那三行**（有守卫用例盯着）。
-2. **不要并行跑多个 `go test ./...`**。每个包会起自己的测试二进制，叠加起来同样是几个核；
-   要并行看结果就用 `go test ./... -p 4`。
+**跑测试的两个坑**：
+1. **测试绝不能真的起后台维护**：`inject` / `mcp` 会 spawn 脱离的 `mnemo maintain`，继承真实 `$HOME`
+   后开始索引你的 `~/.pi`（实测一次 `go test ./cmd/mnemo` 留下 86 个孤儿、约 600% CPU）。`TestMain`
+   钉住 `MNEMO_MAINT=0 / MNEMO_AUTODETECT=0 / MNEMO_REFRESH_DERIVED=0`，**别删那三行**（有守卫用例盯着）。
+2. **别并行跑多个 `go test ./...`**：每个包起自己的测试二进制，叠加就是几个核；要并行用 `-p 4`。
 
 ## 改行为要带证据
 
-这个仓里绝大多数默认值是量出来的，不是拍的（方法论与**已被验证无效的方向**在
-[`docs/方法-评测与调参.md`](docs/方法-评测与调参.md)）。所以：
+默认值大多是量出来的，不是拍的（方法论与**已验证无效的方向**见 [docs/方法-评测与调参.md](docs/方法-评测与调参.md)）。
+改召回/排序/门限要给前后指标，至少覆盖 `needles-950`、`paraphrase-60`、`xling-69`、`notes-20`、
+`en-80`、`en-holdout`，**两档各跑一遍**（只测 pro 会得出"某条通道可以删"的相反结论）；新增能力
+通道在 `internal/tier` 登记它要不要模型；被否掉的方案写进上面那篇 §三并标"别再重试"。
 
-- **改召回/排序/权重/门限**：给出改动前后的指标，至少覆盖 `needles-950`、`paraphrase-60`、
-  `xling-69`、`notes-20`、`en-80`、`en-holdout`。单集单指标变好不算数 —— 有过"复述涨了、笔记塌了"的先例。
-- **新增能力通道**：在 `internal/tier` 登记它要不要模型。base 档的承诺是"全程零模型"，
-  这条边界是可枚举、可测试的，不要绕开。
-- **负结果也要写**：被否决的方案写进 [`docs/方法-评测与调参.md`](docs/方法-评测与调参.md) §三，标清"别再重试"。这比只记成功更有用。
+## 四条硬约束
 
-## 两条硬约束
+1. **base 档零模型**：默认配置下召回不联网、不常驻服务、不调模型。绕开它要给出评测数字。
+2. **不打印评测题面**：评测集从真实会话造，题面落进文档那套集就永久被污染 —— 写完跑
+   `python3 scripts/scrub-eval-from-docs.py --dry`（应报 0 处）。
+3. **数字只落一处**：新读数写 `docs/实测与基线.md`，其余文档只引用它（同一条数出现两处时基线页算现状）。
+4. **官网零外部资源**：`site/` 不用 CDN、不引第三方字体、不加载统计；版本号由 workflow 按 tag 注入。
 
-1. **base 档零模型**：默认配置下召回不联网、不常驻服务、不调模型。
-2. **不打印评测题面**：评测集是从真实会话造的题；题面一旦落进会话或文档，那套集就永久被污染。
-   写文档后用 `python3 scripts/scrub-eval-from-docs.py --dry` 自检（应报 0 处）。
+## 中文是正文，英文是门面
 
-## 代码风格
+`README.md` 与 `docs/*.md` 是事实源；`README.en.md` 与 `docs/en/` 三篇只做入口，两边的数字必须
+**逐字同串**；专题文档不翻译，链回中文并注明 deep dives stay Chinese-only。
 
-- 中文注释，解释**为什么**（踩过的坑、被否掉的做法），不复述代码在做什么。
-- 优先标准库与已有的 6 个直接依赖（`modernc.org/sqlite`、`cobra`、`klauspost/compress`、`yaml.v3`、
-  `BurntSushi/toml`、`golang.org/x/sys`）。新增依赖需要在 PR 里说明为什么标准库不够。
-- 界面（`cmd/mnemo/ui/`）不引前端框架、不引 CDN：模板 + 原生 JS + `go:embed`，`go build` 即用。
+`.gitignore` 里有注释，别以为 clone 少了文件：`mnemo.db`（会话原文）、`bench/golden/*.jsonl`
+（真实会话造的集）、`dist/` + `bin/`（产物，`scripts/package.sh` 重造）都不入库。`CHANGELOG.md`
+只留最近三版，更早的记录在作者本机 `.backups/`（带真实语料，不随仓库发布），一览表是索引。
 
-## 提 issue
-
-带上：`mnemo version`、`mnemo doctor` 的输出（会脱敏，但请自己扫一眼有没有不想公开的路径）、
-以及最小复现命令。造数据请用 `mnemo ingest` 灌假数据，别贴真实会话原文。
-
-## 不随仓库分发的三样
-
-`.gitignore` 里有注释，别以为 clone 时少文件了：
-
-| 不分发 | 为什么 |
-|---|---|
-| `mnemo.db` | 会话原文是本机隐私；`mnemo index` 从你自己的 harness 目录重建 |
-| `bench/golden/*.jsonl` | 评测集从**真实会话**造，含个人路径和会话标题；生成器在代码里（`mnemo bench needles`） |
-| `dist/`、`bin/` | 发布产物；`scripts/package.sh` 一条命令重造，CI 跑的也是同一条命令 |
-
-## 提交前
-
-```bash
-go test ./...                        # 全包全绿（全量约 60 s）
-go vet ./... && staticcheck ./... && gofmt -l .
-bash scripts/package.sh v0.2.0       # 五平台 tar.gz + Windows zip + SHA256SUMS → dist/（超 20 MiB 会 fail）
-```
-
-新增召回通道前先读 [docs/方法-评测与调参.md](docs/方法-评测与调参.md) §三（已验证无效的方向，别重开）；
-改权重或阈值要写清「先验 + 校准流程」，不能只写一个数；
-改行为要跑全量评测集 + `bench inject --save` + `bench verify`，**两档各跑一遍** —— 口径没变才算没变。
+提 issue 请带上 `mnemo version`、`mnemo doctor` 的输出（会脱敏，但请自己扫一眼路径）与最小复现
+命令；造数据用 `mnemo ingest` 灌假数据，别贴真实会话原文。

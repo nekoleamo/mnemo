@@ -113,20 +113,22 @@ func TestIndexExcludesAndDryRun(t *testing.T) {
 	}
 }
 
-// TestIndexSkipsWorkflowDraftDir 工作流草稿目录 `.pi` 必须被排除。
+// TestIndexSkipsWorkflowDraftDir 草稿/归档目录（`.pi` / `.backups`）必须被排除。
 //
-// 为什么单独立一条：这些草稿会逐字复制评测集的 phrase，进了文档层就等于把
-// 答案提前写进索引（doc-30 有 17 条被自己抢答），而 maintain 走的是不带
-// Excludes 的重索引 —— 排除只能落在 defaultExcludes，漏一个字就静默复发。
+// 为什么单独立一条：这两个目录里都是"逐字复制了评测集 phrase"的产物（.pi 有 17 条被自己
+// 抢答；.backups 是旧版 CHANGELOG 与退役方案）。进了文档层就等于把答案提前写进索引，
+// 而 maintain 走的是不带 Excludes 的重索引 —— 排除只能落在 defaultExcludes，漏一个字就静默复发。
 func TestIndexSkipsWorkflowDraftDir(t *testing.T) {
-	excluded := false
-	for _, d := range defaultExcludes {
-		if d == ".pi" {
-			excluded = true
+	for _, want := range []string{".pi", ".backups"} {
+		found := false
+		for _, d := range defaultExcludes {
+			if d == want {
+				found = true
+			}
 		}
-	}
-	if !excluded {
-		t.Fatal("defaultExcludes 里必须有 .pi")
+		if !found {
+			t.Fatalf("defaultExcludes 里必须有 %s", want)
+		}
 	}
 
 	dir := t.TempDir()
@@ -143,6 +145,7 @@ func TestIndexSkipsWorkflowDraftDir(t *testing.T) {
 	mustWrite("keep.md", "# 保留\n\n给人查的文档。\n")
 	mustWrite(".pi/wf/tasks/t1.md", "# 任务卡\n\n这里会抄评测集的 phrase。\n")
 	mustWrite(".pi/wf/tasks/t1.json", "{\"phrase\":\"632 B\"}\n")
+	mustWrite(".backups/CHANGELOG-完整.md", "# 旧 CHANGELOG\n\n632 B / 11/18/25\n")
 
 	db := newDB(t)
 	res, err := Index(db, Opt{Root: dir})
@@ -161,14 +164,17 @@ func TestIndexSkipsWorkflowDraftDir(t *testing.T) {
 			t.Fatalf(".pi 下的文件不该进文档层：%s", d.Rel)
 		}
 	}
-	skipped := false
-	for _, p := range res.SkippedDirs {
-		if filepath.Base(p) == ".pi" {
-			skipped = true
+	// 两个目录都要出现在"跳过的目录"里：只断言 .pi 的话，.backups 被漏掉也不会有人发现
+	for _, want := range []string{".pi", ".backups"} {
+		skipped := false
+		for _, p := range res.SkippedDirs {
+			if filepath.Base(p) == want {
+				skipped = true
+			}
 		}
-	}
-	if !skipped {
-		t.Fatalf("遍历时应把 .pi 当排除目录跳过：%v", res.SkippedDirs)
+		if !skipped {
+			t.Fatalf("遍历时应把 %s 当排除目录跳过：%v", want, res.SkippedDirs)
+		}
 	}
 }
 
