@@ -65,16 +65,33 @@ jobs:
       - name: 分发清单（homebrew / scoop 模板渲染）
         run: bash scripts/gen-packaging.sh "${GITHUB_REF_NAME}"
 
-      - name: 发布
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: false
-          generate_release_notes: true
-          files: |
-            dist/${{ github.ref_name }}/*.tar.gz
-            dist/${{ github.ref_name }}/*.zip
-            dist/${{ github.ref_name }}/SHA256SUMS
-            dist/${{ github.ref_name }}/install.sh
-            dist/${{ github.ref_name }}/install.ps1
-            dist/${{ github.ref_name }}/packaging/mnemo.rb
-            dist/${{ github.ref_name }}/packaging/mnemo.json
+      # 唯一的发布者（2026-12-09 审查 high）：本地 `publish.sh` 不再建 release ——
+      # 两条路都会 package，而 ldflags.sh 把 builtAt 打进二进制，两边 sha256 必然不同，
+      # 同名资产互相覆盖时 Homebrew/Scoop 清单里的哈希就会与托管产物对不上。
+      #
+      # 发布说明同理（2026-12-09 审查 low）：正文以**仓库里**的 `docs/releases/<tag>.md` 为准
+      # （以前手写说明放在 gitignore 的 dist/ 下，CI 根本读不到，用户看到的是自动生成的
+      # commit 列表）。仓库里没有这个文件时才退回 GitHub 自动生成。
+      - name: 发布（说明取 docs/releases/<tag>.md，没有就自动生成）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          ver="${GITHUB_REF_NAME}"
+          notes="docs/releases/${ver}.md"
+          args=(--title "mnemo ${ver}")
+          if [ -f "$notes" ]; then
+            args+=(--notes-file "$notes")
+            echo "发布说明：$notes"
+          else
+            args+=(--generate-notes)
+            echo "没有 docs/releases/${ver}.md → 用 GitHub 自动生成的说明"
+          fi
+          gh release create "$ver" "${args[@]}" \
+            dist/"${ver}"/*.tar.gz \
+            dist/"${ver}"/*.zip \
+            dist/"${ver}"/SHA256SUMS \
+            dist/"${ver}"/install.sh \
+            dist/"${ver}"/install.ps1 \
+            dist/"${ver}"/packaging/mnemo.rb \
+            dist/"${ver}"/packaging/mnemo.json

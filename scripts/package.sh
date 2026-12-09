@@ -17,18 +17,14 @@ ver="${1:-$(git describe --tags --always --dirty 2>/dev/null || echo 0.0.1-dev)}
 ldflags="$(sh scripts/ldflags.sh "$ver")"
 out="dist/${ver}"
 
-# 已有的 RELEASE-NOTES.md 要保住（2026-12-09 踩到）：这个脚本整目录 rm -rf，手写的发布说明
-# 会被悄悄删掉，而 `publish.sh` 正是读 dist/<tag>/RELEASE-NOTES.md 当 release notes。
-notes_bak=""
-if [ -f "$out/RELEASE-NOTES.md" ]; then
-  notes_bak="$(mktemp)"
-  cp "$out/RELEASE-NOTES.md" "$notes_bak"
-fi
 rm -rf "$out"
 mkdir -p "$out"
-if [ -n "$notes_bak" ]; then
-  cp "$notes_bak" "$out/RELEASE-NOTES.md"
-  rm -f "$notes_bak"
+# 发布说明以**仓库里**的 `docs/releases/<版本>.md` 为准（2026-12-09 审查）：以前靠"先写进
+# dist/ 再被这个脚本保住"，可 dist/ 是 gitignore 的 —— 写没写只有本机知道，CI 上更是拿不到，
+# 于是走 CI 发布时用户看到的是自动生成的 commit 列表。现在只有一个来源（入库的那份），
+# 这里拷贝只是让本地能顺手看一眼；release.yml 用 `--notes-file` 读仓库那份。
+if [ -f "docs/releases/${ver}.md" ]; then
+  cp "docs/releases/${ver}.md" "$out/RELEASE-NOTES.md"
 fi
 outabs="$(cd "$out" && pwd)"
 
@@ -86,9 +82,9 @@ echo
 echo "产物目录：$out"
 ls -1sh "$out"
 echo
-echo "下一步（发布动作刻意不放进本脚本：建 release 不可逆，值得人看一眼产物）："
-echo "  1. git tag -a ${ver} -m '...' && git push origin main && git push origin ${ver}"
-echo "  2. gh release create ${ver} --title '...' --notes-file /tmp/release-notes-${ver}.md"
-echo "       ${out}/*.tar.gz ${out}/*.zip ${out}/SHA256SUMS ${out}/install.sh ${out}/install.ps1"
-echo "  3. bash scripts/gen-packaging.sh ${ver}   # 渲染 homebrew formula + scoop 清单（带真实 sha256）"
+echo "下一步（发布动作刻意不放进本脚本：tag 推上去就是不可逆的公开）："
+echo "  1. 写发布说明：docs/releases/${ver}.md（仓库里那份是唯一来源，CI 用它当 release 正文）"
+echo "  2. git tag -a ${ver} -m '...' && bash scripts/publish.sh ${ver} --yes"
+echo "     —— 推 main+tag 后**由 CI 发布**（release.yml：重打包 → 校验 → 渲染清单 → 建 release）"
+echo "  3. bash scripts/gen-packaging.sh ${ver}   # 本地预览 homebrew/scoop 清单（CI 里同样会渲染上传）"
 

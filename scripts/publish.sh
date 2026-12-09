@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# 发布（维护者用）：建远端仓库 → 推 main 与 tag → 上传 dist 产物做成 release。
+# 发布（维护者用）：建远端仓库（首次）→ 推 main 与 tag → **发布由 CI 完成**。
+#
+# 为什么发布动作在 CI 而不在这里（2026-12-09 审查 high）：tag push 会触发
+# `.github/workflows/release.yml`，它同样 package → 校验 → 渲染 Homebrew/Scoop 清单 → 建 release。
+# 两条路径上传**同名资产**，而 scripts/ldflags.sh 把 builtAt 打进二进制 —— 两边字节与 sha256
+# 必然不同；谁后传谁赢，清单里的哈希就可能与真正托管的 tar.gz 对不上（`brew install` 直接
+# 校验失败，而那正是 README 标 ✅ 的渠道）。现在只有一个发布者：CI。
 #
 # **默认是干跑**：不带 --yes 只打印将要执行的命令，不做任何远端操作。
 # 原因很直白——这条链一步走错就是「不可逆的公开」：推上去的提交与产物会留在别人的缓存里。
@@ -26,7 +32,8 @@ yes=0
 
 dist="dist/${tag}"
 [ -d "$dist" ] || { echo "找不到产物目录 ${dist}，先跑 scripts/package.sh ${tag}" >&2; exit 1; }
-[ -f "${dist}/SHA256SUMS" ] || { echo "缺 ${dist}/SHA256SUMS" >&2; exit 1; }
+# 本地产物只作前验（编译得过、体积没超、校验和能生成）；真正发布的是 CI 构建的那份。
+[ -f "${dist}/SHA256SUMS" ] || echo "⚠ 本地没有 ${dist}/SHA256SUMS：不影响发布（CI 会构建），但少了一次打包前验" >&2
 git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || { echo "本地没有 tag ${tag}" >&2; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "工作树不干净，先提交或 stash" >&2; exit 1; }
 
@@ -106,30 +113,17 @@ echo "步骤 2/3 推 main 与 ${tag}"
 run git push -u origin main
 run git push origin "${tag}"
 
-echo "步骤 3/3 建 release 并上传产物"
-# 发布说明：默认用同目录的 dist/<tag>/RELEASE-NOTES.md（由维护者先写好），没有就退回一句占位。
-# 产物要**全传**：tar.gz + Windows zip + 两个安装脚本 + 校验和 —— 少传 zip 会让 Windows 用户
-# 只能自己解 tar.gz（实测踩过）。
-assets=()
-for f in "${dist}"/*.tar.gz "${dist}"/*.zip "${dist}/SHA256SUMS" "${dist}/install.sh" "${dist}/install.ps1"; do
-  [ -e "$f" ] && assets+=("$f")
-done
-notes="${RELEASE_NOTES:-${dist}/RELEASE-NOTES.md}"
-if command -v gh >/dev/null 2>&1; then
-  if [ "$yes" = 1 ]; then
-    if [ -f "$notes" ]; then
-      gh release create "${tag}" "${assets[@]}" --title "mnemo ${tag}" --notes-file "$notes"
-    else
-      gh release create "${tag}" "${assets[@]}" --title "mnemo ${tag}" --notes-file /dev/stdin <<'NOTE'
-详见 docs/ 与 README。产物为纯静态二进制，解包后 `./mnemo init && ./mnemo index` 即可。
+echo "步骤 3/3 交给 CI 发布"
+cat <<'NOTE'
+发布产物由 CI 构建并上传（本地 dist/ 只用来自验，**别手工上传**）：
+  为什么：CI 那边也跑 package.sh，而 scripts/ldflags.sh 把 builtAt 打进二进制 ——
+  两边的 tar.gz 字节与 sha256 必然不同。两条路同时传同名资产，清单里的哈希就可能
+  与真正托管的那份对不上（`brew install` 会直接校验失败）。所以只留一个发布者：CI。
+
+  · 看进度：gh run watch        · 列表：gh run list --workflow=release.yml
+  · 发布说明：docs/releases/<tag>.md（仓库里有就用它，没有就 GitHub 自动生成）
+  · 镜像到 Gitee 等：下载 CI 产出的 release 资产再上传，别覆盖 GitHub 上那份
 NOTE
-    fi
-  else
-    echo "  gh release create ${tag} ${assets[*]} --title \"mnemo ${tag}\" --notes-file ${notes}"
-  fi
-else
-  echo "  没有 gh：到托管平台手动建 release ${tag}，上传 ${dist}/*.tar.gz 与 SHA256SUMS"
-fi
 
 # 发布后必须重钉（2026-12-08 审查）：地板身份是「版本 + commit」，新构建与旧成绩全部失配 ——
 # doctor 会报"本版本没有成绩、表暂时无法核对"，`--md` 空表、`--write-doc` 拒写。
