@@ -624,25 +624,22 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		// 待补数必须与 `synth export` 的候选条件同源（store.Doc2QueryBacklog）——
 		// “报告缺 95 个”与“导出了 95 个”对不上就又是一个假数字。
 		backlog, _ := db.Doc2QueryBacklog()
+		// 这一层的覆盖率**一律只打印、不报警**（2026-12-09）：
+		// §78 实测"补 76 个会话（532 条）→ xling −2 / notes −1"并已回滚，所以"缺 X%"
+		// 不是可行动的问题 —— 而 warn 行的语义是"有动作要做"。以前的 missing>0.5 与
+		// backlog*5>total 两条 warn 会永久挂着一条催办提示，催一次花一次免费通道的钱、换来掉分。
+		// 仍然每轮打印一行：它要能回答"这一层还在不在用"（整层没了 n==0，措辞不同）。
 		switch missing := float64(total-n) / float64(total); {
 		case n == 0:
 			fmt.Fprintln(out, "· Doc2Query 未导入（复述/释义类召回会明显变差；要的话：mnemo synth export → 离线生成 → synth import）")
 		case missing > 0.5:
-			warn("Doc2Query 覆盖只剩 %d/%d 个会话（缺 %.0f%%）→ mnemo synth export → 离线生成 → synth import", n, total, missing*100)
+			fmt.Fprintf(out, "· Doc2Query 覆盖 %d/%d 个会话（缺 %.0f%%）—— §78 已裁定不补（补了掉分），只作覆盖率参考\n",
+				n, total, missing*100)
 		default:
 			ok("Doc2Query 合成问 覆盖 %d/%d 个会话（%s构建）", n, total, agoText(builtAt))
 		}
 		if backlog > 0 && n > 0 {
-			// 覆盖率缺口**不再催补**：§78 实测"补 76 个会话（532 条）→ xling −2 / notes −1"，
-			// 已回滚。这条数字留着是为了"整层没了"能被看见（missing>0.5 那条 warn），
-			// 而不是让人每次看到都想再补一遍 —— 催一次花一次免费通道的钱，换来的是掉分。
-			msg := "Doc2Query 待补 %d 个会话（base 档唯一的复述类通道；§78 已裁定不补：补了会掉分，只作覆盖率参考）"
-			if backlog*5 > total {
-				// 已经在用、且缺一大块：这才是“悄悄变差”的那种信号
-				warn(msg, backlog)
-			} else {
-				fmt.Fprintf(out, "· "+msg+"\n", backlog)
-			}
+			fmt.Fprintf(out, "· Doc2Query 待补 %d 个会话（base 档唯一的复述类通道；§78 已裁定不补：补了会掉分，只作覆盖率参考）\n", backlog)
 		}
 	}
 }

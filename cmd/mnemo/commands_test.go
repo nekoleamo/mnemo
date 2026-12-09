@@ -743,25 +743,30 @@ func TestDoctorDoc2QueryLayer(t *testing.T) {
 		t.Fatalf("应报覆盖数:\n%s", out)
 	}
 
-	// 3) 只剩零头：要报警告（10 个会话只覆盖 1 个 = 90% 缺失）
+	// 3) 只剩零头：**只打印不报警**（10 个会话只覆盖 1 个 = 90% 缺失）
+	//
+	// 2026-12-09 改：§78 已裁定不补 Doc2Query（补了掉分），而 warn 的语义是"有动作要做" ——
+	// 留着 warn 等于每轮催一次、花一次免费通道的钱换掉分。覆盖率仍逐轮打印（能看见"这层还在不在"）。
 	db2, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 9; i++ {
 		id := fmt.Sprintf("x%d", i)
-		if _, err := db2.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title) VALUES (?, 'pi','pi','/tmp/p',?,'会话')`, id, i+10); err != nil {
+		// project 用**已规范**的短名：写 `/tmp/p` 会顺带触发「project 不规范」那条 ⚠，
+		// 让这条用例测到别的东西上（2026-12-09 改成「覆盖低不报警」后暴露出来）
+		if _, err := db2.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title) VALUES (?, 'pi','pi','p',?,'会话')`, id, i+10); err != nil {
 			db2.Close()
 			t.Fatal(err)
 		}
 	}
 	db2.Close()
 	out, err = runCLI(t, "doctor", "--db", dbPath)
-	if err == nil {
-		t.Fatalf("覆盖只剩 10%% 时 doctor 应非 0 退出:\n%s", out)
+	if err != nil {
+		t.Fatalf("覆盖低不该让 doctor 失败（已裁定不补，不是可行动问题）:\n%s", out)
 	}
-	if !strings.Contains(out, "Doc2Query 覆盖只剩") {
-		t.Fatalf("没报 Doc2Query 覆盖不足:\n%s", out)
+	if !strings.Contains(out, "§78 已裁定不补") || !strings.Contains(out, "缺 90%") {
+		t.Fatalf("仍要打印覆盖率与 §78 口径:\n%s", out)
 	}
 }
 
