@@ -159,6 +159,20 @@ def main():
         report.append({"name": "备注 · brand-light", "ok": True,
                        "detail": f"{bl} on {pg} = {ratio(bl, pg):.2f}:1 —— 按设计只做 hover 表面，永不做文字色"})
 
+    # 2.5 两档表的表头与数据同对齐（2026-12-09 截图实测：列边界一样、文字却一个左一个居中，
+    # 看起来就是「base / pro 两列跟下面内容没对齐」。两侧任一侧改对齐都会在这里红）。
+    def tiers_align(sel):
+        m = re.search(re.escape(sel) + r"\s*\{([^}]*)\}", css)
+        if not m:
+            return None
+        t = re.search(r"text-align\s*:\s*([a-z]+)", m.group(1))
+        return t.group(1) if t else None
+
+    th_a = tiers_align(".tiers th:not(:first-child)")
+    td_a = tiers_align(".tiers td:not(:first-child)")
+    add("两档表 · 表头与数据同对齐", bool(th_a) and th_a == td_a,
+        f"th={th_a} · td={td_a}" if th_a or td_a else "两档表找不到对齐声明（.tiers th/td:not(:first-child)）")
+
     # 3. 六个区块
     for page in pages:
         html = read(os.path.join(SITE, page))

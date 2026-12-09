@@ -1512,6 +1512,10 @@ section { margin-bottom: var(--section-gap); }
 
 /* 两档对比表：第一列是"项"，后面的 base / pro 两列居中，长解释走小字 */
 .tiers th:first-child, .tiers td:first-child { text-align: left; }
+/* 表头与数据**同对齐**（2026-12-09 截图实测）：以前只给了 td 居中，th 沿用
+   `.doctable th { text-align: left }` —— 列边界一样但文字不对齐，base / pro 看起来
+   “往左偏了一大截”（像素量：表头 base 起于 x≈395，它那一列的文字居中于 x≈525~600）。 */
+.tiers th:not(:first-child) { text-align: center; }
 .tiers td:not(:first-child) { text-align: center; font-family: var(--font-mono); font-size: var(--text-control); }
 .tiers td.yes { color: var(--ink); }
 .tiers td.no { color: var(--stone); }
