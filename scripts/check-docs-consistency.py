@@ -364,13 +364,18 @@ def check_doc30(rep, db):
         return
     row = out.stdout.strip()
     if not row:
-        rep.add("6. doc-30 == 库", True, "库里没有 doc-30 成绩（等下一次重钉）", skip=True)
+        # 2026-12-09 起这是**硬断言**：doc-30 已入册（`bench auto --all` 会跑它），
+        # 重构过、有库、却一条 doc 成绩都没有，只能是真的漏跑了 —— 以前这里 "跳过"，
+        # 于是“账上有地板”这件事可以永久绿着而没人真跑。
+        rep.add("6. doc-30 == 库", False,
+                "库里没有 doc-30 成绩：`mnemo bench auto --db <活库> --all --tiers base,pro` 后 `bench baseline --write-doc`")
         return
     hit1, hit3, hit8, mrr, ver, at = row.split("|")
     if not ver.strip():
-        rep.add("6. doc-30 == 库", True,
-                f"库里那条没有版本印记（{at}），不可归因 —— 文档数 {want[0]}/{want[1]}/{want[2]}，"
-                f"库内 {hit1}/{hit3}/{hit8}；重钉后这条会变硬断言", skip=True)
+        # 没版本印记的 doc 成绩不可归因，不能当锚点（以前也走跳过）。
+        rep.add("6. doc-30 == 库", False,
+                f"库里那条 doc 成绩没有版本印记（{at}），不可归因 —— 文档数 {want[0]}/{want[1]}/{want[2]}，"
+                f"库内 {hit1}/{hit3}/{hit8}；用当前二进制的 `bench doc --save` 或 `bench auto` 重钉一次")
         return
     got = (int(hit1), int(hit3), int(hit8), round(float(mrr), 2))
     ok = got == (want[0], want[1], want[2], round(want[3], 2))
