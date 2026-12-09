@@ -128,7 +128,7 @@ cat <<'NOTE'
   与真正托管的那份对不上（`brew install` 会直接校验失败）。所以只留一个发布者：CI。
 
   · 看进度：gh run watch        · 列表：gh run list --workflow=release.yml
-  · 发布说明：docs/releases/<tag>.md（仓库里有就用它，没有就 GitHub 自动生成）
+  · 发布说明：docs/releases/<tag>.md（入库那份；缺了本脚本在前验就拦下了）
   · 镜像到 Gitee 等：下载 CI 产出的 release 资产再上传，别覆盖 GitHub 上那份
 NOTE
 
