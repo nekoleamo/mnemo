@@ -838,7 +838,7 @@ func readNeedles(path string) ([]needle, error) {
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+		if line == "" || strings.HasPrefix(line, "#") { // `#` = 集顶部的说明块，不是数据
 			continue
 		}
 		var n needle
@@ -1068,13 +1068,28 @@ func benchSweepCmd() *cobra.Command {
 			}
 			failed := 0
 			for _, f := range files {
-				if vdb != nil {
+				// 按集格式分派（真值是文件 → bench doc；真值是会话 → bench eval）。
+				// 为什么要在这里分而不是在 bench auto：--all 的清单最终都走 sweep，
+				// 而人也会直接 `bench sweep --files doc-30.jsonl` —— 分派点必须只有一个。
+				kind, kerr := benchSetKind(f)
+				if kerr != nil {
+					failed++
+					fmt.Fprintf(out, "%-24s 失败：%v\n", filepath.Base(f), kerr)
+					continue
+				}
+				// labelIssueCount 只适合会话集（它拿 expect_session 去核对污染）；文档集没有这一列。
+				if vdb != nil && kind == benchSetSession {
 					if bad, total := labelIssueCount(vdb, f); bad > 0 {
 						fmt.Fprintf(out, "%-24s ⚠ %d/%d 条真值不唯一（hit@k 不可信；mnemo bench verify --set %s --mark）\n",
 							filepath.Base(f), bad, total, f)
 					}
 				}
-				args := []string{"bench", "eval", "--db", dbPath, "--set", f}
+				var args []string
+				if kind == benchSetDoc {
+					args = []string{"bench", "doc", "--db", dbPath, "--set", f}
+				} else {
+					args = []string{"bench", "eval", "--db", dbPath, "--set", f}
+				}
 				if save {
 					args = append(args, "--save")
 				}
@@ -1096,7 +1111,12 @@ func benchSweepCmd() *cobra.Command {
 					fmt.Fprintf(out, "%-24s 跑完（没有合计行：这套集可能没有真值）\n", filepath.Base(f))
 					continue
 				}
-				fmt.Fprintf(out, "%-24s %s\n", filepath.Base(f), line)
+				tag := ""
+				if kind == benchSetDoc {
+					tag = "[doc] " // 不进 tag 的话，两层的 hit@k 在人眼里是同一个指标
+					line = docTotalLine(line)
+				}
+				fmt.Fprintf(out, "%-24s %s%s\n", filepath.Base(f), tag, line)
 			}
 			if failed > 0 {
 				return fmt.Errorf("%d/%d 套集失败（看上面每集的原因）", failed, len(files))
@@ -1155,6 +1175,21 @@ func sweepTotalLine(out string) string {
 		}
 	}
 	return ""
+}
+
+// docTotalLine 把 `bench doc` 的合计表格行（`| **合计** | … |`）
+// 改写成与会话集同款的紧凑行（如 doc-30 2026-12-09 的 `11/18/25 MRR 0.52（n=30, 66/68 ms）`）。
+//
+// sweep 每集只打一行：两层的表格列不同，原样搬 markdown 行会让一屏里两种行长相并存。
+func docTotalLine(row string) string {
+	cells := strings.Split(strings.Trim(strings.TrimSpace(row), "|"), "|")
+	if len(cells) < 7 {
+		return row // 表头变了就原样回退，不猜
+	}
+	for i := range cells {
+		cells[i] = strings.TrimSpace(strings.ReplaceAll(cells[i], "**", ""))
+	}
+	return fmt.Sprintf("%s/%s/%s MRR %s（n=%s, %s）", cells[2], cells[3], cells[4], cells[5], cells[1], cells[6])
 }
 
 // diagnoseMiss 给一条漏召归因。三类（修法完全不同）：
@@ -1314,7 +1349,7 @@ func benchBaselineCmd() *cobra.Command {
 			best := map[key]store.BenchResult{}
 			order := []key{}
 			for _, r := range all {
-				if r.Kind != "合计" {
+				if !isTotalKind(r.Kind) { // 文档集的合计行 kind='doc'，裸比 "合计" 会把它整行漏掉
 					continue
 				}
 				if setPath != "" && filepath.Base(r.Set) != filepath.Base(setPath) && r.Set != setPath {
@@ -1522,7 +1557,7 @@ func baselineRows(all []store.BenchResult, wantVersion, wantCommit, setFilter st
 	type key struct{ set, tier, mode string }
 	best := map[key]store.BenchResult{}
 	for _, r := range all {
-		if r.Kind != "合计" || !sameFloorIdentity(r, wantVersion, wantCommit) {
+		if !isTotalKind(r.Kind) || !sameFloorIdentity(r, wantVersion, wantCommit) {
 			continue
 		}
 		if setFilter != "" && filepath.Base(r.Set) != filepath.Base(setFilter) && r.Set != setFilter {
@@ -1724,6 +1759,20 @@ func baselineDocBlock(rows []baselineMatrix, when, usedVersion, usedCommit strin
 	for _, m := range rows {
 		fmt.Fprintf(&b, "| %s | %d | %s | %s |\n",
 			strings.TrimSuffix(filepath.Base(m.set), ".jsonl"), m.n, baselineCell(m.base), baselineCell(m.pro))
+	}
+	// doc 集的口径必须写在表后（表头只有 hit@1/@3/@8）：同一个词在两层里指的是两件不同的事，
+	// 不注就会被拿去跟会话集的 hit@k 算比例。只在本表真的含 doc 集时加 —— 没这套集时不添噪音。
+	hasDoc := false
+	for _, m := range rows {
+		for _, r := range []*store.BenchResult{m.base, m.pro} {
+			if r != nil && r.Kind == benchSetDoc {
+				hasDoc = true
+			}
+		}
+	}
+	if hasDoc {
+		b.WriteString("\n> 口径：`doc` 那套是文档层集 —— hit@k 指**真值文件（`rel`）出现在前 k**，不是会话命中；")
+		b.WriteString("它与上面几套的会话 hit@k **不可混比**。它由 `bench doc` 跑（`bench sweep` 按集格式自动分派）。\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

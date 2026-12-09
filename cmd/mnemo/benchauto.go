@@ -100,6 +100,11 @@ func benchAutoCmd() *cobra.Command {
 					mark := ""
 					if _, err := os.Stat(f); err != nil {
 						mark = "  ⚠ 文件不存在（真跑时这一集会失败）"
+					} else if kind, kerr := benchSetKind(f); kerr != nil {
+						mark = "  ⚠ " + kerr.Error() + "（真跑时这一集会失败）"
+					} else if kind == benchSetDoc {
+						// doc 集走 bench doc（真值是文件）；不标出来就无法解释为什么一套集 2 秒就跑完
+						mark = "  [doc 集：真值=文件，走 bench doc]"
 					}
 					fmt.Fprintf(out, "    - %s%s\n", f, mark)
 				}

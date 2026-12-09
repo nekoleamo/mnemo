@@ -126,6 +126,11 @@ func (b benchScore) Line() string {
 	if b.Tot.RerankRaw != "" {
 		s += fmt.Sprintf("（盘上 %s，已按 base 档归一）", b.Tot.RerankRaw)
 	}
+	// 文档集的 hit@k 是「真值文件出现在前 k」，不是会话命中 —— 同一个词两种指标，
+	// 不标出来就会有人拿 doc-30 的 11/18/25 跟 needles 的 647/652/655 比。
+	if b.Tot.Kind == benchSetDoc {
+		s += " · doc 集（真值=文件，hit@k 不是会话命中）"
+	}
 	return s
 }
 
@@ -176,7 +181,7 @@ func benchScores(db *store.DB) ([]benchScore, error) {
 			out = append(out, benchScore{Set: r.Set, Tier: r.Tier})
 		}
 		b := &out[i]
-		if r.Kind == "合计" {
+		if isTotalKind(r.Kind) { // 文档集的合计行 kind='doc'（见 isTotalKind）
 			b.Tot = r
 		}
 		if r.CreatedAt > b.CreatedAt {

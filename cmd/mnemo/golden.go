@@ -31,7 +31,11 @@ type goldenQuery struct {
 	LabelIssue bool `json:"label_issue,omitempty"`
 }
 
-// readGolden 读一份 JSONL 评测集（一行一条；空行跳过）。
+// readGolden 读一份 JSONL 评测集（一行一条；空行与 `#` 注释行跳过）。
+//
+// `#` 注释合法是为了让每套集的顶部能写“这套集量什么、现值多少、旧读数为什么作废”
+// （doc-30 / ent-20 / reflect-12 都有）。以前注释会让解析直接报 invalid character '#'，
+// 结果是集里每加一段说明就少一个能跑的工具（`bench eval` / `verify` / `contaminate`）。
 func readGolden(path string) ([]goldenQuery, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -43,7 +47,7 @@ func readGolden(path string) ([]goldenQuery, error) {
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		var g goldenQuery
