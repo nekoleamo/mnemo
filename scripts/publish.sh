@@ -59,14 +59,26 @@ tag_short="$(git rev-parse --short "${tag}^{commit}")"
 head_short="$(git rev-parse --short HEAD)"
 if [ "$tag_commit" != "$head_commit" ]; then
   echo "✗ tag ${tag} 不指向 HEAD（${tag_short} vs ${head_short}）：门禁验的树不是要发布的树。" >&2
-  # 已推送的 tag 可能已经挂过 release：强移会让老用户按 tag 取到与托管资产不一致的代码，
-  # 所以只对"本地还没推过"的误打建议 tag -f，其余一律建议发新版本号（2026-12-09 审查）。
-  if git ls-remote --tags origin "refs/tags/${tag}" 2>/dev/null | grep -q .; then
-    echo "  origin 上已经有 tag ${tag}（可能已发过 release）：别强移公开的 tag —— 老用户按 tag 取到的代码" >&2
-    echo "  会与已托管的产物不一致。改发一个新版本号（vX.Y.Z+1）再来；确有把握要覆盖，就手工删远端 tag 再重打。" >&2
+  # 已推送的 tag 可能已经挂过 release：强移会让老用户按 tag 取到与托管资产不一致的代码。
+  # 所以**只对能确定"本地还没推过"的 tag 建议 tag -f**，其余一律建议发新版本号（2026-12-09 审查）：
+  #   - 干跑（没给 --yes）不做任何远端操作（脚本头部的承诺），文案按"可能已发布"给；
+  #   - `git ls-remote` 的**退出码**与"输出为空"必须分开判：断网/ssh-agent 未加载/host-key
+  #     未确认时它 rc=128，把这种情况当成"远端没有"，就会对已发布的 tag 给出强移建议。
+  if [ "$yes" = 1 ] && remote="$(git ls-remote --tags origin "refs/tags/${tag}" 2>/dev/null)"; then
+    if [ -n "$remote" ]; then state=pushed; else state=local; fi
   else
-    echo "  这个 tag 还没推到 origin：重打（git tag -f -a ${tag} -m '...'）后再发；CI 发布的正是 tag 那份代码。" >&2
+    state=unknown
   fi
+  case "$state" in
+    local)
+      echo "  这个 tag 还没推到 origin：重打（git tag -f -a ${tag} -m '...'）后再发；CI 发布的正是 tag 那份代码。" >&2 ;;
+    pushed)
+      echo "  origin 上已经有 tag ${tag}（可能已发过 release）：别强移公开的 tag —— 老用户按 tag 取到的代码" >&2
+      echo "  会与已托管的产物不一致。改发一个新版本号（vX.Y.Z+1）再来；确有把握要覆盖，就手工删远端 tag 再重打。" >&2 ;;
+    *)
+      echo "  没法确认 origin 上有没有这个 tag（干跑不碰远端，或 ls-remote 失败）：按**已发布**处理 ——" >&2
+      echo "  别强移公开的 tag；要覆盖请先手工删远端那个，否则改发一个新版本号。" >&2 ;;
+  esac
   exit 1
 fi
 
