@@ -35,13 +35,13 @@ dist="dist/${tag}"
 # 本地产物只作前验（编译得过、体积没超、校验和能生成）；真正发布的是 CI 构建的那份。
 [ -f "${dist}/SHA256SUMS" ] || echo "⚠ 本地没有 ${dist}/SHA256SUMS：不影响发布（CI 会构建），但少了一次打包前验" >&2
 
-# 发布说明是**入库**的（docs/releases/<tag>.md），CI 用它当 release 正文（2026-12-09 审查）。
-# 缺了不会挡住 CI —— 它会静默退回 --generate-notes，用户看到的就是一串自动生成的 commit 列表。
-# 所以在这里硬拦：忘了写说明这件事，只有人能决定要不要发。
-notes_src="docs/releases/${tag}.md"
-[ -f "$notes_src" ] ||
-  { echo "✗ 缺发布说明 ${notes_src}（CI 会退回自动生成说明，正文就不是你想写的那份）。写一个再来" >&2; exit 1; }
 git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || { echo "本地没有 tag ${tag}" >&2; exit 1; }
+
+# 工作树必须干净 —— **无条件**（2026-12-09 审查）：这条以前只在门禁的 else 分支里，
+# 于是 `MNEMO_SKIP_PRECHECK=1` 时既不跑门禁、也不查干净度，脏树能把 main 与 tag 一路推上去。
+dirty="$(git status --porcelain)"
+[ -z "$dirty" ] ||
+  { echo "✗ 工作树不干净，先提交（发布说明也要入库，tag 树里才带着它）：" >&2; echo "$dirty" >&2; exit 1; }
 # tag 必须指向 HEAD（2026-12-09 审查 medium）：门禁验的是**检出树**，而 CI 用
 # `${{ github.ref_name }}` 检出 **tag 树**、连发布说明也从 tag 树里取 —— tag 指向旧提交时，
 # 被验的代码和被发布/被扫描的代码不是同一份（实测 v0.5.4 的 tag 就在很旧的提交上，
@@ -55,6 +55,12 @@ if [ "$tag_commit" != "$head_commit" ]; then
   echo "  先重打 tag（git tag -f -a ${tag} -m '...'）或删掉旧 tag 再来；CI 发布的正是 tag 那份代码。" >&2
   exit 1
 fi
+
+# 发布说明要在 **tag 树**里（2026-12-09 审查）：CI 从 tag 树取它，只在工作树里看文件的话，
+# 未提交的说明照样放行 → CI 退回 --generate-notes，这道硬拦等于没写。
+notes_src="docs/releases/${tag}.md"
+git cat-file -e "${tag}^{commit}:${notes_src}" 2>/dev/null ||
+  { echo "✗ tag ${tag} 里没有发布说明 ${notes_src}（CI 从 tag 树取它，会退回自动生成的说明）。写了并提交、再打 tag" >&2; exit 1; }
 
 remote_url="$(git remote get-url origin 2>/dev/null || true)"
 repo_slug=""
@@ -108,8 +114,7 @@ else
   head_ref="$(git rev-parse --abbrev-ref HEAD)"
   [ "$head_ref" = "main" ] ||
     { echo "✗ 当前分支是 ${head_ref}，门禁验的树与推上去的 main 不是同一份。切到 main（或 git checkout -B main）再来" >&2; exit 1; }
-  dirty="$(git status --porcelain)"
-  [ -z "$dirty" ] || { echo "✗ 工作树不干净，先提交（门禁只认已提交的树）：" >&2; echo "$dirty" >&2; exit 1; }
+  # 工作树干净度在前验段已无条件断言（2026-12-09 审查），这里不再重复。
 
   # 自检的输出**不能丢进 /dev/null**（2026-12-08 审查）：失败项名在 stdout，吞掉之后
   # 维护者只看到"门禁自检失败"，分不清是规则回归还是环境问题（python3 缺失也落到这里）。

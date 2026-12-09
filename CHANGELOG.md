@@ -19,6 +19,12 @@
   **打 tag 触发的 CI（`.github/workflows/release.yml`）同样跑这条**（且不带 `--offline`，
   顺带验安装链匿名可达）—— 那才是正式发布路径；它的私有词表要靠仓库 secret
   `MNEMO_PRIVATE_WORDS` 注入，不配时降级为“词表那部分跳过”并在结论里写明。
+- **发布只走 CI 一条路**：`scripts/publish.sh` 只做「建仓（首次）→ 门禁 → 推 `main` + tag」，
+  **不再自己建 release** —— 两条路都会打包，而 `scripts/ldflags.sh` 把 `builtAt` 打进二进制，
+  两边 sha256 必然不同；同名资产互相覆盖时 Homebrew/Scoop 清单里的哈希就会与托管的 tar.gz 对不上。
+  本地产物只作前验。发布说明改为**入库**的 `docs/releases/<tag>.md`（CI 拿它当正文），
+  tap/bucket 的清单也改成从 release 资产取（`gh release download --pattern 'mnemo.rb'`），
+  本地渲染只算预览。前验还要求 tag 指向 HEAD、说明在 tag 树里 —— 否则门禁验的和 CI 发的不是同一份代码。
 
 **2026-12-08 整库重钉与家族通道来源过滤**
 
