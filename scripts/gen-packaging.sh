@@ -79,12 +79,13 @@ if [ "$mirror" = gitee ]; then
       "$f"
     rm -f "$f.bak"
   done
-  # 自检：两版清单的 sha256/hash 必须逐字相同（字节一致 → 哈希通用；不一致就是换源换错了）
+  # 自检：清单里的每个 sha256 都必须能在本次 SHA256SUMS 里找到（换源不该动哈希）。
+  # 对比对象是 SHA256SUMS 而不是"另一份清单" —— 后者要求先渲染过 github 版，是个顺序依赖，
+  # 单跑 `--mirror gitee` 就会假红（2026-12-09 实测踩了一次）。
   for f in mnemo.rb mnemo.json; do
-    if ! diff <(grep -oE '[0-9a-f]{64}' "$dir/packaging/$f") <(grep -oE '[0-9a-f]{64}' "$out/$f") >/dev/null; then
-      echo "✗ $f 的 sha256 在 Gitee 版里变了（换源不该动哈希）" >&2
-      exit 1
-    fi
+    while IFS= read -r h; do
+      grep -q "$h" "$sums" || { echo "✗ $f 里的 sha256 $h 不在 ${sums} 里（换源换错了？）" >&2; exit 1; }
+    done < <(grep -oE '[0-9a-f]{64}' "$out/$f")
   done
 fi
 

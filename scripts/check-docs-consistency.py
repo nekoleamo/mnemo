@@ -429,11 +429,33 @@ def check_mirror_tag(rep, offline):
 
 # ---------------------------------------------------------------- 8. 四渠道命令串
 
+# 四条渠道 + 镜像变体：每个渠道**只允许这两种写法**（事实源 GitHub / 镜像 Gitee 各一种）。
+# 出现第三种就是漂移 —— 用户照着文档敲会发现两条命令行为不一样，而没人知道哪条是新的。
 CHANNELS = {
-    "curl": re.compile(r"curl -fsSL (https://\S+/scripts/install\.sh)"),
-    "iwr": re.compile(r"iwr -useb (https://\S+/scripts/install\.ps1)"),
-    "brew": re.compile(r"brew install (\S+/mnemo|mnemo-mirror)"),
-    "scoop": re.compile(r"scoop bucket add mnemo (https://\S+)"),
+    # 捕获组里排除反引号与行内其他字符：文档里这些命令都是被反引号包着写的，
+    # `\S+` 会把收尾的反引号一起吃掉，那就会把"同一个命令"判成两种写法。
+    "curl": re.compile(r"curl -fsSL (https://[^\s`]+/scripts/install\.sh)"),
+    "iwr": re.compile(r"iwr -useb (https://[^\s`]+/scripts/install\.ps1)"),
+    "brew": re.compile(r"(brew install [^\s`]+mnemo[^\s`]*)"),
+    "scoop": re.compile(r"(scoop bucket add mnemo https://[^\s`]+)"),
+}
+CANON = {
+    "curl": {
+        "https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh",
+        "https://gitee.com/null_593_5354/mnemo/raw/main/scripts/install.sh",
+    },
+    "iwr": {
+        "https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.ps1",
+        "https://gitee.com/null_593_5354/mnemo/raw/main/scripts/install.ps1",
+    },
+    "brew": {
+        "brew install nekoleamo/mnemo/mnemo",              # 事实源（默认）
+        "brew install null_593_5354/mnemo/mnemo",          # Gitee tap（tap 名由 URL 推导，不能自定义）
+    },
+    "scoop": {
+        "scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo",
+        "scoop bucket add mnemo https://gitee.com/null_593_5354/scoop-mnemo",
+    },
 }
 
 
@@ -451,14 +473,15 @@ def check_channels(rep):
         return
     bad = []
     for name, variants in seen.items():
-        if len(variants) > 1:
-            spelled = "；".join(f"{v}（{', '.join(sorted(set(r)))}）" for v, r in variants.items())
-            bad.append(f"{name} 有 {len(variants)} 种写法：{spelled}")
+        for v in variants:
+            if v not in CANON[name]:
+                bad.append(f"{name} 出现未经认可的写法 {v!r}（{where(variants[v][0], v)} 行附近，"
+                           f"{', '.join(sorted(set(variants[v])))}）")
     if bad:
-        rep.add("8. 渠道命令串", False, " ".join(bad))
+        rep.add("8. 渠道命令串", False, "；".join(bad))
     else:
         rep.add("8. 渠道命令串", True,
-                "、".join(f"{n}×{len(v)}" for n, v in seen.items()) + "（四处逐字一致）")
+                "、".join(f"{n}×{len(v)}" for n, v in seen.items()) + "（都在 GitHub / Gitee 两种认可写法内）")
 
 
 # ---------------------------------------------------------------- main

@@ -35,7 +35,16 @@ SQLite 文件，之后只用**一个 MCP 工具**，就能把「我以前是不�
 | 源码 | `go build -trimpath -tags nofips -ldflags="-s -w" -o ./bin/mnemo ./cmd/mnemo` |
 
 两个脚本干的是同一件事：认平台 → 下产物 → **校验 SHA256** → 装进 PATH。可选 `--version vX.Y.Z` /
-`--prefix <目录>`；镜像地址用 `MNEMO_BASE` 覆盖。逐项细节（含装不进 `/usr/local/bin` 的退化路径）见 [docs/教程.md](docs/教程.md) §0。
+`--prefix <目录>`。逐项细节（含装不进 `/usr/local/bin` 的退化路径）见 [docs/教程.md](docs/教程.md) §0。
+
+**国内下载慢就用镜像**（GitHub 仍是事实源，Gitee 是同字节的另一份，哈希两边通用）：
+
+```bash
+curl -fsSL https://gitee.com/null_593_5354/mnemo/raw/main/scripts/install.sh | sh -s -- --mirror gitee
+iwr -useb https://gitee.com/null_593_5354/mnemo/raw/main/scripts/install.ps1 | iex   # Windows
+brew tap null_593_5354/mnemo https://gitee.com/null_593_5354/homebrew-mnemo.git && brew install null_593_5354/mnemo/mnemo
+scoop bucket add mnemo https://gitee.com/null_593_5354/scoop-mnemo && scoop install mnemo
+```
 
 ## 接进 agent
 

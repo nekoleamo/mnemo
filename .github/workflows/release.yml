@@ -151,8 +151,12 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: bash scripts/mirror-gitee.sh upload "${GITHUB_REF_NAME}" mirror-assets
 
-  # 三个仓库（主仓 + tap + bucket）的代码镜像。附件走上面那个 job；
-  # 这里只把 refs 推到 Gitee，让 `gitee.com/<user>/mnemo` 能翻代码/看 tag。
+  # 代码与清单镜像：主仓 refs + 两个清单仓的**Gitee 版**清单。
+  #
+  # 为什么清单要在这里重新渲染（2026-12-09）：Tap/bucket 里放的那份清单如果沿用 GitHub 版，
+  # 用户加了 Gitee 的桶照样从 GitHub 下载 —— 镜像等于没做。所以这里按当次 release 的
+  # SHA256SUMS 渲染 gitee 版（`gen-packaging.sh --mirror gitee`，哈希逐字不变），
+  # 提交到 Gitee 的两个清单仓；**GitHub 那两份不动**。
   mirror-repos:
     needs: release
     runs-on: ubuntu-latest
@@ -166,25 +170,61 @@ jobs:
           GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
         run: |
           if [ -z "${GITEE_SSH_KEY}" ]; then
-            echo "::error::缺 GITEE_SSH_KEY：三仓代码镜像未跑（附件镜像不受影响）。"
-            echo "::error::在 Gitee 加一把只对该三个仓库有写权限的部署公钥，私钥放本仓库 secret GITEE_SSH_KEY。"
+            echo "::error::缺 GITEE_SSH_KEY：三仓代码/清单镜像未跑（附件镜像不受影响）。"
+            echo "::error::在 Gitee 加一把只对这三个仓库有写权限的部署公钥，私钥放本仓库 secret GITEE_SSH_KEY。"
             exit 1
           fi
           install -m 700 -d ~/.ssh
           printf '%s\n' "${GITEE_SSH_KEY}" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -t ed25519 gitee.com >> ~/.ssh/known_hosts 2>/dev/null
+          git config --global user.name "mnemo release bot"
+          git config --global user.email "noreply@localhost"
 
-      - name: push --mirror 三仓
+      - name: 主仓 refs 镜像
         env:
           GITEE_USER: ${{ secrets.GITEE_USER }}
         run: |
           user="${GITEE_USER:-null_593_5354}"
-          for r in mnemo homebrew-mnemo scoop-mnemo; do
-            echo "→ $r"
-            # 不用 `git push --mirror`：它连 refs/remotes/origin/* 一起推，而 Gitee 拒绝
-            # hidden ref（`! [remote rejected] origin/main`），结局是"refs 都上去了但退出码 1"。
-            # 显式给 refspec：分支 + tag 全量对齐，--prune 让远端多出来的分支也跟着删。
-            git push --force --prune "git@gitee.com:${user}/${r}.git" \
-              "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
-          done
+          # 不用 `git push --mirror`：它连 refs/remotes/origin/* 一起推，而 Gitee 拒绝 hidden ref
+          # （`! [remote rejected] origin/main`），结局是"refs 都上去了但退出码 1"。
+          # 显式 refspec + --prune：分支与 tag 全量对齐，远端多出来的分支跟着删。
+          git push --force --prune "git@gitee.com:${user}/mnemo.git" \
+            "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
+
+      - name: 渲染 Gitee 版清单（哈希取自本次 release 的 SHA256SUMS）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p mirror-assets
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir mirror-assets
+          bash scripts/gen-packaging.sh "${GITHUB_REF_NAME}" --dir mirror-assets --mirror gitee
+          # 换源不该动哈希：两版清单里的 sha256 必须逐字相同（脚本里已自检，这里再核一次）
+          diff <(grep -oE '[0-9a-f]{64}' mirror-assets/packaging/mnemo.rb) \
+               <(grep -oE '[0-9a-f]{64}' mirror-assets/packaging-gitee/mnemo.rb)
+
+      - name: 提交清单到 Gitee 的 tap / bucket
+        env:
+          GITEE_USER: ${{ secrets.GITEE_USER }}
+        run: |
+          set -eu
+          user="${GITEE_USER:-null_593_5354}"
+          ver="${GITHUB_REF_NAME}"
+          publish() { # <仓库> <目标路径> <源文件>
+            local repo="$1" dst="$2" src="$3" dir
+            dir="$(mktemp -d)"
+            git clone -q "git@gitee.com:${user}/${repo}.git" "$dir/repo"
+            mkdir -p "$(dirname "$dir/repo/$dst")"
+            cp "$src" "$dir/repo/$dst"
+            if git -C "$dir/repo" diff --quiet; then
+              echo "· ${repo}: 清单已是本次内容，跳过"
+              rm -rf "$dir"; return 0
+            fi
+            git -C "$dir/repo" add "$dst"
+            git -C "$dir/repo" commit -q -m "清单: ${ver}（Gitee 版，由 gen-packaging.sh --mirror gitee 渲染）"
+            git -C "$dir/repo" push -q origin HEAD
+            echo "· ${repo}: 已更新 $dst"
+            rm -rf "$dir"
+          }
+          publish homebrew-mnemo Formula/mnemo.rb mirror-assets/packaging-gitee/mnemo.rb
+          publish scoop-mnemo bucket/mnemo.json mirror-assets/packaging-gitee/mnemo.json

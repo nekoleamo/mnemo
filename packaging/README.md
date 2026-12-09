@@ -72,3 +72,31 @@ MNEMO_BASE=https://mirror.example.com/mnemo/v0.5.4 sh install.sh --version v0.5.
 **C. Homebrew / Scoop**：`brew install nekoleamo/mnemo/mnemo`、
 `scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo` + `scoop install mnemo`
 —— 它们同样只是替你下产物并校验 sha256；镜像场景改 formula / manifest 里的 url 即可。
+
+## Gitee 镜像（2026-12-09 上线）
+
+GitHub 仍是**唯一事实源**；Gitee 是**同字节**的另一份（附件从 GitHub Release 下下来原样上传，
+所以 sha256 两边通用，`SHA256SUMS` 一份管两边）。三个镜像仓：
+
+| 用途 | 仓 | 用户命令 |
+|---|---|---|
+| 代码 + Release 附件 | `gitee.com/null_593_5354/mnemo` | `curl -fsSL https://gitee.com/null_593_5354/mnemo/raw/main/scripts/install.sh \| sh -s -- --mirror gitee` |
+| Homebrew tap | `gitee.com/null_593_5354/homebrew-mnemo` | `brew tap null_593_5354/mnemo <上面的 url>` 然后 `brew install null_593_5354/mnemo/mnemo` |
+| Scoop bucket | `gitee.com/null_593_5354/scoop-mnemo` | `scoop bucket add mnemo <上面的 url>` 然后 `scoop install mnemo` |
+
+**两条纪律，违反任一条都会让 brew/scoop 校验失败：**
+
+1. **gitee 仓里的清单必须由 `scripts/gen-packaging.sh --mirror gitee` 渲染，不要手改。**
+   它只把下载地址与 homepage 换到 Gitee，`sha256`/`hash` 逐字不变；`--mirror gitee` 自检会把
+   清单里的每个哈希逐个对回 `SHA256SUMS`（换源换错了就报错退出）。
+2. **渲染的输入必须是当次 Release 的 `SHA256SUMS`，不是本地 `dist/`。**
+   `ldflags.sh` 把 `builtAt` 打进二进制 —— 本地重打与 CI 产物的哈希必然不同。2026-12-09 实测踩过：
+   拿本地 dist 渲染，`brew fetch` 直接报 "reports different checksum"。正确形状：
+
+```bash
+gh release download <tag> --pattern 'SHA256SUMS' --dir rel
+bash scripts/gen-packaging.sh <tag> --dir rel --mirror gitee   # 出 rel/packaging-gitee/
+```
+
+CI 的 `release.yml` 已经这么做了（`mirror-repos` job）：取本次 Release 资产 → 渲染 → 提交到
+两个 gitee 清单仓；**GitHub 那两份始终指向 GitHub**，不动。

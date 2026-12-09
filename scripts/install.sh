@@ -18,21 +18,27 @@
 set -eu
 
 REPO="${MNEMO_REPO:-nekoleamo/mnemo}"
+# 镜像档：`--mirror gitee` / MNEMO_MIRROR=gitee。GitHub 始终是事实源，Gitee 只是**同字节**的另一份；
+# 这是给没有代理的国内用户的一条显式命令，不是自动切换（自动切换会让人不知道自己在信哪一台）。
+MIRROR="${MNEMO_MIRROR:-github}"
+GITEE_REPO="${MNEMO_GITEE_REPO:-null_593_5354/mnemo}"
+GITEE_SITE="https://gitee.com/${GITEE_REPO}"
 VERSION="${MNEMO_VERSION:-}"
 PREFIX="${MNEMO_PREFIX:-}"
 FROM="${MNEMO_FROM:-}"
 
 usage() {
 	cat <<'EOF'
-用法：install.sh [--version vX.Y.Z] [--prefix 目录] [--repo a/b] [--from 目录]
+用法：install.sh [--version vX.Y.Z] [--prefix 目录] [--repo a/b] [--mirror gitee] [--from 目录]
 
-  --version vX.Y.Z   装指定版本（默认 GitHub 上的 latest）
+  --version vX.Y.Z   装指定版本（默认 latest）
   --prefix 目录      装到哪（默认 /usr/local/bin 可写就用它，否则 ~/.local/bin）
   --repo a/b         换仓库（fork 用）
+  --mirror gitee     走 Gitee 镜像（国内直连快；GitHub 仍是事实源，字节一致、哈希通用）
   --from 目录        从本地 dist/vX.Y.Z 装（不走网络；版本默认取目录名）
 
-也可以用环境变量：MNEMO_VERSION / MNEMO_PREFIX / MNEMO_REPO / MNEMO_BASE（镜像地址）/
-MNEMO_FROM（同 --from）/ MNEMO_NO_SETUP=1（装完不跑 setup）。
+也可以用环境变量：MNEMO_VERSION / MNEMO_PREFIX / MNEMO_REPO / MNEMO_BASE（下载根地址）/
+MNEMO_MIRROR（github|gitee）/ MNEMO_GITEE_REPO / MNEMO_FROM（同 --from）/ MNEMO_NO_SETUP=1。
 EOF
 	exit 0
 }
@@ -43,6 +49,7 @@ while [ $# -gt 0 ]; do
 	--prefix | -p) PREFIX="${2:?--prefix 需要值}"; shift 2 ;;
 	--repo) REPO="${2:?--repo 需要值}"; shift 2 ;;
 	--from) FROM="${2:?--from 需要值}"; shift 2 ;;
+	--mirror) MIRROR="${2:?--mirror 需要值（github|gitee）}"; shift 2 ;;
 	--help | -h) usage ;;
 	*) echo "未知参数：$1（--help 看用法）" >&2; exit 2 ;;
 	esac
@@ -108,13 +115,35 @@ if [ -n "$FROM" ]; then
 	fi
 fi
 
+case "$MIRROR" in
+github | gitee) ;;
+*)
+	echo "✗ --mirror 只认 github / gitee（拿到 ${MIRROR}）" >&2
+	exit 2
+	;;
+esac
+
 # ---- 版本 ----------------------------------------------------------------
-if [ -z "$VERSION" ] && [ -z "$FROM" ]; then
+if [ -z "$VERSION" ] && [ -z "$FROM" ] && [ "$MIRROR" = gitee ]; then
+	# Gitee 的 API v5 匿名可读（实测 200，给 tag_name）；404 时退回 302 的 Location
+	# —— 注意 Gitee **不接受 HEAD**（405），所以别用 fetch_url_effective 那种 -I 形态。
+	VERSION="$(fetch_stdout "https://gitee.com/api/v5/repos/${GITEE_REPO}/releases/latest" 2>/dev/null |
+		sed -n 's/.*"tag_name" *: *"\([^"]*\)".*/\1/p' | head -1)" || true
+	if [ -z "$VERSION" ] && command -v curl >/dev/null 2>&1; then
+		# 302 回退：Gitee 对 HEAD 回 405，所以只读 GET 的响应头（不下载正文）取 Location。
+		loc="$(curl -fsS -o /dev/null -D - "${GITEE_SITE}/releases/latest" 2>/dev/null |
+			sed -n 's/^[Ll]ocation: *//p' | tr -d '\r' | tail -1)"
+		case "$loc" in */tag/v*) VERSION="${loc##*/tag/}" ;; esac
+	fi
+fi
+if [ -z "$VERSION" ] && [ -z "$FROM" ] && [ "$MIRROR" = github ]; then
 	# 先问 API（拿得到 tag_name），被限流时退回重定向地址（不花配额）
 	VERSION="$(fetch_stdout "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null |
 		sed -n 's/.*"tag_name" *: *"\([^"]*\)".*/\1/p' | head -1)" || true
 fi
-if [ -z "$VERSION" ]; then
+# 这条 GitHub 回退只在 github 档跑：镜像档下若允许它兜底，就会出现"选了 Gitee、
+# 却悄悄从 GitHub 拿了版本号"的跨源切换 —— 用户以为自己在走国内链路，其实没有。
+if [ -z "$VERSION" ] && [ -z "$FROM" ] && [ "$MIRROR" = github ]; then
 	# 限流回退：**取重定向的最终 URL**，而不是抓 HTML 正文。
 	# 以前抓正文首行再比 `v[0-9]*`，而 releases/latest 回的是整页 HTML，必然读不到版本
 	# （2026-12-08 审查 D3：注释承诺的回退其实从未生效过）。
@@ -124,14 +153,28 @@ fi
 case "$VERSION" in
 v[0-9]*) ;;
 *)
-	echo "✗ 取不到 latest 版本（网络或 GitHub 限流）。用 --version vX.Y.Z 指定一个试试" >&2
+	if [ "$MIRROR" = gitee ]; then
+		echo "✗ 取不到 Gitee 上的 latest 版本（${GITEE_REPO}）。可能原因：Gitee 不可达 / 镜像还没建。" >&2
+		echo "  · 指定版本：... | sh -s -- --mirror gitee --version vX.Y.Z" >&2
+		echo "  · 回退到 GitHub（事实源）：curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sh" >&2
+	else
+		echo "✗ 取不到 latest 版本（网络或 GitHub 限流）。用 --version vX.Y.Z 指定一个试试" >&2
+	fi
 	exit 1
 	;;
 esac
 
 name="mnemo_${VERSION}_${os}_${arch}"
-# 产物下载根：默认 GitHub Release。MNEMO_BASE 是给镜像/内网用的（也方便本地验脚本）。
-base="${MNEMO_BASE:-https://github.com/${REPO}/releases/download/${VERSION}}"
+# 产物下载根：MNEMO_BASE 最优先（给镜像/内网用，也方便本地验脚本）；
+# 否则按 --mirror 选主机。Gitee 与 GitHub 的直链**同形**（同 tag、同文件名，只差 host 与仓库路径），
+# 所以换源只换这个前缀，SHA256SUMS 里那一行两边通用。
+if [ -n "${MNEMO_BASE:-}" ]; then
+	base="$MNEMO_BASE"
+elif [ "$MIRROR" = gitee ]; then
+	base="${GITEE_SITE}/releases/download/${VERSION}"
+else
+	base="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
 if [ -n "$FROM" ]; then
 	base="$FROM"
 fi
@@ -140,13 +183,18 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-echo "→ 下载 ${name}.tar.gz（${VERSION}）"
+echo "→ 下载 ${name}.tar.gz（${VERSION}，来源 ${MIRROR}）"
 fetch "${base}/${name}.tar.gz" "$tmp/${name}.tar.gz" || {
 	echo "✗ 下载失败：${base}/${name}.tar.gz" >&2
+	if [ "$MIRROR" = gitee ]; then
+		# 镜像不可达**不许静默回退**：用户选了镜像，就得知道这次没走成，以及怎么走 GitHub。
+		echo "  Gitee 镜像不可达。GitHub 是事实源、字节一致，可以改用：" >&2
+		echo "    curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | sh" >&2
+	fi
 	exit 1
 }
 fetch "${base}/SHA256SUMS" "$tmp/SHA256SUMS" || {
-	echo "✗ 下载 SHA256SUMS 失败" >&2
+	echo "✗ 下载 SHA256SUMS 失败（${base}/SHA256SUMS）" >&2
 	exit 1
 }
 # 只挑出本产物的那一行（SHA256SUMS 里带 ./ 前缀，两种写法都认），再在 $tmp 里校验
