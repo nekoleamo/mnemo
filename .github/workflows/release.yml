@@ -87,11 +87,21 @@ jobs:
             args+=(--generate-notes)
             echo "没有 docs/releases/${ver}.md → 用 GitHub 自动生成的说明"
           fi
-          gh release create "$ver" "${args[@]}" \
-            dist/"${ver}"/*.tar.gz \
-            dist/"${ver}"/*.zip \
-            dist/"${ver}"/SHA256SUMS \
-            dist/"${ver}"/install.sh \
-            dist/"${ver}"/install.ps1 \
-            dist/"${ver}"/packaging/mnemo.rb \
-            dist/"${ver}"/packaging/mnemo.json
+          # 幂等（2026-12-09 审查）：`gh release create` 对已存在的 release 直接报错，
+          # 上传中途失败后点 Re-run 会红在 "release already exists"，得人工删了才能继续。
+          # 已存在就只补传/覆盖资产。
+          assets=(
+            "dist/${ver}"/*.tar.gz
+            "dist/${ver}"/*.zip
+            "dist/${ver}/SHA256SUMS"
+            "dist/${ver}/install.sh"
+            "dist/${ver}/install.ps1"
+            "dist/${ver}/packaging/mnemo.rb"
+            "dist/${ver}/packaging/mnemo.json"
+          )
+          if gh release view "$ver" >/dev/null 2>&1; then
+            echo "release $ver 已存在 → 补传/覆盖资产（重跑幂等）"
+            gh release upload "$ver" --clobber "${assets[@]}"
+          else
+            gh release create "$ver" "${args[@]}" "${assets[@]}"
+          fi

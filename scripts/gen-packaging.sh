@@ -68,13 +68,20 @@ cat <<EOF
 
 发布（两个渠道**均已上线**，发版后只需更新清单）：
 
+  ⚠ 渠道里放的必须是**从 release 资产取的那份**，别拷本地渲染的（2026-12-09 审查）：
+    CI 是唯一发布者，本地产物与 CI 产物因 builtAt 不同而 sha256 不同 ——
+    拷本地这份，公式里的哈希就对应不到真正托管的 tar.gz，`brew install` 会直接校验失败。
+
+    # 先等 CI 发完，再取清单（mnemo.json 同理）
+    gh release download <tag> --pattern 'mnemo.rb' --pattern 'mnemo.json' --repo <owner>/<repo>
+
   Homebrew tap（现役：nekoleamo/homebrew-mnemo）
-    # 仓库布局：Formula/mnemo.rb（渲染产物直接拷进去）
-    brew install nekoleamo/mnemo/mnemo         # 本地验一遍（真装真验 sha256）
+    # 仓库布局：Formula/mnemo.rb（上面下载的那份）
+    brew install nekoleamo/mnemo/mnemo         # 装一遍真验 sha256
     # 用户侧同上；升级：brew upgrade mnemo
 
   Scoop bucket（现役：nekoleamo/scoop-mnemo）
-    # 仓库布局：bucket/mnemo.json
+    # 仓库布局：bucket/mnemo.json（上面下载的那份）
     # 用户侧：scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo
     #         scoop install mnemo
 EOF

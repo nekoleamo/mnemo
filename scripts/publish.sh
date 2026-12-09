@@ -34,6 +34,13 @@ dist="dist/${tag}"
 [ -d "$dist" ] || { echo "找不到产物目录 ${dist}，先跑 scripts/package.sh ${tag}" >&2; exit 1; }
 # 本地产物只作前验（编译得过、体积没超、校验和能生成）；真正发布的是 CI 构建的那份。
 [ -f "${dist}/SHA256SUMS" ] || echo "⚠ 本地没有 ${dist}/SHA256SUMS：不影响发布（CI 会构建），但少了一次打包前验" >&2
+
+# 发布说明是**入库**的（docs/releases/<tag>.md），CI 用它当 release 正文（2026-12-09 审查）。
+# 缺了不会挡住 CI —— 它会静默退回 --generate-notes，用户看到的就是一串自动生成的 commit 列表。
+# 所以在这里硬拦：忘了写说明这件事，只有人能决定要不要发。
+notes_src="docs/releases/${tag}.md"
+[ -f "$notes_src" ] ||
+  { echo "✗ 缺发布说明 ${notes_src}（CI 会退回自动生成说明，正文就不是你想写的那份）。写一个再来" >&2; exit 1; }
 git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || { echo "本地没有 tag ${tag}" >&2; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "工作树不干净，先提交或 stash" >&2; exit 1; }
 

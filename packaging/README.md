@@ -23,13 +23,22 @@ bash scripts/gen-packaging.sh v0.1.0    # 渲染到 dist/v0.1.0/packaging/
 CI 在打 tag 时跑同样两步，并把 `mnemo.rb` / `mnemo.json` 挂进 release 资产 ——
 这样"发布产物"和"分发清单"永远是同一批字节，不会出现公式里的 hash 对应不上资产的情况。
 
+**所以本地这一步只是"预览 + 自检"**（看模板对不对、JSON 能不能解析）：`scripts/ldflags.sh`
+把 builtAt 打进二进制，本地产物与 CI 产物的 sha256 必然不同，本地渲染的 `mnemo.rb` /
+`mnemo.json` 里的哈希**对应不到托管的 tar.gz**。往 tap / bucket 里提交的必须是 release 资产里那份：
+
+```bash
+gh release download <tag> --pattern 'mnemo.rb' --pattern 'mnemo.json' --repo <owner>/<repo>
+```
+
 ## 上线一个渠道还要做什么
 
-- **Homebrew tap**（已上线并实测）：`nekoleamo/homebrew-mnemo` 仓，`Formula/mnemo.rb` 放渲染产物；
+- **Homebrew tap**（已上线并实测）：`nekoleamo/homebrew-mnemo` 仓，`Formula/mnemo.rb` 放**从 release 资产下载的那份**
+  （见上一节，别拷本地渲染的）；
   用户 `brew install nekoleamo/mnemo/mnemo`（Homebrew 会把 `homebrew-` 前缀去掉，所以 tap 名是
   `nekoleamo/mnemo`）。**上线前必跑** `brew install` + `brew test`：Homebrew 解包会剥掉单层顶层
   目录（公式里 `Dir["*/mnemo"]` 实测取到 nil），只看模板看不出来 —— 2026-12-09 就这么踩过一次。要进 `homebrew-core` 另有门槛（star 数、无"下载二进制"硬依赖），晚点再说。
-- **Scoop bucket**（已上线）：`nekoleamo/scoop-mnemo` 仓，`bucket/mnemo.json` 放渲染产物；
+- **Scoop bucket**（已上线）：`nekoleamo/scoop-mnemo` 仓，`bucket/mnemo.json` 放**从 release 资产下载的那份**；
   用户 `scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo` + `scoop install mnemo`。
   清单里的 `checkver` / `autoupdate` 按 GitHub release 写好，后续升级 `scoop update mnemo` 即可。
 
