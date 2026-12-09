@@ -42,7 +42,19 @@ notes_src="docs/releases/${tag}.md"
 [ -f "$notes_src" ] ||
   { echo "✗ 缺发布说明 ${notes_src}（CI 会退回自动生成说明，正文就不是你想写的那份）。写一个再来" >&2; exit 1; }
 git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || { echo "本地没有 tag ${tag}" >&2; exit 1; }
-[ -z "$(git status --porcelain)" ] || { echo "工作树不干净，先提交或 stash" >&2; exit 1; }
+# tag 必须指向 HEAD（2026-12-09 审查 medium）：门禁验的是**检出树**，而 CI 用
+# `${{ github.ref_name }}` 检出 **tag 树**、连发布说明也从 tag 树里取 —— tag 指向旧提交时，
+# 被验的代码和被发布/被扫描的代码不是同一份（实测 v0.5.4 的 tag 就在很旧的提交上，
+# 却照样能通过门禁干跑）。
+tag_commit="$(git rev-parse "${tag}^{commit}")"
+head_commit="$(git rev-parse HEAD)"
+tag_short="$(git rev-parse --short "${tag}^{commit}")"
+head_short="$(git rev-parse --short HEAD)"
+if [ "$tag_commit" != "$head_commit" ]; then
+  echo "✗ tag ${tag} 不指向 HEAD（${tag_short} vs ${head_short}）：门禁验的树不是要发布的树。" >&2
+  echo "  先重打 tag（git tag -f -a ${tag} -m '...'）或删掉旧 tag 再来；CI 发布的正是 tag 那份代码。" >&2
+  exit 1
+fi
 
 remote_url="$(git remote get-url origin 2>/dev/null || true)"
 repo_slug=""

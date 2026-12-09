@@ -54,7 +54,7 @@ case "$os" in
 Darwin) os=darwin ;;
 Linux) os=linux ;;
 *)
-	echo "✗ 不支持的平台：$os（Windows 用 scripts/install.ps1）" >&2
+	echo "✗ 不支持的平台：${os}（Windows 用 scripts/install.ps1）" >&2
 	exit 1
 	;;
 esac
@@ -64,7 +64,7 @@ case "$arch" in
 x86_64 | amd64) arch=amd64 ;;
 arm64 | aarch64) arch=arm64 ;;
 *)
-	echo "✗ 不支持的 CPU 架构：$arch（发布产物只有 amd64 / arm64）" >&2
+	echo "✗ 不支持的 CPU 架构：${arch}（发布产物只有 amd64 / arm64）" >&2
 	exit 1
 	;;
 esac

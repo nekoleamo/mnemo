@@ -102,6 +102,13 @@ jobs:
           if gh release view "$ver" >/dev/null 2>&1; then
             echo "release $ver 已存在 → 补传/覆盖资产（重跑幂等）"
             gh release upload "$ver" --clobber "${assets[@]}"
+            # 正文也要幂等（2026-12-09 审查）：重跑前若改过 docs/releases/<tag>.md，只补资产会
+            # 留下首次那份正文。`gh release edit` 没有 --generate-notes，所以只在有说明文件时更新。
+            if [ -f "$notes" ]; then
+              gh release edit "$ver" --title "mnemo ${ver}" --notes-file "$notes"
+            else
+              echo "（没有 ${notes}：正文保持首次发布那份，不重新生成）"
+            fi
           else
             gh release create "$ver" "${args[@]}" "${assets[@]}"
           fi

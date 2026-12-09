@@ -22,7 +22,7 @@ while [ $# -gt 0 ]; do
 done
 
 sums="$dir/SHA256SUMS"
-[ -f "$sums" ] || { echo "✗ 找不到 $sums（先跑 scripts/package.sh ${ver}）" >&2; exit 1; }
+[ -f "$sums" ] || { echo "✗ 找不到 ${sums}（先跑 scripts/package.sh ${ver}）" >&2; exit 1; }
 
 # sha256_of <产物名>：从 SHA256SUMS 里取（格式 "<hash>  ./<name>"，两种写法都认）
 sha256_of() {
