@@ -296,15 +296,16 @@ def check_artifact_bytes(rep):
         return
     # 期望值**从 README 读**，不在脚本里写死常量（2026-12-09 审查）：写死时二进制涨到 18.0，
     # 即使 README 已同步成 18.0，这条仍红且文案写「README 写 17.7」（实测并不读 README）。
-    # 口径：README 的「三个数字」那段里，`**17.7 MiB** 单二进制（darwin/arm64）` 与
-    # `19.1 MiB（darwin/amd64）` 两种写法都要认；拿不到期望值就算门禁漏了，直接红。
-    text = read("README.md") or ""
-    # 两种写法都要认：
-    #   ① `17.7 MiB（darwin/arm64）· 19.1 MiB（darwin/amd64，将…）`（逐平台写明）
+    # 口径：README 的「三个数字」那段里，两种写法都要认：
+    #   ① `17.7 MiB（darwin/arm64）· 19.1 MiB（darwin/amd64，…）`（逐平台写明）
     #   ② `**17.7 / 19.1 MiB** —— darwin arm64 / amd64`（合写一行）
+    # MiB 与平台名之间允许 `**` 与短标签（如「**17.7 MiB** 单二进制（darwin/arm64）」），
+    # 但不许夹别的数字 —— 否则会取到隔壁那个平台的数（2026-12-09 审查：旧正则只允空白与
+    # 左括号，带闭合星号的写法两个平台都取不到 → 落进"取不到两个平台"直接红）。
+    text = read("README.md") or ""
     want = {}
     for key, os_arch in (("darwin_arm64", "darwin/arm64"), ("darwin_amd64", "darwin/amd64")):
-        m = re.search(r"(\d+\.\d)\s*MiB\s*[（(]?" + re.escape(os_arch), text)
+        m = re.search(r"(\d+\.\d)\s*MiB[^\n\d]{0,24}?" + re.escape(os_arch), text)
         if m:
             want[key] = m.group(1)
     if len(want) < 2:
@@ -312,8 +313,11 @@ def check_artifact_bytes(rep):
         if m:
             want = {"darwin_arm64": m.group(1), "darwin_amd64": m.group(2)}
     if len(want) < 2:
+        cand = [l.strip() for l in text.splitlines() if "MiB" in l][:3]
         rep.add("4. 产物字节", False,
-                f"README 里取不到两个平台的体积承诺（arm64={want.get('darwin_arm64')} / amd64={want.get('darwin_amd64')}）")
+                "README 里取不到两个平台的体积承诺"
+                f"（arm64={want.get('darwin_arm64')} / amd64={want.get('darwin_amd64')}）；"
+                "含 MiB 的候选行：" + (" ／ ".join(cand) if cand else "（无）"))
         return
     checks = []
     for name, size in sorted(sizes.items()):

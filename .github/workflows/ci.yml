@@ -175,8 +175,11 @@ jobs:
           git -C dist/ci/bucket -c user.name=ci -c user.email=ci@localhost commit -qm "manifest"
           $bucketUrl = "file:///" + ((Resolve-Path dist/ci/bucket).Path -replace '\\', '/')
           $bucketUrl
+          # 断言**结果**而不是 $LASTEXITCODE（2026-12-09 审查）：scoop 是 iwr|iex 装进本会话的
+          # PowerShell 函数，函数调用不刷新 $LASTEXITCODE —— 它反映的是函数内部最后一条原生命令，
+          # bucket add 失败会被上一个 0 盖掉（漏报）。
           scoop bucket add ci $bucketUrl
-          if ($LASTEXITCODE -ne 0) { throw "bucket add 失败（file:// 不被认）" }
+          if (-not (Test-Path "$HOME\scoop\buckets\ci")) { throw "bucket add 失败（file:// 不被认）" }
           scoop install mnemo
           $out = mnemo version
           $out

@@ -180,6 +180,14 @@ jobs:
             echo "::error::到 Gitee → 设置 → 私人令牌（勾 projects）建一个，加到本仓库 secret GITEE_TOKEN。"
             exit 1
           fi
+          # 令牌会被直接内插进 https URL：含 @ / : # ? 等 URL 保留字符时 clone/push 会以畸形 URL
+          # 失败（现在 Gitee 令牌是十六进制所以没踩到，2026-12-09 审查 low）。先校验字符集。
+          case "${GITEE_TOKEN}" in
+            *[!A-Za-z0-9_-]*)
+              echo "::error::GITEE_TOKEN 含 URL 保留字符（只允许 A-Za-z0-9_-），拼进 https URL 会失败。"
+              exit 1
+              ;;
+          esac
           git config --global user.name "mnemo release bot"
           git config --global user.email "noreply@localhost"
           git config --global advice.detachedHead false
@@ -219,6 +227,10 @@ jobs:
           publish() { # <仓库> <目标路径> <源文件>
             local repo="$1" dst="$2" src="$3" dir
             dir="$(mktemp -d)"
+            # 失败也要清临时目录：.git/config 里存着明文令牌（2026-12-09 审查 low）。
+            # EXIT 管“set -e 直接退出”（RETURN 这时**不会**跑，实测），RETURN 管正常返回与
+            # 提前 return；两者共用同一个 handler，跑完就把两个 trap 一起拆掉。
+            trap 'rm -rf "$dir"; trap - EXIT RETURN' EXIT RETURN
             git clone -q "https://${user}:${GITEE_TOKEN}@gitee.com/${user}/${repo}.git" "$dir/repo"
             mkdir -p "$(dirname "$dir/repo/$dst")"
             cp "$src" "$dir/repo/$dst"
@@ -227,13 +239,12 @@ jobs:
             # "已是本次内容，跳过" 且不提交，镜像清单永远建不出来。
             if [ -z "$(git -C "$dir/repo" status --porcelain -- "$dst")" ]; then
               echo "· ${repo}: 清单已是本次内容，跳过"
-              rm -rf "$dir"; return 0
+              return 0
             fi
             git -C "$dir/repo" add "$dst"
             git -C "$dir/repo" commit -q -m "清单: ${ver}（Gitee 版，由 gen-packaging.sh --mirror gitee 渲染）"
             git -C "$dir/repo" push -q "https://${user}:${GITEE_TOKEN}@gitee.com/${user}/${repo}.git" HEAD
             echo "· ${repo}: 已更新 $dst"
-            rm -rf "$dir"
           }
           publish homebrew-mnemo Formula/mnemo.rb mirror-assets/packaging-gitee/mnemo.rb
           publish scoop-mnemo bucket/mnemo.json mirror-assets/packaging-gitee/mnemo.json

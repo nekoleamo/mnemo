@@ -136,9 +136,10 @@ func (b benchScore) Line() string {
 
 // Stale 这条成绩"还代表不代表现状"。返回等级与人话：
 //
-//	"gap" —— 语料变了（会话数涨超 gap），旧分数不再代表现状
+//	"gap" —— 语料变了（会话数涨超 gap），旧分数不再代表现状。**只对会话集**：
+//	         doc 集的语料是文档索引（文件/段），与会话数无关（2026-12-09 审查）
 //	"age" —— 太旧了（权重/通道改动不一定伴随会话数变化）
-//	""    —— 还行，返回一句"X 前跑的，当时 N 个会话"
+//	""    —— 还行，返回一句"X 前跑的，当时 N 个会话"（doc 集不提会话数）
 //
 // 两个阈值都由调用方给（doctor 的 derivedGap / derivedStaleHours），
 // 这样界面和体检用的是同一套数字，不用在两处各写一遍。
@@ -154,7 +155,9 @@ func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now in
 	if b.Tot.Kind == benchSetDoc {
 		hint = benchDocHint()
 	}
-	if total > 0 && b.SessionsAt > 0 {
+	// 会话数涨了不等于文档集过期：doc-30 的语料是文档索引，拿 SessionsAt 判只会给出假过期。
+	// （文档层的计数没在成绩行里存，所以 doc 集这一版只看 age 档。）
+	if b.Tot.Kind != benchSetDoc && total > 0 && b.SessionsAt > 0 {
 		pct := float64(total-b.SessionsAt) / float64(b.SessionsAt) * 100
 		if pct/100 > gap {
 			return "gap", fmt.Sprintf("跑的时候 %d 个会话，现在 %d 个（%+.1f%%），重跑：%s",
@@ -163,6 +166,9 @@ func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now in
 	}
 	if age > staleFor {
 		return "age", fmt.Sprintf("%s前跑的，重跑：%s", humanAge(age), hint)
+	}
+	if b.Tot.Kind == benchSetDoc {
+		return "", fmt.Sprintf("%s前跑的（文档集不看会话数）", humanAge(age))
 	}
 	return "", fmt.Sprintf("%s前跑的，当时 %d 个会话", humanAge(age), b.SessionsAt)
 }
