@@ -8,6 +8,7 @@
 |---|---|---|
 | 1 | [../README.md](../README.md) | 它是什么、三条红线、三个数字、安装与接进 agent |
 | 2 | [教程.md](教程.md) | 从 `setup` 到接入 agent 的完整流程（含真实输出、排障、备份迁移、忘掉与脱敏） |
+| 2e | [en/README.md](en/README.md) | **English entry**: getting-started + commands，深挖文档仍是中文 |
 | 3 | [命令参考.md](命令参考.md) | 全量命令表（首屏 27 条 + 第二屏 12 条）、子命令、常用 flag |
 | 4 | [agent-自动配置.md](agent-自动配置.md) | 让 agent/CI 自己配：决策树、幂等命令序列、JSON 出口、故障表、禁区 |
 

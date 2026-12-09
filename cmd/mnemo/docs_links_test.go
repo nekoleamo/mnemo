@@ -20,12 +20,18 @@ var linkRe = regexp.MustCompile(`\[[^\]]*\]\(([^)\s]+)\)`)
 // 只查"指向仓库内的文件"这一类；外链（http/https/mailto）、页内锚点（#xxx）、命令示例不算。
 func TestDocsLinksResolve(t *testing.T) {
 	root := filepath.Join("..", "..")
-	docs := []string{"README.md", "CONTRIBUTING.md", "SECURITY.md"}
+	docs := []string{"README.md", "README.en.md", "CONTRIBUTING.md", "SECURITY.md"}
+	// `docs/*.md` 与 `docs/en/*.md` 都要扫：英文门面（2026-12-09 起）同样会链回中文深挖文档，
+	// 而它恰恰是最容易在重构中文页时被漏掉的一侧 —— 漏了就是英文读者点进 404。
 	md, err := filepath.Glob(filepath.Join(root, "docs", "*.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range md {
+	en, err := filepath.Glob(filepath.Join(root, "docs", "en", "*.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range append(md, en...) {
 		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			t.Fatal(err)
@@ -61,6 +67,16 @@ func TestDocsLinksResolve(t *testing.T) {
 	}
 	if len(missing) > 0 {
 		t.Fatalf("文档里有 %d 条死链（指向仓库内不存在的文件）：\n  %s", len(missing), strings.Join(missing, "\n  "))
+	}
+	// 扫到了才算扫过：只查中文页时这条测试同样"全绿"，而英文页的死链一条都看不见。
+	scannedEn := 0
+	for _, rel := range docs {
+		if rel == "README.en.md" || strings.HasPrefix(rel, "docs/en/") {
+			scannedEn++
+		}
+	}
+	if scannedEn < 4 {
+		t.Fatalf("英文页没被扫到（实际 %d 个，应有 README.en.md + docs/en 三篇）：%v", scannedEn, docs)
 	}
 }
 
