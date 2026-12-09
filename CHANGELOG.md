@@ -11,6 +11,23 @@
 
 （暂无）
 
+## v0.5.7 · 2026-12-09
+
+发布说明：`docs/releases/v0.5.7.md`。文档层排除、官网 + Pages、国内四渠道镜像，
+外加站点无障碍与 `setup` 假警告两条修正；schema 与召回算法不变。
+
+- **文档层不再被“抢答”**：`.pi/`（工作流草稿会逐字拄题面）、`.backups/`、`site/`
+  进 `defaultExcludes`。⚠ 升级后需手动 `mnemo doc rm --all && mnemo doc index .`
+  + `mnemo vector build --kind doc` 重建一次，否则旧脏行还在库里。
+- **`doc-30` 入册**：`bench sweep` / `bench auto --all` 按集格式分派文档集，落库行 `kind='doc'`；
+  文档一致性脚本第 6 项从“跳过”变硬断言。
+- **官网 + GitHub Pages**：`site/`（中英两页、零外部资源，<https://nekoleamo.github.io/mnemo/>）。
+- **国内下载四渠道**：`install.sh` / `install.ps1` / Homebrew tap / Scoop bucket 都有 Gitee 版
+  （只换 url/homepage，sha256 逐字不变），CI 后置 job 自动镜像附件与三仓。
+- **站点无障碍**：带字按钮的 hover 底改深一档（`--brand-hover`，白字 4.03:1 → 7.87:1）。
+- **`setup` 不再假报“找不到安装位”**（brew / 脚本装法：解析结果 == 当前进程是正常的）。
+- **发布链**：文档一致性对账接进 CI；`package.sh` 加 95% 体积预警。
+
 ## v0.5.6 · 2026-12-09
 
 发布说明：`docs/releases/v0.5.6.md`。两条诊断/安装体验修正，schema 与召回行为不变。
