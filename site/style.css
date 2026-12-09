@@ -358,7 +358,13 @@ img { max-width: 100%; display: block; }
 }
 
 .nav-brand { display: flex; align-items: center; gap: 8px; color: var(--near-black); flex: none; }
-.nav-brand .logo { width: 28px; height: 28px; border-radius: 7px; background: var(--brand); }
+.nav-brand .logo {
+  width: 28px; height: 28px; flex: none; display: block;
+  /* 图标是内联 SVG（rect 自己画底、path 画"M"）；底色与笔画色都走令牌，
+     所以深色档自动变成"薄荷底 + 深墨 M"（9.87:1），不用另写一套。 */
+  border-radius: 7px;
+  overflow: visible;
+}
 .nav-brand b { font-family: var(--font-display); font-size: 18px; font-weight: 500; letter-spacing: -0.02em; }
 
 .nav-links { display: flex; gap: 2px; margin-left: 8px; }
