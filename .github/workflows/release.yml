@@ -57,6 +57,15 @@ jobs:
           unzip -l "dist/${ver}/mnemo_${ver}_windows_amd64.zip"
           ( cd "dist/${ver}" && shasum -a 256 -c SHA256SUMS )
 
+      # 产物体积对账（2026-12-09 审查 medium）：`check-docs-consistency.py` 第 4 项在两个
+      # 自动化路径上都恒跳过 —— ci.yml 的 runner 没有 dist/，而这条发布路径打了产物却不调它，
+      # 于是 README / 站点数字条里的 17.7 / 19.1 MiB 只靠人记得在本机复跑。
+      # 此时 dist/ 有产物、无二进制与库：第 1/2/6 项自然跳过（已写明原因），第 4 项第一次在
+      # 发布路径上真的与 README 对上账。**红了不是误报**：改 README 的体积承诺再重跑，
+      # 别把体积检查从这条链里拆掉 —— 它就是 20 MiB 门禁的对外延伸。
+      - name: 产物体积对账（README ↔ dist/）
+        run: python3 scripts/check-docs-consistency.py --offline
+
       - name: 安装脚本自检（语法 + 不联网的静态路径）
         run: |
           sh -n dist/${{ github.ref_name }}/install.sh

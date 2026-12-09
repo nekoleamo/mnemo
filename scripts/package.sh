@@ -94,6 +94,8 @@ ls -1sh "$out"
 echo
 echo "下一步（发布动作刻意不放进本脚本：tag 推上去就是不可逆的公开）："
 echo "  1. 写发布说明：docs/releases/${ver}.md（仓库里那份是唯一来源，CI 用它当 release 正文）"
+echo "  1b. python3 scripts/check-docs-consistency.py --offline"
+echo "     —— 体积承诺/命令数/渠道串与刚打的 dist/ 对账（CI 也跑，但先在本地红比在 tag 后红便宜）"
 echo "  2. git tag -a ${ver} -m '...' && bash scripts/publish.sh ${ver} --yes"
 echo "     —— 推 main+tag 后**由 CI 发布**（release.yml：重打包 → 校验 → 渲染清单 → 建 release）"
 echo "  3. bash scripts/gen-packaging.sh ${ver}   # 只作本地预览；tap/bucket 要用 release 资产那份"
