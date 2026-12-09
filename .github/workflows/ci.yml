@@ -82,6 +82,7 @@ jobs:
           # PowerShell 只做语法解析（Linux runner 自带 pwsh）：Windows 侧的镜像档逻辑不该
           # 等到有人真在 Windows 上装一次才发现括号少了半个。
           if command -v pwsh >/dev/null; then
+            # shellcheck disable=SC2016  # 单引号是**故意的**：$e 要让 pwsh 展开，不是 bash
             pwsh -NoProfile -Command '
               $e = $null
               [void][System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e)
