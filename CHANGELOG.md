@@ -5,6 +5,12 @@
 
 ## 未发布
 
+（暂无）
+
+## v0.5.5 · 2026-12-09
+
+发布说明：`docs/releases/v0.5.5.md`。二进制行为与 v0.5.4 一致，这一版收口**发布与分发链**。
+
 **2026-12-09 分发渠道上线与发布门禁**
 
 - **Homebrew / Scoop 上线**：`brew install nekoleamo/mnemo/mnemo`、
