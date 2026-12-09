@@ -1,7 +1,9 @@
 # 让 agent 自己配 mnemo（无人值守配置手册）
 
+> 数字（hit@k / 延迟 / 体积）只认 [实测与基线.md](实测与基线.md)：本文出现的读数都是「当时那次实验」，各带集名或日期；两套数并存时按基线页算现状。
+
 给**能跑命令的 agent**（Claude Code / Codex / pi / 自研 harness / CI 脚本）看的一页。
-人手动配置看 [教程.md](教程.md) 与 [命令参考.md](命令参考.md)，档位差异看 README §三「两档：base 与 pro」。
+人手动配置看 [教程.md](教程.md) 与 [命令参考.md](命令参考.md)，档位差异看 [架构-档位边界.md](架构-档位边界.md)。
 
 目标：从「二进制装好了」推到「能用」，并在需要时开 pro —— 全程非交互、幂等、可重跑、每一步都能判定成败。
 
@@ -19,7 +21,7 @@
 ## 1. 决策树（agent 照这个顺序判断）
 
 ```
-① mnemo version？                 → 没有：按 README §四「安装与上手」装（curl/iwr），或问用户要不要装
+① mnemo version？                 → 没有：按 README「安装」那张表装（curl/iwr），或问用户要不要装
 ② mnemo status --json？           → 失败:「找不到库」→ 走 ③；成功: 有 sources 吗？
 ③ mnemo setup --json             → 一次搞定：探测源 + 首索引 + 写 MCP 配置 + 装钩子/技能
 ④ 会话数 = 0？                    → 是：问用户 harness 会话目录在哪 → init --pi-root/--claude-root <目录>
