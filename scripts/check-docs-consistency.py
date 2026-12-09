@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""文档一致性检查：把「文档里写的数」与「代码/产物里真实存在的数」逐项对上。
+
+为什么要这一支（2026-12-09）：doc-30 的成绩在文档里静默过期过一次 —— 表上写着 11/20/26，
+库里最新一条是 11/17/25，两边零交集，谁也不知道该信哪个。人肉核对必然再漏一次，
+所以把"唯一出处"和"门面"之间的每一条连线变成断言。
+
+检查项（每项都会说明"跳过"还是"通过"，跳过**不算失败**但会打印原因）：
+
+  1. 工具面字节       README/英文页里的 `tools/list` 数字 == 真跑一次 MCP 握手量出来的
+  2. 命令数           文档里的"首屏 27 / 第二屏 12" == `mnemo --help` 数出来的
+  3. schema / 依赖    "schema v23" == internal/store 的常量；"6 个依赖" == go.mod 直接依赖条数
+  4. 产物字节与余量   README 的 arm64/amd64 体积 == dist/ 里那份 tar.gz 的真实大小（无 dist → 跳过）
+  5. 延迟必须带负载   出现 p95/ms 的段落里必须有负载口径词，否则读数不可归因
+  6. doc-30 == 库     基线页里那组 hit@1/3/8 与 MRR == bench_results 里最新一条 kind='doc'
+  7. 镜像 tag 对齐    Gitee 最新 release tag == GitHub 最新 tag（--offline 跳过）
+  8. 四渠道命令串一致 curl / iwr / brew / scoop 四条命令在 README、教程、packaging、site 里逐字一致
+
+用法：
+  python3 scripts/check-docs-consistency.py                 # 全跑（有网就查 Gitee）
+  python3 scripts/check-docs-consistency.py --offline       # CI 用：不联网
+  python3 scripts/check-docs-consistency.py --binary ./bin/mnemo --db ./mnemo.db
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+
+OK, INFO, BAD = "✅", "ℹ️", "❌"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# 门面文件：这些是"用户第一眼看到的"，也是数字漂移最容易发生的地方。
+FACE = ["README.md", "README.en.md", "docs/en/commands.md"]
+
+
+def face_files():
+    """门面文件 + 官网（site/ 还没落盘时自动为空，不报错）。"""
+    site = [os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(ROOT, "site", "**", "*.html"), recursive=True)]
+    return FACE + sorted(site)
+# 数一数就算数的地方（正文页，允许出现"当时那次实验"的旧读数，但延迟必须带负载口径）。
+PROSE = ["docs/实测与基线.md", "docs/架构-档位边界.md", "docs/设计取舍.md"]
+
+BIN_LIMIT = 20 * 1024 * 1024      # 门禁（README 承诺 ≤20 MiB）
+BIN_WARN = BIN_LIMIT * 95 // 100  # 95% 预警线
+
+LOAD_WORDS = ("负载", "load", "/核", "核）", "uptime")
+# 只认"p50/p95 = 数字 ms"这种读数：`延迟 +61 ms`、`延迟 +0~1 ms` 是增量，不是读数，
+# 它们本来就不需要负载口径（增量是同一次测量内部比的）。
+# 只认"p50/p95 = 数字 ms"这种读数：`p95 +61 ms` / `p95 40~130 ms` / `p95 ≤51 ms` 分别是增量、
+# 预算区间与红线承诺，都不是"某次测量读出来的延迟"，不该要求负载口径。
+LATENCY_RX = re.compile(r"p(?:50|95)[^A-Za-z\n]{0,12}?(?<![+~≤>→])\d+\s*(?:/\s*\d+\s*)?ms")
+
+
+def read(rel):
+    path = os.path.join(ROOT, rel)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def where(rel, needle):
+    """命中行的行号（报错要指行号，否则人还得自己搜）。"""
+    text = read(rel) or ""
+    for i, line in enumerate(text.split("\n"), 1):
+        if needle in line:
+            return i
+    return 0
+
+
+class Report:
+    def __init__(self):
+        self.fail = 0
+
+    def add(self, name, ok, detail, skip=False):
+        if skip:
+            print(f"{INFO} {name}（跳过）{detail}")
+            return
+        if not ok:
+            self.fail += 1
+        print(f"{OK if ok else BAD} {name}  {detail}")
+
+
+# ---------------------------------------------------------------- 1. 工具面字节
+
+def mcp_tools_bytes(binary):
+    """真跑一次 MCP 握手，量四个口径。返回 dict 或 None（拿不到就跳过）。"""
+    try:
+        p = subprocess.Popen([binary, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, bufsize=1, cwd=ROOT)
+    except OSError:
+        return None
+    try:
+        req = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                        "clientInfo": {"name": "consistency", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        ]
+        for r in req:
+            p.stdin.write(json.dumps(r) + "\n")
+        p.stdin.flush()
+        for line in p.stdout:
+            o = json.loads(line)
+            if o.get("id") == 2:
+                res = o["result"]
+                # 口径必须写死：compact + 不转义中文 = 人真正发给模型的那份。
+                size = lambda x: len(json.dumps(x, separators=(",", ":"), ensure_ascii=False).encode())
+                return {"result": size(res), "tools": size(res["tools"]),
+                        "tool": size(res["tools"][0]), "response": size(o)}
+    finally:
+        try:
+            p.stdin.close()
+        except Exception:
+            pass
+        p.kill()
+    return None
+
+
+def check_tools_bytes(rep, binary, measured):
+    # 文档承诺的是「`result` 载荷 compact」这个口径；其它三个口径只用来解释差异。
+    claims = []
+    for rel in face_files():
+        text = read(rel)
+        if text is None:
+            continue
+        # markdown 的 **632 B** 与站点的 632 B 都算（站点模板里常写成 <b>632 B</b> 或纯文本）
+        for m in re.finditer(r"(\*\*|\b)(\d{3}) B(\*\*)?", text):
+            claims.append((rel, int(m.group(2)), m.group(0).strip()))
+    if not claims:
+        rep.add("1. 工具面字节", True, "门面里没写字节数（无断言）", skip=True)
+        return
+    if measured is None:
+        rep.add("1. 工具面字节", True, f"没有可跑的二进制（{binary}），量不出 tools/list", skip=True)
+        return
+    bad = [(rel, n, raw) for rel, n, raw in claims if n != measured["result"] and n >= 500]  # 小于 500 的是别的字节数
+    detail = (f"文档写 {claims[0][1]} B，实测 result 载荷 compact {measured['result']} B"
+              f"（tools {measured['tools']} / 单个 tool {measured['tool']} / 整个响应 {measured['response']}）")
+    if bad:
+        rel, n, raw = bad[0]
+        ln = where(rel, f"**{n} B**") or where(rel, f"{n} B")
+        rep.add("1. 工具面字节", False, f"{rel}:{ln} 写 {n} B —— {detail}")
+    else:
+        rep.add("1. 工具面字节", True, detail)
+
+
+# ---------------------------------------------------------------- 2. 命令数
+
+def first_screen_commands(binary):
+    try:
+        out = subprocess.run([binary, "--help"], capture_output=True, text=True, cwd=ROOT).stdout
+    except OSError:
+        return None
+    if "Available Commands:" not in out:
+        return None
+    head = out.split("Available Commands:", 1)[1].split("Flags:", 1)[0]
+    # 口径与文档一致：Available Commands 的**全部**行数（含 cobra 自带的 completion / help）——
+    # README 的"首屏 27 条"数的就是这些，少算两条会天天报假红。
+    return [l.split()[0] for l in head.strip().split("\n") if l.strip()]
+
+
+def check_command_count(rep, cmds):
+    text = read("README.md") or ""
+    m = re.search(r"首屏\s*(\d+)\s*条", text)
+    m2 = re.search(r"第二屏\s*(\d+)\s*条", text)
+    if not m:
+        rep.add("2. 命令数", True, "README 没写命令数（无断言）", skip=True)
+        return
+    if cmds is None:
+        rep.add("2. 命令数", True, "没有可跑的二进制，数不出命令", skip=True)
+        return
+    want = int(m.group(1))
+    ok = want == len(cmds)
+    detail = f"README 写首屏 {want} 条，实测 {len(cmds)} 条"
+    if m2:
+        detail += f"；第二屏文档写 {m2.group(1)} 条（子命令不在 --help 里数，靠 docs/命令参考.md 自查）"
+    if not ok:
+        detail = f"README.md:{where('README.md', '首屏')} 写 {want} 条，实测 {len(cmds)} 条：" + "、".join(cmds)
+    rep.add("2. 命令数", ok, detail)
+
+
+# ---------------------------------------------------------------- 3. schema / 依赖
+
+def check_schema_and_deps(rep):
+    src = read("internal/store/schema.go") or ""
+    m = re.search(r"const SchemaVersion = (\d+)", src)
+    schema = m.group(1) if m else None
+    claims = []
+    # 只认"当前是哪一版"的声明：门面文件全文，加上基线页的生成块（"生成于 … · schema vNN"）。
+    # 其余地方的 `schema v19` / `v22 快照` 是历史记述，不是断言 —— 把它们也算进来就是天天假红。
+    sources = [(rel, read(rel) or "") for rel in FACE]
+    base = read("docs/实测与基线.md") or ""
+    sources.append(("docs/实测与基线.md", "\n".join(l for l in base.split("\n") if "生成于" in l)))
+    for rel, text in sources:
+        for mm in re.finditer(r"schema v(\d+)", text):
+            claims.append((rel, mm.group(1)))
+    if schema is None:
+        rep.add("3. schema", True, "读不到 SchemaVersion 常量", skip=True)
+    elif not claims:
+        rep.add("3. schema", True, "文档里没写 schema 版本（无断言）", skip=True)
+    else:
+        bad = [(rel, v) for rel, v in claims if v != schema]
+        if bad:
+            rel, v = bad[0]
+            rep.add("3. schema", False, f"{rel}:{where(rel, f'schema v{v}')} 写 v{v}，代码是 v{schema}")
+        else:
+            rep.add("3. schema", True, f"文档与代码一致：v{schema}")
+
+    gomod = read("go.mod") or ""
+    direct = 0
+    in_req = False
+    for line in gomod.split("\n"):
+        s = line.strip()
+        if s.startswith("require ("):
+            in_req = True
+            continue
+        if in_req and s == ")":
+            in_req = False
+            continue
+        if in_req and s and not s.startswith("//") and "indirect" not in s:
+            direct += 1
+    m = re.search(r"依赖\s*\*\*(\d+)\s*个\*\*|(\d+)\s*direct dependenc", read("README.md") or "")
+    en = re.search(r"(\d+)\s*direct dependenc", read("README.en.md") or "")
+    claim = int(m.group(1) or m.group(2)) if m else (int(en.group(1)) if en else None)
+    if claim is None:
+        rep.add("3. 依赖数", True, "门面里没写依赖数（无断言）", skip=True)
+    else:
+        rep.add("3. 依赖数", claim == direct,
+                f"文档写 {claim} 个，go.mod 直接依赖 {direct} 个")
+
+
+# ---------------------------------------------------------------- 4. 产物字节
+
+def latest_dist_version():
+    """dist/ 下最新的版本目录（按版本号排序，不是按 mtime —— 重打过旧版会骗人）。"""
+    vers = [os.path.basename(d) for d in glob.glob(os.path.join(ROOT, "dist", "*")) if os.path.isdir(d)]
+    if not vers:
+        return None
+
+    def key(v):
+        return [int(x) if x.isdigit() else 0 for x in re.split(r"[^0-9]+", v)]
+    return sorted(vers, key=key)[-1]
+
+
+def artifact_sizes():
+    """**最新版本**的 tar.gz 成员大小（不解包，`tar -tvzf` 就够）。"""
+    out = {}
+    latest = latest_dist_version()
+    if not latest:
+        return out
+    for tgz in glob.glob(os.path.join(ROOT, "dist", latest, "*.tar.gz")):
+        try:
+            res = subprocess.run(["tar", "-tvzf", tgz], capture_output=True, text=True)
+        except OSError:
+            return None
+        for line in res.stdout.split("\n"):
+            name = line.split()[-1] if line.split() else ""
+            if not (name.endswith("mnemo") or name.endswith("mnemo.exe")):
+                continue
+            # BSD tar 与 GNU tar 的列位置不同（owner 是用户名还是 uid/group），
+            # 干脆取"最长的那个纯数字字段"——二进制体积 6~8 位，别的字段都是个位数。
+            nums = [int(x) for x in re.findall(r"(?<=\s)(\d{5,})(?=\s)", line)]
+            if nums:
+                ver = os.path.basename(os.path.dirname(tgz))
+                out[f"{ver}/{os.path.basename(tgz)}"] = max(nums)
+    return out
+
+
+def check_artifact_bytes(rep):
+    sizes = artifact_sizes()
+    if sizes is None:
+        rep.add("4. 产物字节", True, "没有 tar 命令", skip=True)
+        return
+    if not sizes:
+        rep.add("4. 产物字节", True, "没有 dist/ 产物（先跑 scripts/package.sh）", skip=True)
+        return
+    text = read("README.md") or ""
+    checks = []
+    for pat, arch in ((r"\*\*17\.7 MiB\*\*|17\.7 MiB", "darwin_arm64"), (r"19\.1 MiB", "darwin_amd64")):
+        pass
+    # README 的口径是"arm64 17.7 MiB / amd64 19.1 MiB"（darwin）
+    for name, size in sorted(sizes.items()):
+        mib = size / 1024 / 1024
+        if "darwin_arm64" in name:
+            checks.append(("17.7", name, mib))
+        elif "darwin_amd64" in name:
+            checks.append(("19.1", name, mib))
+    if not checks:
+        rep.add("4. 产物字节", True, "dist/ 里没有 darwin 产物", skip=True)
+        return
+    bad = []
+    for want, name, mib in checks:
+        if f"{mib:.1f}" != want:
+            bad.append(f"{name} 实测 {mib:.1f} MiB，README 写 {want}")
+    detail = "；".join(f"{n.split('/')[-1]} {mib:.1f} MiB" for _, n, mib in checks)
+    if bad:
+        rep.add("4. 产物字节", False, " / ".join(bad))
+    else:
+        rep.add("4. 产物字节", True, detail)
+        # 余量也报出来：amd64 曾只剩 873 KiB 就撞线，这种"快撞了"必须每次打包都看得见
+        worst = min(BIN_LIMIT - s for s in sizes.values())
+        print(f"{INFO}   距门禁最小余量 {worst // 1024} KiB（预警线 95% = {BIN_WARN // 1024} KiB）")
+
+
+# ---------------------------------------------------------------- 5. 延迟带负载
+
+def check_latency_load(rep):
+    bad = []
+    for rel in PROSE + FACE:
+        text = read(rel)
+        if text is None:
+            continue
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            # 命中串里带 +/~/≤/→ 的一律不是"读数"（增量、预算区间、红线承诺），跳过
+            hit = False
+            for m in LATENCY_RX.finditer(line):
+                if not re.search(r"[+~≤>→]", m.group(0)):
+                    hit = True
+            if not hit:
+                continue
+            # 同一行或后两行里带负载词就算过了（长句常换行写）；带日期标注的历史读数也放过
+            window = " ".join(lines[max(0, i - 2):i + 3])
+            if any(w in window for w in LOAD_WORDS):
+                continue
+            if re.search(r"\d{4}-\d{2}-\d{2}|\d{2}-\d{2}\s", window):
+                continue
+            bad.append(f"{rel}:{i + 1}")
+    if bad:
+        rep.add("5. 延迟负载口径", False,
+                f"{len(bad)} 处延迟读数没写负载口径（读数不可归因）：{', '.join(bad[:6])}")
+    else:
+        rep.add("5. 延迟负载口径", True, "所有延迟读数都带负载口径或日期标注")
+
+
+# ---------------------------------------------------------------- 6. doc-30 == 库
+
+DOC30_RX = re.compile(r"hit@1/3/8\s*=\s*\*{0,2}(\d+)/(\d+)/(\d+)\*{0,2}\s*·\s*\n?\s*MRR\s*(\d+\.\d+)")
+
+
+def check_doc30(rep, db):
+    text = read("docs/实测与基线.md") or ""
+    m = DOC30_RX.search(text)
+    if not m:
+        rep.add("6. doc-30 == 库", True, "基线页里没找到 doc-30 那一组数（无断言）", skip=True)
+        return
+    want = (int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4)))
+    if not db or not os.path.exists(db):
+        rep.add("6. doc-30 == 库", True, f"没有库文件（{db}），对不上（CI 上正常）", skip=True)
+        return
+    try:
+        out = subprocess.run(
+            ["sqlite3", db, "select hit1,hit3,hit8,mrr,mnemo_version,datetime(created_at/1000,'unixepoch') "
+                            "from bench_results where set_path like '%doc-30%' and kind='doc' "
+                            "order by created_at desc limit 1"],
+            capture_output=True, text=True)
+    except OSError:
+        rep.add("6. doc-30 == 库", True, "没有 sqlite3 命令", skip=True)
+        return
+    row = out.stdout.strip()
+    if not row:
+        rep.add("6. doc-30 == 库", True, "库里没有 doc-30 成绩（等下一次重钉）", skip=True)
+        return
+    hit1, hit3, hit8, mrr, ver, at = row.split("|")
+    if not ver.strip():
+        rep.add("6. doc-30 == 库", True,
+                f"库里那条没有版本印记（{at}），不可归因 —— 文档数 {want[0]}/{want[1]}/{want[2]}，"
+                f"库内 {hit1}/{hit3}/{hit8}；重钉后这条会变硬断言", skip=True)
+        return
+    got = (int(hit1), int(hit3), int(hit8), round(float(mrr), 2))
+    ok = got == (want[0], want[1], want[2], round(want[3], 2))
+    rep.add("6. doc-30 == 库", ok,
+            f"文档 {want[0]}/{want[1]}/{want[2]} · {want[3]}，库里最新 {got[0]}/{got[1]}/{got[2]} · {got[3]}"
+            f"（{ver} @ {at}）")
+
+
+# ---------------------------------------------------------------- 7. 镜像 tag
+
+def owner_repo():
+    mod = re.search(r"^module\s+(\S+)", read("go.mod") or "", re.M)
+    if not mod:
+        return None, None
+    parts = mod.group(1).split("/")
+    if len(parts) < 3:
+        return None, None
+    return parts[-2], parts[-1]
+
+
+def check_mirror_tag(rep, offline):
+    if offline:
+        rep.add("7. 镜像 tag", True, "--offline：不联网，跳过 Gitee/GitHub 比对", skip=True)
+        return
+    owner, repo = owner_repo()
+    if not owner:
+        rep.add("7. 镜像 tag", True, "读不到 module 路径", skip=True)
+        return
+
+    def fetch(url):
+        req = urllib.request.Request(url, headers={"User-Agent": "mnemo-consistency"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.loads(r.read().decode())
+
+    try:
+        gh = fetch(f"https://api.github.com/repos/{owner}/{repo}/releases/latest").get("tag_name", "")
+    except Exception as e:  # noqa: BLE001 — 网络问题不是文档问题
+        rep.add("7. 镜像 tag", True, f"查不到 GitHub 最新 release（{e.__class__.__name__}）", skip=True)
+        return
+    gitee_user = os.environ.get("MNEMO_GITEE_USER", owner)
+    try:
+        gt = fetch(f"https://gitee.com/api/v5/repos/{gitee_user}/{repo}/releases/latest").get("tag_name", "")
+    except Exception as e:  # noqa: BLE001
+        rep.add("7. 镜像 tag", True, f"查不到 Gitee 最新 release（{e.__class__.__name__}）", skip=True)
+        return
+    rep.add("7. 镜像 tag", gh == gt, f"GitHub {gh or '(无)'} · Gitee {gt or '(无)'}")
+
+
+# ---------------------------------------------------------------- 8. 四渠道命令串
+
+CHANNELS = {
+    "curl": re.compile(r"curl -fsSL (https://\S+/scripts/install\.sh)"),
+    "iwr": re.compile(r"iwr -useb (https://\S+/scripts/install\.ps1)"),
+    "brew": re.compile(r"brew install (\S+/mnemo|mnemo-mirror)"),
+    "scoop": re.compile(r"scoop bucket add mnemo (https://\S+)"),
+}
+
+
+def check_channels(rep):
+    files = [f for f in ("README.md", "README.en.md", "docs/教程.md", "packaging/README.md") if read(f)]
+    files += [os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(ROOT, "site", "**", "*.html"), recursive=True)]
+    seen = {}
+    for rel in files:
+        text = read(rel) or ""
+        for name, rx in CHANNELS.items():
+            for m in rx.finditer(text):
+                seen.setdefault(name, {}).setdefault(m.group(1), []).append(rel)
+    if not seen:
+        rep.add("8. 渠道命令串", True, "没有任何渠道命令（无断言）", skip=True)
+        return
+    bad = []
+    for name, variants in seen.items():
+        if len(variants) > 1:
+            spelled = "；".join(f"{v}（{', '.join(sorted(set(r)))}）" for v, r in variants.items())
+            bad.append(f"{name} 有 {len(variants)} 种写法：{spelled}")
+    if bad:
+        rep.add("8. 渠道命令串", False, " ".join(bad))
+    else:
+        rep.add("8. 渠道命令串", True,
+                "、".join(f"{n}×{len(v)}" for n, v in seen.items()) + "（四处逐字一致）")
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description="文档一致性检查（数字与代码/产物/库逐个对账）")
+    ap.add_argument("--offline", action="store_true", help="不联网（CI 用）：跳过镜像 tag 比对")
+    ap.add_argument("--binary", default="", help="mnemo 可执行文件（默认依次试 bin/mnemo、mnemo、$PATH）")
+    ap.add_argument("--db", default=os.path.join(ROOT, "mnemo.db"), help="活库路径（对 doc-30 用）")
+    a = ap.parse_args()
+
+    binary = a.binary
+    if not binary:
+        for cand in (os.path.join(ROOT, "bin", "mnemo"), os.path.join(ROOT, "mnemo")):
+            if os.path.exists(cand) and os.access(cand, os.X_OK):
+                binary = cand
+                break
+        else:
+            binary = "mnemo"
+    if not os.path.isabs(binary) and os.sep not in binary:
+        from shutil import which
+        binary = which(binary) or binary
+
+    rep = Report()
+    measured = mcp_tools_bytes(binary)
+    check_tools_bytes(rep, binary, measured)
+    check_command_count(rep, first_screen_commands(binary))
+    check_schema_and_deps(rep)
+    check_artifact_bytes(rep)
+    check_latency_load(rep)
+    check_doc30(rep, a.db)
+    check_mirror_tag(rep, a.offline)
+    check_channels(rep)
+
+    if rep.fail:
+        print(f"\n结论：{rep.fail} 项不一致 —— 先改文档或先改代码，别让两套数并存")
+        return 1
+    print("\n结论：文档与代码/产物/库一致（跳过的项已在上面写明原因）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

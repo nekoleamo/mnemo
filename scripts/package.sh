@@ -54,8 +54,18 @@ for t in "${targets[@]}"; do
   # 大小守门：README 承诺"二进制 ≤20 MB"（挂在每个 agent 旁边，不能是第二个 Ollama）。
   # 2026-11-28 之前这条**没有任何检查**，Go 1.24+ 默认编进 FIPS 模块后悄悄涨到 24.4 MB。
   sz=$(wc -c < "$out/$name/$bin")
-  if [ "$sz" -gt $((20 * 1024 * 1024)) ]; then
-    echo "✗ $name 的二进制 $((sz / 1024 / 1024)) MB，超过 README 承诺的 20 MB" >&2
+  # 门禁 20 MiB 不变；95%（19 MiB）先预警：amd64 已经贴着线（2026-12-09 实测 19.1 MiB，
+  # 只剩 801 KiB）。撞线才发现的话，就得在"要发版了"的时候临时砍功能 —— 预警留出这条缓冲。
+  limit=$((20 * 1024 * 1024))
+  warn=$((limit * 95 / 100))
+  room=$((limit - sz))
+  printf "   %-28s %6d KiB（距门禁 %d KiB）\n" "$name" "$((sz / 1024))" "$((room / 1024))"
+  if [ "$sz" -gt "$warn" ]; then
+    echo "⚠ $name 已到门禁的 95%（$((sz / 1024 / 1024)) MiB / 上限 $((limit / 1024 / 1024)) MiB，余量 $((room / 1024)) KiB）" >&2
+    echo "  —— 门禁还没破，但下一次改动就可能破：先看是不是新依赖/新嵌入资源带进来的" >&2
+  fi
+  if [ "$sz" -gt "$limit" ]; then
+    echo "✗ $name 的二进制 $((sz / 1024 / 1024)) MB，超过门禁 $((limit / 1024 / 1024)) MiB" >&2
     echo "  先确认 -tags nofips 还在；再看是不是新依赖带进来的" >&2
     exit 1
   fi

@@ -51,6 +51,14 @@ jobs:
         # -count=1：不吃缓存，CI 里缓存命中等于没跑
         run: go test -count=1 ./...
 
+      - name: 文档一致性（文档里的数 == 代码/产物里的数）
+        # 2026-12-09 加：doc-30 曾在文档里静默过期（表上 11/20/26、库里 11/17/25，零交集）。
+        # --offline：CI 不联网 → 镜像 tag 那条跳过；dist/ 与活库在这里本来就不存在，各自跳过。
+        # 二进制要现编：命令数与 `tools/list` 字节数都是从跑起来的二进制里量出来的。
+        run: |
+          go build -o bin/mnemo ./cmd/mnemo
+          python3 scripts/check-docs-consistency.py --offline --binary ./bin/mnemo
+
       - name: 脚本语法
         if: runner.os == 'Linux'
         run: |
