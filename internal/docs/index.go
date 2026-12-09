@@ -21,8 +21,14 @@ import (
 )
 
 // 默认排除目录：这些是"语料爆炸"的来源（一个 node_modules 能顶一万个文件）。
+//
+// `.pi` 是工作流草稿（任务卡 / 审查账本），不是给人查的文档：它会逐字复制
+// 评测集里的 phrase，导致 doc-30 的题被自己的任务卡抢答（实测 165 文件 /
+// 883 段，30 条里 17 条 phrase 已被复制）。注意 `doc rm <子目录>` 是 no-op、
+// `doc index --exclude` 不持久（maintain 重索引时不带 Excludes），排除只能落在
+// 这张表里。
 var defaultExcludes = []string{
-	".git", "node_modules", "dist", "build", "vendor", ".venv", "venv",
+	".git", ".pi", "node_modules", "dist", "build", "vendor", ".venv", "venv",
 	"__pycache__", ".next", ".cache", "target", "bin", "obj", "Pods",
 }
 

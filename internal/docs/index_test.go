@@ -113,6 +113,65 @@ func TestIndexExcludesAndDryRun(t *testing.T) {
 	}
 }
 
+// TestIndexSkipsWorkflowDraftDir 工作流草稿目录 `.pi` 必须被排除。
+//
+// 为什么单独立一条：这些草稿会逐字复制评测集的 phrase，进了文档层就等于把
+// 答案提前写进索引（doc-30 有 17 条被自己抢答），而 maintain 走的是不带
+// Excludes 的重索引 —— 排除只能落在 defaultExcludes，漏一个字就静默复发。
+func TestIndexSkipsWorkflowDraftDir(t *testing.T) {
+	excluded := false
+	for _, d := range defaultExcludes {
+		if d == ".pi" {
+			excluded = true
+		}
+	}
+	if !excluded {
+		t.Fatal("defaultExcludes 里必须有 .pi")
+	}
+
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("keep.md", "# 保留\n\n给人查的文档。\n")
+	mustWrite(".pi/wf/tasks/t1.md", "# 任务卡\n\n这里会抄评测集的 phrase。\n")
+	mustWrite(".pi/wf/tasks/t1.json", "{\"phrase\":\"632 B\"}\n")
+
+	db := newDB(t)
+	res, err := Index(db, Opt{Root: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Added != 1 {
+		t.Fatalf(".pi 应被排除，只剩 1 个文件：%+v", res)
+	}
+	docs, err := db.ListDocs(dir, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range docs {
+		if strings.HasPrefix(d.Rel, ".pi") {
+			t.Fatalf(".pi 下的文件不该进文档层：%s", d.Rel)
+		}
+	}
+	skipped := false
+	for _, p := range res.SkippedDirs {
+		if filepath.Base(p) == ".pi" {
+			skipped = true
+		}
+	}
+	if !skipped {
+		t.Fatalf("遍历时应把 .pi 当排除目录跳过：%v", res.SkippedDirs)
+	}
+}
+
 // TestSplitKeepsLineNumbers 切段必须保住行号（回调结果里 "a.md:3-4" 这种引用要能跳过去）。
 func TestSplitKeepsLineNumbers(t *testing.T) {
 	text := "# 标题\n\n第一段正文，讲构建。\n\n# 第二标题\n\n第二段正文，讲测试。\n"
