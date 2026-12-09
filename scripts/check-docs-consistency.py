@@ -544,23 +544,31 @@ def check_channels(rep):
 def main():
     ap = argparse.ArgumentParser(description="文档一致性检查（数字与代码/产物/库逐个对账）")
     ap.add_argument("--offline", action="store_true", help="不联网（CI 用）：跳过镜像 tag 比对")
+    ap.add_argument("--artifact-only", action="store_true",
+                    help="只跑第 4 项（产物体积 ↔ README）—— 发布前 pre-push 用，此时没有二进制与活库")
     ap.add_argument("--binary", default="", help="mnemo 可执行文件（默认依次试 bin/mnemo、mnemo、$PATH）")
     ap.add_argument("--db", default=os.path.join(ROOT, "mnemo.db"), help="活库路径（对 doc-30 用）")
     a = ap.parse_args()
 
     binary = a.binary
-    if not binary:
+    if a.artifact_only:
+        binary = ""  # 只验产物体积，不需要跑二进制
+    elif not binary:
         for cand in (os.path.join(ROOT, "bin", "mnemo"), os.path.join(ROOT, "mnemo")):
             if os.path.exists(cand) and os.access(cand, os.X_OK):
                 binary = cand
                 break
         else:
             binary = "mnemo"
-    if not os.path.isabs(binary) and os.sep not in binary:
+    if binary and not os.path.isabs(binary) and os.sep not in binary:
         from shutil import which
         binary = which(binary) or binary
 
     rep = Report()
+    if a.artifact_only:
+        # 第 4 项是唯一不需要二进制/活库的断言，也是唯一一个"红了就得烧一个新版本号"的项
+        check_artifact_bytes(rep)
+        return 1 if rep.fail else 0
     measured = mcp_tools_bytes(binary)
     check_tools_bytes(rep, binary, measured)
     check_command_count(rep, first_screen_commands(binary))

@@ -166,6 +166,19 @@ else
   python3 scripts/precheck-public.py --offline --history || { echo "公开门禁未通过，已中止发布（别推了）" >&2; exit 1; }
 fi
 
+# 步骤 1.6/3：产物体积对账 —— README 的体积承诺 ↔ 本地 dist/${tag}（2026-12-10 审查 medium）。
+#
+# 为什么必须在 push **之前**：release.yml 里那条对账要等 tag 推上去才跑，红了则 release 不建，
+# 但 tag 已经公开、本脚本又禁止强移 —— 为一个 0.1 MiB 的文档数字烧一个新版本号。这里验的是
+# 同一批数字（同一个脚本、同一段正则），而 tag 还没公开。
+# 只跑第 4 项（--artifact-only）：其余各项要跑二进制、读活库，属于开发期体检，不是发布前验。
+# 不受 MNEMO_SKIP_PRECHECK 影响 —— 那个逃生阀是给“确认过就要推”的泄漏扫描用的，不是给体积用的。
+echo "步骤 1.6/3 产物体积对账（README ↔ ${dist}）"
+python3 scripts/check-docs-consistency.py --offline --artifact-only || {
+  echo "✗ README 的体积承诺与这次产物不一致：改 README 再重新打 tag（此时 tag 还没推，重打代价为零）" >&2
+  exit 1
+}
+
 echo "步骤 2/3 推 main 与 ${tag}"
 run git push -u origin main
 run git push origin "${tag}"

@@ -63,6 +63,10 @@ jobs:
       # 此时 dist/ 有产物、无二进制与库：第 1/2/6 项自然跳过（已写明原因），第 4 项第一次在
       # 发布路径上真的与 README 对上账。**红了不是误报**：改 README 的体积承诺再重跑，
       # 别把体积检查从这条链里拆掉 —— 它就是 20 MiB 门禁的对外延伸。
+      #
+      # 2026-12-10 审查 medium：这一步是**二次兜底** —— tag 推上去就不可回滚，为一个 0.1 MiB
+      # 的文档数字烧一个新版本号不值。第一道在 publish.sh 的 push 之前（`--artifact-only`，
+      # 那时 tag 还未公开）；本地那份 dist/ 与 CI 重打包的字节可能略有出入，两道都留着。
       - name: 产物体积对账（README ↔ dist/）
         run: python3 scripts/check-docs-consistency.py --offline
 
