@@ -119,7 +119,7 @@ func TestIndexExcludesAndDryRun(t *testing.T) {
 // 抢答；.backups 是旧版 CHANGELOG 与退役方案）。进了文档层就等于把答案提前写进索引，
 // 而 maintain 走的是不带 Excludes 的重索引 —— 排除只能落在 defaultExcludes，漏一个字就静默复发。
 func TestIndexSkipsWorkflowDraftDir(t *testing.T) {
-	for _, want := range []string{".pi", ".backups"} {
+	for _, want := range []string{".pi", ".backups", "site"} {
 		found := false
 		for _, d := range defaultExcludes {
 			if d == want {
@@ -146,6 +146,7 @@ func TestIndexSkipsWorkflowDraftDir(t *testing.T) {
 	mustWrite(".pi/wf/tasks/t1.md", "# 任务卡\n\n这里会抄评测集的 phrase。\n")
 	mustWrite(".pi/wf/tasks/t1.json", "{\"phrase\":\"632 B\"}\n")
 	mustWrite(".backups/CHANGELOG-完整.md", "# 旧 CHANGELOG\n\n632 B / 11/18/25\n")
+	mustWrite("site/index.html", "<h1>官网</h1><p>632 B · 向量超时 · 环境变量</p>\n")
 
 	db := newDB(t)
 	res, err := Index(db, Opt{Root: dir})
@@ -164,8 +165,8 @@ func TestIndexSkipsWorkflowDraftDir(t *testing.T) {
 			t.Fatalf(".pi 下的文件不该进文档层：%s", d.Rel)
 		}
 	}
-	// 两个目录都要出现在"跳过的目录"里：只断言 .pi 的话，.backups 被漏掉也不会有人发现
-	for _, want := range []string{".pi", ".backups"} {
+	// 三个目录都要出现在"跳过的目录"里：只断言 .pi 的话，.backups / site 被漏掉也不会有人发现
+	for _, want := range []string{".pi", ".backups", "site"} {
 		skipped := false
 		for _, p := range res.SkippedDirs {
 			if filepath.Base(p) == want {

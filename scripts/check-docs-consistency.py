@@ -434,10 +434,12 @@ def check_mirror_tag(rep, offline):
 CHANNELS = {
     # 捕获组里排除反引号与行内其他字符：文档里这些命令都是被反引号包着写的，
     # `\S+` 会把收尾的反引号一起吃掉，那就会把"同一个命令"判成两种写法。
-    "curl": re.compile(r"curl -fsSL (https://[^\s`]+/scripts/install\.sh)"),
-    "iwr": re.compile(r"iwr -useb (https://[^\s`]+/scripts/install\.ps1)"),
-    "brew": re.compile(r"(brew install [^\s`]+mnemo[^\s`]*)"),
-    "scoop": re.compile(r"(scoop bucket add mnemo https://[^\s`]+)"),
+    # 捕获组要同时排除反引号与 HTML 边界（引号 / 尖括号 / &）：站点的命令写在
+    # `data-copy="…"` 与 `<code>…</code>` 里，不排除就会把收尾的 `">复制</button>` 当命令的一部分。
+    "curl": re.compile(r"curl -fsSL (https://[^\s`\"<>&]+/scripts/install\.sh)"),
+    "iwr": re.compile(r"iwr -useb (https://[^\s`\"<>&]+/scripts/install\.ps1)"),
+    "brew": re.compile(r"(brew install [^\s`\"<>&]+mnemo[^\s`\"<>&]*)"),
+    "scoop": re.compile(r"(scoop bucket add mnemo https://[^\s`\"<>&]+)"),
 }
 CANON = {
     "curl": {

@@ -31,8 +31,12 @@ import (
 // `.backups` 同理：它是仓内归档（旧版 CHANGELOG 全文、退役方案的拷贝），带真实读数与题面片段。
 // 2026-12-09 实测：把 1043 行的旧 CHANGELOG 归档进去后，下一次 `doc index .` 就把它收进了
 // 文档层 —— 与“仓内不建 docs/archive”是同一条理由，只是换了个目录名。
+//
+// `site` 是官网：它必然**逐段复述**文档里的话（落地页的作用就是这个），进文档层就等于给每个
+// 题面多备一份同义答案。2026-12-09 实测：收进去后 doc-30 从 11/19/26 · 0.52 掉到 10/17/26 · 0.49
+// （跨语言 @1 2→1、精确串 @3 4→3）。官网给人看，不给人查。
 var defaultExcludes = []string{
-	".git", ".pi", ".backups", "node_modules", "dist", "build", "vendor", ".venv", "venv",
+	".git", ".pi", ".backups", "site", "node_modules", "dist", "build", "vendor", ".venv", "venv",
 	"__pycache__", ".next", ".cache", "target", "bin", "obj", "Pods",
 }
 

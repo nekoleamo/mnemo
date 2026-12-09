@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mnemo — a local-first memory layer for coding agents</title>
+<meta name="description" content="Index pi / Claude Code / Codex / any NDJSON harness session logs into one SQLite file and recall them through one MCP tool. Zero model at runtime, 17.7 MiB single binary.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%231b6f5a'/%3E%3Cpath d='M4 11V5l4 4 4-4v6' fill='none' stroke='%23fbfaf8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body class="lang-en">
+<div class="page">
+
+  <div class="nav-wrap">
+    <nav class="nav" aria-label="Main navigation">
+      <a class="nav-brand" href="#"><span class="logo"></span><b>mnemo</b></a>
+      <span class="tag">mcp</span>
+      <span class="ver" data-version>v0.5.6</span>
+      <div class="nav-links">
+        <a href="#why">Why</a>
+        <a href="#tiers">Tiers</a>
+        <a href="#commands">Commands</a>
+        <a href="#faq">FAQ</a>
+      </div>
+      <div class="nav-actions">
+        <button class="theme-toggle" type="button" aria-pressed="false" aria-label="Toggle dark mode"></button>
+        <a class="lang" href="../index.html" hreflang="zh-CN" aria-label="切换到中文">中文</a>
+        <a class="nav-btn nav-btn--solid" href="#install">Install</a>
+      </div>
+    </nav>
+  </div>
+
+  <header class="hero hero-split" id="install">
+    <div>
+      <p class="hero-pill">Local-first <b>·</b> zero model in the base tier <b>·</b> MIT</p>
+      <h1>One file,<br>holding your <em>memory</em></h1>
+      <p class="hero-stack">pi<i>·</i>claude<i>·</i>codex<i>·</i>any NDJSON</p>
+      <p class="trust">
+        <span>17.7 MiB single binary</span><span>no daemon</span><span>6 dependencies</span><span>632 B tool surface</span><span>no telemetry</span>
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn--primary" href="#install">Copy the install command</a>
+        <a class="btn btn--ghost" href="https://github.com/nekoleamo/mnemo/releases">Releases</a>
+      </div>
+    </div>
+
+    <div>
+      <div class="install-grid">
+        <div class="install install--wide">
+          <div class="row"><span class="os">macOS · Linux</span>
+            <button class="copy" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh | sh">Copy</button>
+          </div>
+          <code>curl -fsSL https://raw.githubusercontent.com/…/install.sh | sh</code>
+        </div>
+        <div class="install install--wide">
+          <div class="row"><span class="os">Windows</span>
+            <button class="copy" type="button" data-copy="iwr -useb https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.ps1 | iex">Copy</button>
+          </div>
+          <code>iwr -useb https://raw.githubusercontent.com/…/install.ps1 | iex</code>
+        </div>
+        <div class="install">
+          <div class="row"><span class="os">Homebrew</span>
+            <button class="copy" type="button" data-copy="brew install nekoleamo/mnemo/mnemo">Copy</button>
+          </div>
+          <code>brew install nekoleamo/mnemo/mnemo</code>
+        </div>
+        <div class="install">
+          <div class="row"><span class="os">Scoop</span>
+            <button class="copy" type="button" data-copy="scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo&#10;scoop install mnemo">Copy</button>
+          </div>
+          <code>scoop bucket add mnemo<br>scoop install mnemo</code>
+        </div>
+      </div>
+      <p class="fallback">Slow from GitHub? Add <button class="linkbtn" type="button" data-copy="curl -fsSL https://gitee.com/null_593_5354/mnemo/raw/main/scripts/install.sh | sh -s -- --mirror gitee">--mirror gitee</button> to use the Gitee mirror:
+        GitHub stays the source of truth and the mirror is byte-identical (the same <code>SHA256SUMS</code> covers both).
+        If the mirror is unreachable the script fails loudly and prints the GitHub fallback — it never switches silently.</p>
+    </div>
+  </header>
+
+  <div class="term" role="img" aria-label="Example output of mnemo recall (synthesised, not a real session)">
+    <div class="term-bar">
+      <span class="term-lights"><i></i><i></i><i></i></span>
+      <span class="term-title">mnemo recall "vector timeout"</span>
+    </div>
+<pre><span class="p">$</span> <span class="cmd">mnemo recall "vector timeout"</span>
+<span class="dim">3 sessions · 0.6 ms · base tier (no model)</span>
+<span class="ok">00:00:06</span>  docs/环境变量.md:42-58  <span class="dim">MNEMO_VECTOR_TIMEOUT_MS=300</span>
+<span class="ok">00:00:06</span>  #12 decision  <span class="dim">300 ms, prefer lexical over waiting</span>
+<span class="dim">00:00:06</span>  session 7f2c…  <span class="dim">"it stalls whole when the endpoint wobbles"</span>
+<span class="p">$</span> <span class="cursor"></span></pre>
+  </div>
+
+  <ul class="stats">
+    <li><b>17.7</b><span>MiB binary</span></li>
+    <li><b>0</b><span>daemons</span></li>
+    <li><b>6</b><span>direct deps</span></li>
+    <li><b>632</b><span>B tool surface</span></li>
+    <li><b>8</b><span>modes</span></li>
+  </ul>
+
+  <section id="why">
+    <div class="section-head">
+      <h2 class="section-title">What it solves</h2>
+      <p class="section-lede">Session logs are plain text: grep answers "where did this word appear", never "why did we decide this".</p>
+    </div>
+    <div class="features">
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">recall</span>
+            <span class="v">FTS + bigram
++ weighted RRF
+<em>0.6 ms p50 · no model</em></span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">Zero-model recall</h3>
+          <ul class="feature-points">
+            <li>The base tier is one SQLite query: no network, no model, no daemon</li>
+            <li>Independent signal families (lexical / CJK bigram / synthetic questions / vectors / notes / pages) merge in one fusion layer</li>
+            <li>The pro tier adds exactly one embedding call; the boundary lives in <code>internal/tier</code>, so a base-tier model call is refused by code</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">reflect</span>
+            <span class="v">note:37
+→ page:12
+<em>→ session · three levels</em></span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">Checkable conclusions</h3>
+          <ul class="feature-points">
+            <li>"Why did we decide this" returns an extractive summary plus three levels of evidence, never a fluent guess</li>
+            <li>Anything a model writes lands as <code>pending</code>; only a human <code>accept</code> makes it recallable</li>
+            <li>The write path has four outcomes (add / update / delete / noop) and every one needs a source</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">fact</span>
+            <span class="v">fact ls --at 2026-03
+<em>old facts get invalid_at</em>
+history is kept</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">A double time axis</h3>
+          <ul class="feature-points">
+            <li>Session time and code time: <code>valid_at / invalid_at</code> answer "what was true back then"</li>
+            <li><code>blame</code> / <code>trail</code> / <code>origin</code> connect a git sha back to the session and the sentence that caused it</li>
+            <li>Facts get superseded, never erased; a March decision still reads like March</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">doc find</span>
+            <span class="v">docs/环境变量.md:42-58
+<em>file + line range</em>
+tail-only, never displaces</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">The document layer is its own entry</h3>
+          <ul class="feature-points">
+            <li>Repo-text hits are appended after real results and never take a ranking slot; mixing them in costs the exact-match set dozens of hits</li>
+            <li><code>doc find</code> searches documents only, on its own chain (lexical + chunk vectors fused by RRF)</li>
+            <li>Off by default: anyone who never indexed a directory is unaffected, and injection never reads it</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">tier</span>
+            <span class="v">base  no model · no network
+pro   one embedding call
+<em>capabilities = code</em></span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">Two tiers are a capability table</h3>
+          <ul class="feature-points">
+            <li>Only capabilities registered in <code>internal/tier</code> may be called; the base tier is refused at the call site</li>
+            <li><code>mnemo model ls</code> prints one table: capability · state · tier limit · config key</li>
+            <li>Switching tiers changes configuration, not the library; <code>doctor</code> pings once to prove the capability works</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">maintain</span>
+            <span class="v">hooked to inject / mcp
+<em>no cron</em>
+no long-running process</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">Freshness as a side effect</h3>
+          <ul class="feature-points">
+            <li>If someone is using it, it maintains itself: three gates (interval / new sessions / staleness) ordered cheapest first</li>
+            <li>Derived layers (synthetic questions / cards / pages / vectors) rebuild on demand, coverage reported by <code>doctor</code></li>
+            <li>Privacy has one choke point: redaction at ingest time, and keys never enter the library</li>
+          </ul>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <section id="tiers">
+    <div class="section-head">
+      <h2 class="section-title">Two tiers</h2>
+      <p class="section-lede">Switching tiers changes configuration, never the library. The numbers come from one frozen snapshot and the same 688 needles.</p>
+    </div>
+    <table class="doctable tiers">
+      <thead><tr><th>Item</th><th>base</th><th>pro</th></tr></thead>
+      <tbody>
+        <tr><td>Calls a model on recall</td><td class="yes">no</td><td>one embedding call</td></tr>
+        <tr><td>Extra dependency</td><td class="yes">none</td><td>any OpenAI-compatible endpoint</td></tr>
+        <tr><td>What you configure</td><td><code>mnemo setup</code></td><td>two more: <code>--embed-url</code> + <code>vector build</code></td></tr>
+        <tr><td>Recall p95 (at 0.5 load/core)</td><td class="yes">101 ms</td><td>118 ms</td></tr>
+        <tr><td>Recall p50</td><td class="yes">30 ms</td><td>33 ms</td></tr>
+        <tr><td>Model-spending capabilities</td><td class="no">refused by tier</td><td>optional, all two-stage and offline</td></tr>
+      </tbody>
+    </table>
+    <p class="after">Numbers live in <a href="https://github.com/nekoleamo/mnemo/blob/main/docs/实测与基线.md">docs/实测与基线.md</a>
+      (Chinese). Latency only compares at the same load: under load the reranker degrades in batches, so that reading equals "rerank off" and is not attributable.</p>
+  </section>
+
+  <section id="commands">
+    <div class="section-head">
+      <h2 class="section-title">Commands</h2>
+      <p class="section-lede">27 on the first screen; the full table is <code>docs/命令参考.md</code>, and <code>mnemo &lt;command&gt; --help</code> is always more accurate.</p>
+    </div>
+    <table class="doctable">
+      <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td>recall</td><td>The everyday entry: candidates → weighted RRF → readable snippets (no model in the base tier)</td></tr>
+        <tr><td>reflect</td><td>"Why did we decide this": extractive summary plus note / page / process evidence</td></tr>
+        <tr><td>context</td><td>When you need the detail: expand one hit into a long enough context</td></tr>
+        <tr><td>sessions</td><td>Browse sessions: <code>ls</code> / <code>show</code> / <code>trail</code> / <code>blame</code> / <code>fix</code> / <code>friction</code> …</td></tr>
+        <tr><td>note</td><td>Explicit memory (short conclusions a human or model proposed): <code>add</code> / <code>ls</code> / <code>edit</code></td></tr>
+        <tr><td>fact</td><td>Fact layer (sourced, supersedable): <code>build</code> / <code>ls --at 2026-03</code> / <code>reindex</code></td></tr>
+        <tr><td>doc</td><td>The document layer's own entry: <code>index</code> / <code>find</code> / <code>stats</code> / <code>roots</code></td></tr>
+        <tr><td>bench</td><td>Offline evaluation: build sets from history, measure hit@k / MRR / latency on a frozen snapshot</td></tr>
+        <tr><td>doctor</td><td>Health check: stale sources, index errors, broken cursors, library state; <code>--json</code> for agents</td></tr>
+      </tbody>
+    </table>
+    <p class="after">On the MCP side there is exactly <b>one</b> tool, <code>mnemo</code>: eight <code>mode</code>s
+      (recall / context / fix / orient / blame / reflect / status / remember) plus one <code>deep</code> flag, and the whole
+      <code>tools/list</code> <code>result</code> payload is 632 B; bytes that ride along every turn cannot grow on "more clarity".</p>
+  </section>
+
+  <section id="faq">
+    <div class="section-head">
+      <h2 class="section-title">FAQ</h2>
+    </div>
+    <div class="faq">
+      <details open>
+        <summary><h3>Does it upload my sessions?</h3><span class="chev"></span></summary>
+        <p class="answer">No. The base tier never touches the network: indexing runs on your machine and the library is a single file,
+          <code>~/.mnemo/mnemo.db</code>. The pro tier sends only the <b>query string</b> to the embedding endpoint you configured,
+          never transcripts. Credentials are redacted at ingest, and keys never enter the library.</p>
+      </details>
+      <details>
+        <summary><h3>How is this different from a vector store / RAG?</h3><span class="chev"></span></summary>
+        <p class="answer">RAG returns "similar text" and cannot answer "why did we decide this". mnemo keeps a conclusion layer
+          (notes → pages → facts) with a double time axis on top of raw sessions, so it can answer "what is the state now" and
+          "who changed this line and why". It deliberately does not do general document Q&amp;A; that is a different job.</p>
+      </details>
+      <details>
+        <summary><h3>How much disk does the library take?</h3><span class="chev"></span></summary>
+        <p class="answer">Roughly 42% of the raw logs (184k events → ~742 MB in our case). Every derived layer (synthetic questions,
+          cards, pages, vectors) is rebuildable, <code>db prune</code> / <code>db vacuum</code> live under one command, and if you
+          ever want it gone you delete one file.</p>
+      </details>
+      <details>
+        <summary><h3>Downloads are slow here. What now?</h3><span class="chev"></span></summary>
+        <p class="answer">Add <code>--mirror gitee</code> to the installer, or use the Gitee raw one-liner (the button in the install block).
+          GitHub stays the source of truth and the mirror is byte-identical, so <code>SHA256SUMS</code> covers both; when the mirror is
+          unreachable the script errors out and prints the GitHub fallback instead of switching silently.</p>
+      </details>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <div class="foot-top">
+      <div class="mark">
+        <p class="name">mnemo</p>
+        <p>A local-first memory layer for coding agents</p>
+        <p>v0.5.6 · Apache-2.0</p>
+      </div>
+      <nav class="foot-cols">
+        <div class="foot-col"><h4>Project</h4><a href="https://github.com/nekoleamo/mnemo">Source</a><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/en/commands.md">Commands (EN)</a><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/en/getting-started.md">Getting started</a></div>
+        <div class="foot-col"><h4>Numbers</h4><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/实测与基线.md">Baseline</a><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/方法-评测与调参.md">Method</a></div>
+        <div class="foot-col"><h4>Design</h4><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/设计取舍.md">Trade-offs</a><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/通用算法.md">Algorithms</a></div>
+        <div class="foot-col"><h4>Mirror</h4><a href="https://gitee.com/null_593_5354/mnemo">gitee</a><a href="https://github.com/nekoleamo/homebrew-mnemo">Homebrew tap</a><a href="https://github.com/nekoleamo/scoop-mnemo">Scoop bucket</a></div>
+        <div class="foot-col"><h4>License</h4><a href="https://github.com/nekoleamo/mnemo/blob/main/LICENSE">Apache-2.0</a></div>
+      </nav>
+    </div>
+    <div class="foot-bottom">
+      <p>Apache-2.0 · <b>no analytics</b> · no third-party assets</p>
+      <p>Static page: no cookies, no tracking, no third-party fonts · version injected by CI</p>
+    </div>
+  </footer>
+
+  <button class="to-top" type="button" aria-label="Back to top">
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 13V3.6M3.4 8.2 8 3.6l4.6 4.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>Top</span>
+  </button>
+
+</div>
+<script>
+document.querySelectorAll('[data-copy]').forEach(function (el) {
+  el.addEventListener('click', function () {
+    if (!navigator.clipboard) return;
+    if (!el.dataset.label) el.dataset.label = el.textContent;
+    navigator.clipboard.writeText(el.dataset.copy).then(function () {
+      el.textContent = 'Copied'; el.classList.add('done');
+      setTimeout(function () { el.textContent = el.dataset.label; el.classList.remove('done'); }, 1400);
+    });
+  });
+});
+(function () {
+  var btn = document.querySelector('.theme-toggle');
+  var root = document.documentElement;
+  var sysDark = matchMedia('(prefers-color-scheme: dark)');
+  function isDark() { return root.dataset.theme ? root.dataset.theme === 'dark' : sysDark.matches; }
+  function sync() { btn.setAttribute('aria-pressed', String(isDark())); }
+  btn.addEventListener('click', function () {
+    root.dataset.theme = isDark() ? 'light' : 'dark';
+    try { localStorage.setItem('theme', root.dataset.theme); } catch (e) {}
+    sync();
+  });
+  try { var saved = localStorage.getItem('theme'); if (saved) root.dataset.theme = saved; } catch (e) {}
+  sync();
+  sysDark.addEventListener('change', sync);
+})();
+(function () {
+  var btn = document.querySelector('.to-top');
+  if (!btn) return;
+  var reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  var ticking = false;
+  function sync() { ticking = false; btn.classList.toggle('is-on', window.scrollY > window.innerHeight * 0.9); }
+  addEventListener('scroll', function () { if (ticking) return; ticking = true; requestAnimationFrame(sync); }, { passive: true });
+  addEventListener('resize', sync);
+  btn.addEventListener('click', function () { window.scrollTo({ top: 0, behavior: reduce.matches ? 'auto' : 'smooth' }); });
+  sync();
+})();
+</script>
+</body>
+</html>

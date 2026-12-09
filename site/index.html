@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mnemo — 本地优先的 agent 记忆层</title>
+<meta name="description" content="把 pi / Claude Code / Codex / 任意 NDJSON harness 的会话记录索引进一个 SQLite 文件，用一个 MCP 工具召回。base 档零模型、零常驻、单二进制 17.7 MiB。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%231b6f5a'/%3E%3Cpath d='M4 11V5l4 4 4-4v6' fill='none' stroke='%23fbfaf8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+
+  <div class="nav-wrap">
+    <nav class="nav" aria-label="主导航">
+      <a class="nav-brand" href="#"><span class="logo"></span><b>mnemo</b></a>
+      <span class="tag">mcp</span>
+      <span class="ver" data-version>v0.5.6</span>
+      <div class="nav-links">
+        <a href="#why">它解决什么</a>
+        <a href="#tiers">两档</a>
+        <a href="#commands">命令</a>
+        <a href="#faq">常见问题</a>
+      </div>
+      <div class="nav-actions">
+        <button class="theme-toggle" type="button" aria-pressed="false" aria-label="切换深色"></button>
+        <a class="lang" href="en/index.html" hreflang="en" aria-label="Switch to English">EN</a>
+        <a class="nav-btn nav-btn--solid" href="#install">安装</a>
+      </div>
+    </nav>
+  </div>
+
+  <header class="hero hero-split" id="install">
+    <div>
+      <p class="hero-pill">本地优先 <b>·</b> base 档零模型 <b>·</b> MIT</p>
+      <h1>一个文件，<br>装下你的<em>记忆</em></h1>
+      <p class="hero-stack">pi<i>·</i>claude<i>·</i>codex<i>·</i>任意 NDJSON</p>
+      <p class="trust">
+        <span>单二进制 17.7 MiB</span><span>零常驻</span><span>6 个依赖</span><span>632 B 工具面</span><span>不采集统计</span>
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn--primary" href="#install">复制安装命令</a>
+        <a class="btn btn--ghost" href="https://github.com/nekoleamo/mnemo/releases">发布产物</a>
+      </div>
+    </div>
+
+    <div>
+      <div class="install-grid">
+        <div class="install install--wide">
+          <div class="row"><span class="os">macOS · Linux</span>
+            <button class="copy" type="button" data-copy="curl -fsSL https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.sh | sh">复制</button>
+          </div>
+          <code>curl -fsSL https://raw.githubusercontent.com/…/install.sh | sh</code>
+        </div>
+        <div class="install install--wide">
+          <div class="row"><span class="os">Windows</span>
+            <button class="copy" type="button" data-copy="iwr -useb https://raw.githubusercontent.com/nekoleamo/mnemo/main/scripts/install.ps1 | iex">复制</button>
+          </div>
+          <code>iwr -useb https://raw.githubusercontent.com/…/install.ps1 | iex</code>
+        </div>
+        <div class="install">
+          <div class="row"><span class="os">Homebrew</span>
+            <button class="copy" type="button" data-copy="brew install nekoleamo/mnemo/mnemo">复制</button>
+          </div>
+          <code>brew install nekoleamo/mnemo/mnemo</code>
+        </div>
+        <div class="install">
+          <div class="row"><span class="os">Scoop</span>
+            <button class="copy" type="button" data-copy="scoop bucket add mnemo https://github.com/nekoleamo/scoop-mnemo&#10;scoop install mnemo">复制</button>
+          </div>
+          <code>scoop bucket add mnemo<br>scoop install mnemo</code>
+        </div>
+      </div>
+      <p class="fallback">国内直连慢：安装脚本加 <button class="linkbtn" type="button" data-copy="curl -fsSL https://gitee.com/null_593_5354/mnemo/raw/main/scripts/install.sh | sh -s -- --mirror gitee">--mirror gitee</button> 走镜像。
+        GitHub 仍是事实源、Gitee 是同字节的另一份（哈希两边通用）；镜像不可达时脚本会明确报错并给出回退命令，不会静默切源。</p>
+    </div>
+  </header>
+
+  <div class="term" role="img" aria-label="mnemo recall 的示例输出（合成，不是真实会话）">
+    <div class="term-bar">
+      <span class="term-lights"><i></i><i></i><i></i></span>
+      <span class="term-title">mnemo recall "向量超时怎么配"</span>
+    </div>
+<pre><span class="p">$</span> <span class="cmd">mnemo recall "向量超时怎么配"</span>
+<span class="dim">3 条会话 · 0.6 ms · base 档（零模型）</span>
+<span class="ok">00:00:06</span>  docs/环境变量.md:42-58  <span class="dim">MNEMO_VECTOR_TIMEOUT_MS=300</span>
+<span class="ok">00:00:06</span>  #12 决定    <span class="dim">超时一律 300 ms，宁可靠词法也不要等</span>
+<span class="dim">00:00:06</span>  会话 7f2c…   <span class="dim">"线上端点抖的时候它整个卡住"</span>
+<span class="p">$</span> <span class="cursor"></span></pre>
+  </div>
+
+  <ul class="stats">
+    <li><b>17.7</b><span>MiB 二进制</span></li>
+    <li><b>0</b><span>常驻进程</span></li>
+    <li><b>6</b><span>个直接依赖</span></li>
+    <li><b>632</b><span>B 工具面</span></li>
+    <li><b>8</b><span>个 mode</span></li>
+  </ul>
+
+  <section id="why">
+    <div class="section-head">
+      <h2 class="section-title">它解决什么</h2>
+      <p class="section-lede">会话记录是纯文本日志 —— grep 答得出"这个词出现在哪"，答不出"当初为什么这么定"。</p>
+    </div>
+    <div class="features">
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">recall</span>
+            <span class="v">FTS + bigram
++ RRF 融合
+<em>0.6 ms p50 · 零模型</em></span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">零模型召回</h3>
+          <ul class="feature-points">
+            <li>base 档就是一次 SQLite 查询：不联网、不调模型、不常驻服务</li>
+            <li>多信号族（词法 / CJK bigram / 合成问 / 向量 / 笔记 / 页）由融合层统一收口</li>
+            <li>pro 档只多一层 embedding，能力边界写在 <code>internal/tier</code> 里 —— 挡你的是代码，不是自觉</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">reflect</span>
+            <span class="v">note:37
+→ page:12
+<em>→ 会话 · 三级证据</em></span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">结论层的可核对</h3>
+          <ul class="feature-points">
+            <li>「当初为什么这么定」给的是<b>抽取式摘要 + 三级证据</b>，不是编一句流畅的话</li>
+            <li>模型写下的结论一律先落 <code>pending</code>，人 <code>accept</code> 之后才进召回</li>
+            <li>写路径四种结局（add / update / delete / noop），每条都要给出处</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">fact</span>
+            <span class="v">fact ls --at 2026-03
+<em>旧事实写 invalid_at</em>
+不覆盖历史</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">双时间轴</h3>
+          <ul class="feature-points">
+            <li>会话时间 + 代码时间：<code>valid_at / invalid_at</code> 回答"那时候是什么状态"</li>
+            <li><code>blame</code> / <code>trail</code> / <code>origin</code> 把 git sha 接回会话与那句提问</li>
+            <li>事实会被取代，但不被抹掉 —— 三月份的决定现在查，还是三月份的样子</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">doc find</span>
+            <span class="v">docs/环境变量.md:42-58
+<em>文件 + 行号区间</em>
+命中挂尾 · 不占名额</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">文档层走独立入口</h3>
+          <ul class="feature-points">
+            <li>仓库文本的命中挂在尾部、不占排名名额；混进会话排名会让精确集掉几十条</li>
+            <li><code>doc find</code> 只搜文档，独立一条链（词法 + 段向量两路 RRF）</li>
+            <li>默认关：没索引过的人零影响，注入永不读 doc 层</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">tier</span>
+            <span class="v">base  零模型 · 零网络
+pro    一层 embedding
+<em>能力表 = 代码</em></span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">两档是一张能力表</h3>
+          <ul class="feature-points">
+            <li>在 <code>internal/tier</code> 里登记过的能力才允许调用，base 档想调模型直接被拒</li>
+            <li><code>mnemo model ls</code> 一张表说清「能力 · 状态 · 档位限制 · 配置项」</li>
+            <li>换档只改配置、库不动；<code>doctor</code> 会 ping 一次，确认能力真能用上</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="feature">
+        <div class="feature-media" style="margin:0">
+          <div class="frag">
+            <span class="k">maintain</span>
+            <span class="v">挂在 inject / mcp 上
+<em>没有 cron</em>
+没有常驻进程</span>
+          </div>
+        </div>
+        <div>
+          <h3 class="feature-name">保鲜顺带做</h3>
+          <ul class="feature-points">
+            <li>有人在用就在维护：三道闸（间隔 / 新会话数 / 过期比例）按代价从低到高排</li>
+            <li>派生层（合成问 / 会话卡 / 页 / 向量）坏了就重建，覆盖率由 <code>doctor</code> 报</li>
+            <li>隐私只在一处把关：入库那一刻打码，key 本身永不入库</li>
+          </ul>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <section id="tiers">
+    <div class="section-head">
+      <h2 class="section-title">两档</h2>
+      <p class="section-lede">换来换去只换配置，库还是那一个。下面的数是同一份快照、同一批 688 条 needle 上量的。</p>
+    </div>
+    <table class="doctable tiers">
+      <thead><tr><th>项</th><th>base</th><th>pro</th></tr></thead>
+      <tbody>
+        <tr><td>召回要不要调模型</td><td class="yes">不调</td><td>一层 embedding</td></tr>
+        <tr><td>额外依赖</td><td class="yes">无</td><td>一个 OpenAI 兼容端点</td></tr>
+        <tr><td>要配什么</td><td><code>mnemo setup</code></td><td>多两条：<code>--embed-url</code> + <code>vector build</code></td></tr>
+        <tr><td>召回 p95（负载 0.5/核）</td><td class="yes">101 ms</td><td>118 ms</td></tr>
+        <tr><td>召回 p50</td><td class="yes">30 ms</td><td>33 ms</td></tr>
+        <tr><td>要花模型钱的能力</td><td class="no">档位直接拒绝</td><td>可选，全部离线两段式</td></tr>
+      </tbody>
+    </table>
+    <p class="after">数字只认 <a href="https://github.com/nekoleamo/mnemo/blob/main/docs/实测与基线.md">docs/实测与基线.md</a>。
+      延迟只跟"同负载下跑的"比 —— 负载高时重排会整批降级，那种读数等于关重排、不可归因。</p>
+  </section>
+
+  <section id="commands">
+    <div class="section-head">
+      <h2 class="section-title">命令</h2>
+      <p class="section-lede">首屏 27 条，全量在 docs/命令参考.md；<code>mnemo &lt;命令&gt; --help</code> 永远更准。</p>
+    </div>
+    <table class="doctable">
+      <thead><tr><th>命令</th><th>做什么</th></tr></thead>
+      <tbody>
+        <tr><td>recall</td><td>日常入口：候选 → 加权 RRF → 可读片段（base 档全程零模型）</td></tr>
+        <tr><td>reflect</td><td>「当初为什么这么定」：抽取式摘要 + 笔记 / 页 / 过程三级证据</td></tr>
+        <tr><td>context</td><td>要细节时用：把一次命中展开成足够长的上下文</td></tr>
+        <tr><td>sessions</td><td>浏览会话：<code>ls</code> / <code>show</code> / <code>trail</code> / <code>blame</code> / <code>fix</code> / <code>friction</code> …</td></tr>
+        <tr><td>note</td><td>显式记忆（人写或模型提议的短结论）：<code>add</code> / <code>ls</code> / <code>edit</code></td></tr>
+        <tr><td>fact</td><td>事实层（有出处、会被取代）：<code>build</code> / <code>ls --at 2026-03</code> / <code>reindex</code></td></tr>
+        <tr><td>doc</td><td>文档层独立入口：<code>index</code> / <code>find</code> / <code>stats</code> / <code>roots</code></td></tr>
+        <tr><td>bench</td><td>离线评测：从历史造集，在冻结快照上量 hit@k / MRR / 延迟</td></tr>
+        <tr><td>doctor</td><td>体检：源停更、索引报错、游标失效、库状态；<code>--json</code> 给 agent</td></tr>
+      </tbody>
+    </table>
+    <p class="after">MCP 侧只有<b>一个</b>工具 <code>mnemo</code>：八个 <code>mode</code>（recall / context / fix / orient / blame / reflect / status / remember）
+      加一个 <code>deep</code> 开关，整个 <code>tools/list</code> 的 <code>result</code> 载荷 632 B —— 每轮都要带的字节，不能靠"再长一点更清楚"。</p>
+  </section>
+
+  <section id="faq">
+    <div class="section-head">
+      <h2 class="section-title">常见问题</h2>
+    </div>
+    <div class="faq">
+      <details open>
+        <summary><h3>它会把我的会话上传吗？</h3><span class="chev"></span></summary>
+        <p class="answer">base 档不联网：索引在你机器上做，库就是 <code>~/.mnemo/mnemo.db</code> 一个文件。pro 档只把<b>查询串</b>发给你自己配的
+          embedding 端点，不发会话原文；不配就一直留在 base 档。凭据在入库那一刻打码，key 本身永不入库。</p>
+      </details>
+      <details>
+        <summary><h3>和向量库 / RAG 有什么区别？</h3><span class="chev"></span></summary>
+        <p class="answer">RAG 给你"相似文本"，答不了"我们当初为什么这么定"。mnemo 在会话之上还有结论层（笔记 → 页 → 事实）与双时间轴，
+          所以能回答"现在是哪个状态""这行代码是谁、为什么改的"。反过来它也不做通用文档问答 —— 那是另一件事。</p>
+      </details>
+      <details>
+        <summary><h3>库会占多少磁盘？</h3><span class="chev"></span></summary>
+        <p class="answer">大约原始日志的 42%（184k 事件 → 742 MB 量级）。派生层（合成问 / 卡 / 页 / 向量）都能重建，
+          <code>db prune</code> / <code>db vacuum</code> 在同一个命令下面；不想要就整个文件删掉。</p>
+      </details>
+      <details>
+        <summary><h3>国内下载慢怎么办？</h3><span class="chev"></span></summary>
+        <p class="answer">安装脚本加 <code>--mirror gitee</code>，或用 Gitee 的 raw 自举命令（首页安装块里那个按钮）。
+          GitHub 仍是事实源，Gitee 是逐字节镜像，<code>SHA256SUMS</code> 两边通用；镜像不可达时脚本会明确报错并打印 GitHub 回退命令，不会静默切源。</p>
+      </details>
+    </div>
+  </section>
+
+  <section>
+    <div class="en-card" lang="en">
+      <h2>In English</h2>
+      <p>mnemo is a local-first memory layer for coding agents. It indexes pi / Claude Code / Codex (or any NDJSON harness)
+        session logs into a single SQLite file and recalls them through <b>one</b> MCP tool whose whole
+        <code>tools/list</code> <code>result</code> payload is <b>632 B</b>. The base tier never calls a model — recall is one SQLite
+        query, binaries are <b>17.7 MiB</b> with <b>6</b> direct dependencies — and the pro tier adds exactly one embedding call.
+        Above raw sessions it keeps a conclusion layer (notes → pages → facts) with a double time axis, so "why did we decide this"
+        is answered with extractable evidence instead of a confident guess. <a href="en/index.html">Full English page →</a></p>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <div class="foot-top">
+      <div class="mark">
+        <p class="name">mnemo</p>
+        <p>本地优先的 agent 记忆层</p>
+        <p>v0.5.6 · Apache-2.0</p>
+      </div>
+      <nav class="foot-cols">
+        <div class="foot-col"><h4>项目</h4><a href="https://github.com/nekoleamo/mnemo">源码</a><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/命令参考.md">命令参考</a><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/教程.md">教程</a></div>
+        <div class="foot-col"><h4>评测</h4><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/实测与基线.md">实测与基线</a><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/方法-评测与调参.md">方法</a></div>
+        <div class="foot-col"><h4>设计</h4><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/设计取舍.md">设计取舍</a><a href="https://github.com/nekoleamo/mnemo/blob/main/docs/通用算法.md">通用算法</a></div>
+        <div class="foot-col"><h4>镜像</h4><a href="https://gitee.com/null_593_5354/mnemo">gitee 镜像</a><a href="https://github.com/nekoleamo/homebrew-mnemo">Homebrew tap</a><a href="https://github.com/nekoleamo/scoop-mnemo">Scoop bucket</a></div>
+        <div class="foot-col"><h4>许可</h4><a href="https://github.com/nekoleamo/mnemo/blob/main/LICENSE">Apache-2.0</a></div>
+      </nav>
+    </div>
+    <div class="foot-bottom">
+      <p>Apache-2.0 · <b>不采集访问统计</b> · 不加载任何第三方资源</p>
+      <p>纯静态页：无 Cookie、无统计、无第三方字体 · 版本号由 workflow 注入</p>
+    </div>
+  </footer>
+
+  <button class="to-top" type="button" aria-label="回到页面顶部">
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 13V3.6M3.4 8.2 8 3.6l4.6 4.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>顶部</span>
+  </button>
+
+</div>
+<script>
+document.querySelectorAll('[data-copy]').forEach(function (el) {
+  el.addEventListener('click', function () {
+    if (!navigator.clipboard) return;
+    if (!el.dataset.label) el.dataset.label = el.textContent;
+    navigator.clipboard.writeText(el.dataset.copy).then(function () {
+      el.textContent = '已复制'; el.classList.add('done');
+      setTimeout(function () { el.textContent = el.dataset.label; el.classList.remove('done'); }, 1400);
+    });
+  });
+});
+(function () {
+  var btn = document.querySelector('.theme-toggle');
+  var root = document.documentElement;
+  var sysDark = matchMedia('(prefers-color-scheme: dark)');
+  function isDark() { return root.dataset.theme ? root.dataset.theme === 'dark' : sysDark.matches; }
+  function sync() { btn.setAttribute('aria-pressed', String(isDark())); }
+  btn.addEventListener('click', function () {
+    root.dataset.theme = isDark() ? 'light' : 'dark';
+    try { localStorage.setItem('theme', root.dataset.theme); } catch (e) {}
+    sync();
+  });
+  try { var saved = localStorage.getItem('theme'); if (saved) root.dataset.theme = saved; } catch (e) {}
+  sync();
+  sysDark.addEventListener('change', sync);
+})();
+(function () {
+  var btn = document.querySelector('.to-top');
+  if (!btn) return;
+  var reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  var ticking = false;
+  function sync() { ticking = false; btn.classList.toggle('is-on', window.scrollY > window.innerHeight * 0.9); }
+  addEventListener('scroll', function () { if (ticking) return; ticking = true; requestAnimationFrame(sync); }, { passive: true });
+  addEventListener('resize', sync);
+  btn.addEventListener('click', function () { window.scrollTo({ top: 0, behavior: reduce.matches ? 'auto' : 'smooth' }); });
+  sync();
+})();
+</script>
+</body>
+</html>
