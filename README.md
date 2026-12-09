@@ -5,7 +5,7 @@
 **本地优先的 agent 记忆层。** 把 pi / Claude Code / Codex / 任何 NDJSON harness 的会话记录索引进一个
 SQLite 文件，之后只用**一个 MCP 工具**，就能把「我以前是不是问过这个」「当初为什么这么定」
 「这行代码是谁改的」找回来 —— 不联网、不常驻，库就是一个文件，能删也能备份。
-官网与特性演示：[nekoleamo.github.io/mnemo](https://nekoleamo.github.io/mnemo/) · English: [README.en.md](README.en.md)
+官网与特性演示：[nekoleamo.github.io/mnemo](https://nekoleamo.github.io/mnemo/)（站点由 `site/` 生成，纯静态、零外部资源）· English: [README.en.md](README.en.md)
 
 三条红线，所有取舍都在这三条之内：
 

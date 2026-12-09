@@ -1,0 +1,83 @@
+name: pages
+
+# 官网发布：`site/**` 或两份 README 有改动就重建站点（也可手动触发）。
+#
+# 一次性设置（只在仓库里做一次，workflow 改不了它）：
+#   Settings → Pages → **Source = GitHub Actions**
+# 没切成 Actions 之前，这个 job 会在 deploy 那一步报 "Pages site not found"。
+#
+# 为什么不走 gh-pages 分支：那样每次发布都会留下一个只有产物的提交，`git log` 里看不出
+# 站点改了什么；Actions 直接发 artifact，`site/` 就是唯一真相。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "README.md"
+      - "README.en.md"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+# 最小权限：只有 Pages 需要的三项。contents:read 是 checkout 的下限，
+# pages:write 建部署，id-token:write 让 deploy-pages 拿到 OIDC 令牌。
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同一时间只发一次；后来的排队但不取消进行中的（取消会让 Pages 处于半部署状态）
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 取 tag 用来注入版本号
+
+      - name: 注入版本号（site/ 里的 data-version）
+        # 站点里版本出现两处（顶栏与页脚），都写成 `data-version>vX.Y.Z<`。
+        # 注入而不是手改：线上永远等于 tag，本地留的那份只是占位。
+        # 用 python 而不是 sed -i：BSD sed 与 GNU sed 的 -i 语义不同，本机演练过一次
+        # （macOS 报 "bad flag in substitute command"），换成两边都一样的写法。
+        run: |
+          set -eu
+          ver="$(git describe --tags --abbrev=0 2>/dev/null || echo v0.0.0)"
+          echo "注入版本：$ver"
+          python3 - "$ver" <<'PYINJ'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          n = 0
+          for p in pathlib.Path("site").rglob("*.html"):
+              t = p.read_text(encoding="utf-8")
+              nt, k = re.subn(r"data-version>[^<]*<", f"data-version>{ver}<", t)
+              if k:
+                  p.write_text(nt, encoding="utf-8")
+                  n += k
+          print(f"替换 {n} 处")
+          PYINJ
+          grep -o 'data-version>[^<]*<' site/index.html | head -2
+
+      - name: 站点自检（零外部资源 / 对比度 / 区块 / 数字）
+        run: python3 scripts/check-site.py
+
+      - name: 发布前门禁（私有词、真会话 id、家目录形态）
+        # 站点是公开发布物，门禁必须跑在**发出去之前**；`--offline` 只跳过联网那几项。
+        run: python3 scripts/precheck-public.py --offline
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

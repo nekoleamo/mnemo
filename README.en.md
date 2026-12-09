@@ -5,7 +5,7 @@
 **A local-first memory layer for coding agents.** Index pi / Claude Code / Codex / any NDJSON harness
 session logs into one SQLite file, then recall "did I ask this before", "why did we decide this",
 "who changed this line" through **one MCP tool** — no network, no daemon, one file you can delete.
-Website: [nekoleamo.github.io/mnemo](https://nekoleamo.github.io/mnemo/) · 中文：[README.md](README.md)
+Website: [nekoleamo.github.io/mnemo](https://nekoleamo.github.io/mnemo/) (built from `site/`, static, zero external assets) · 中文：[README.md](README.md)
 
 | Red line | Measured |
 |---|---|
