@@ -47,6 +47,7 @@ OWNER_PUBLIC_SHAPES = (
     "{owner}/tap",
     "{owner}/homebrew-{repo}",   # tap 仓库：nekoleamo/homebrew-mnemo
     "{owner}/scoop-{repo}",      # bucket 仓库：nekoleamo/scoop-mnemo
+    "{owner}.github.io/",        # GitHub Pages 站点：<owner>.github.io/<repo>/
 )
 HOME_DIR = os.path.expanduser("~")
 
@@ -417,20 +418,35 @@ def check_personal(files, rep):
     # 放行改成**形状判定**（不再是字面串）：模块路径、raw 徽章、homebrew tap 这三类
     # 本身就是"公开仓库地址"，其余出现一律算痕迹。
     owner = repo_owner()
+    bare = bare_owner_hits(files, owner) if owner else []
+    rep.add("3b. 裸用户名", BAD if bare else OK,
+            (f"{len(bare)} 处非公开形状的 `{owner}`（应改成 `Users/<user>` / `<user>`）："
+             + "; ".join(bare[:3]) + (" …" if len(bare) > 3 else "")) if bare
+            else (f"除公开地址形状外无 `{owner}`" if owner else "读不到 go.mod 的 module 路径"))
+
+
+def is_public_owner_shape(seg, owner, repo):
+    """这段上下文是不是一个"公开地址形状"（而不是本机痕迹）。
+
+    抽成函数只为了 selftest 能直接断言：这条规则以前是内联在 main() 里的，
+    于是"Pages 域名被误报"只能靠人肉跑一次全仓库才发现（2026-12-09）。
+    """
+    return any(p.format(owner=owner, repo=repo) in seg for p in OWNER_PUBLIC_SHAPES)
+
+
+def bare_owner_hits(files, owner):
+    """扫工作树，返回非公开形状的 owner 命中（带上下文）。"""
     bare = []
-    for f in (files if owner else []):
+    for f in files:
         if f in IDENT_ALLOW or not scannable(f):
             continue
         t = read_text(f)
         for m in re.finditer(re.escape(owner), t):
             seg = t[max(0, m.start() - 32):m.end() + 32].replace("\n", " ")
-            if any(p.format(owner=owner, repo=repo_name()) in seg for p in OWNER_PUBLIC_SHAPES):
+            if is_public_owner_shape(seg, owner, repo_name()):
                 continue
             bare.append(f"{f}: …{seg.strip()}…")
-    rep.add("3b. 裸用户名", BAD if bare else OK,
-            (f"{len(bare)} 处非公开形状的 `{owner}`（应改成 `Users/<user>` / `<user>`）："
-             + "; ".join(bare[:3]) + (" …" if len(bare) > 3 else "")) if bare
-            else (f"除公开地址形状外无 `{owner}`" if owner else "读不到 go.mod 的 module 路径"))
+    return bare
 
 
 def real_session_ids(text):
@@ -922,9 +938,13 @@ def selftest():
     want("能读到 module owner（3b 白名单要靠它）", bool(repo_owner()))
 
     def _allowed(seg):
-        return any(p.format(owner=_owner, repo=repo_name()) in seg for p in OWNER_PUBLIC_SHAPES)
+        return is_public_owner_shape(seg, _owner, repo_name())
     want("3b 放行 raw 徽章（githubusercontent.com/<owner>/）",
          _allowed("https://raw.githubusercontent.com/" + _owner + "/x/main/docs/a.svg"))
+    # Pages 站点是公开地址（与 github.com/<owner>/ 同族）：2026-12-09 实测它被误报过 ——
+    # 官网链接一写进 README，第 3b 条就红，于是只能把站点地址从门面里删掉。
+    want("3b 放行 Pages 站点地址（<owner>.github.io/）",
+         _allowed("https://" + _owner + ".github.io/mnemo/") and _allowed(_owner + ".github.io/mnemo"))
     want("3b 放行模块路径 / homebrew tap / scoop bucket / --repo",
          _allowed("module github.com/" + _owner + "/mnemo")
          and _allowed("brew tap " + _owner + "/tap")

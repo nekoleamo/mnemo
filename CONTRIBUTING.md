@@ -60,3 +60,25 @@ go test ./...        # 25 包全绿，全量约 60 s
 
 带上：`mnemo version`、`mnemo doctor` 的输出（会脱敏，但请自己扫一眼有没有不想公开的路径）、
 以及最小复现命令。造数据请用 `mnemo ingest` 灌假数据，别贴真实会话原文。
+
+## 不随仓库分发的三样
+
+`.gitignore` 里有注释，别以为 clone 时少文件了：
+
+| 不分发 | 为什么 |
+|---|---|
+| `mnemo.db` | 会话原文是本机隐私；`mnemo index` 从你自己的 harness 目录重建 |
+| `bench/golden/*.jsonl` | 评测集从**真实会话**造，含个人路径和会话标题；生成器在代码里（`mnemo bench needles`） |
+| `dist/`、`bin/` | 发布产物；`scripts/package.sh` 一条命令重造，CI 跑的也是同一条命令 |
+
+## 提交前
+
+```bash
+go test ./...                        # 全包全绿（全量约 60 s）
+go vet ./... && staticcheck ./... && gofmt -l .
+bash scripts/package.sh v0.2.0       # 五平台 tar.gz + Windows zip + SHA256SUMS → dist/（超 20 MiB 会 fail）
+```
+
+新增召回通道前先读 [docs/方法-评测与调参.md](docs/方法-评测与调参.md) §三（已验证无效的方向，别重开）；
+改权重或阈值要写清「先验 + 校准流程」，不能只写一个数；
+改行为要跑全量评测集 + `bench inject --save` + `bench verify`，**两档各跑一遍** —— 口径没变才算没变。
