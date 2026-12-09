@@ -166,7 +166,16 @@ jobs:
           Set-ExecutionPolicy Bypass -Scope Process -Force
           iwr -useb get.scoop.sh | iex
           scoop --version
-          scoop bucket add ci "$(Resolve-Path dist/ci/bucket)"
+          # `scoop bucket add <name> <repo>` 只收 **Git URL**（2026-12-09 实测：给本地目录报
+          # "is not a valid Git URL"）。那就把这个目录变成真仓库，用 file:// 当 URL ——
+          # 这样走的还是用户那条路径（bucket add → install），只是源换成本地。
+          git init -q dist/ci/bucket
+          git -C dist/ci/bucket add .
+          git -C dist/ci/bucket -c user.name=ci -c user.email=ci@localhost commit -qm "manifest"
+          $bucketUrl = "file:///" + ((Resolve-Path dist/ci/bucket).Path -replace '\\', '/')
+          $bucketUrl
+          scoop bucket add ci $bucketUrl
+          if ($LASTEXITCODE -ne 0) { throw "bucket add 失败（file:// 不被认）" }
           scoop install mnemo
           $out = mnemo version
           $out
