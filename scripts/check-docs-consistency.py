@@ -401,20 +401,28 @@ def check_mirror_tag(rep, offline):
         return
 
     def fetch(url):
-        req = urllib.request.Request(url, headers={"User-Agent": "mnemo-consistency"})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            return json.loads(r.read().decode())
+        # 用 curl 而不是 urllib：Gitee 的 API 对 urllib 的请求回 403（2026-12-09 实测），
+        # 而 curl 200。这条检查在 CI 里是 --offline 跳过的，只有本机手工跑才联网。
+        out = subprocess.run(["curl", "-fsS", "--max-time", "10", "-A", "mnemo-consistency", url],
+                             capture_output=True, text=True)
+        if out.returncode != 0:
+            raise RuntimeError(out.stderr.strip().split("\n")[0][:80] or "curl 失败")
+        return json.loads(out.stdout)
 
     try:
         gh = fetch(f"https://api.github.com/repos/{owner}/{repo}/releases/latest").get("tag_name", "")
     except Exception as e:  # noqa: BLE001 — 网络问题不是文档问题
-        rep.add("7. 镜像 tag", True, f"查不到 GitHub 最新 release（{e.__class__.__name__}）", skip=True)
+        rep.add("7. 镜像 tag", True, f"查不到 GitHub 最新 release（{e}）", skip=True)
         return
-    gitee_user = os.environ.get("MNEMO_GITEE_USER", owner)
+    # Gitee 侧的账号与 GitHub **不是同一个**（mnemo 在 Gitee 上是另一个账号），
+    # 所以不能拿 go.mod 的 owner 去拼 —— 那会 404，然后被当成"跳过"（假绿）。
+    # 口径与 scripts/mirror-gitee.sh 一致：MNEMO_GITEE_REPO，缺省下面这个。
+    gitee_slug = os.environ.get("MNEMO_GITEE_REPO", "null_593_5354/mnemo")
+    gitee_user, gitee_repo = gitee_slug.split("/", 1)
     try:
-        gt = fetch(f"https://gitee.com/api/v5/repos/{gitee_user}/{repo}/releases/latest").get("tag_name", "")
+        gt = fetch(f"https://gitee.com/api/v5/repos/{gitee_user}/{gitee_repo}/releases/latest").get("tag_name", "")
     except Exception as e:  # noqa: BLE001
-        rep.add("7. 镜像 tag", True, f"查不到 Gitee 最新 release（{e.__class__.__name__}）", skip=True)
+        rep.add("7. 镜像 tag", True, f"查不到 Gitee 最新 release（{e}）", skip=True)
         return
     rep.add("7. 镜像 tag", gh == gt, f"GitHub {gh or '(无)'} · Gitee {gt or '(无)'}")
 

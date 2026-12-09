@@ -112,3 +112,79 @@ jobs:
           else
             gh release create "$ver" "${args[@]}" "${assets[@]}"
           fi
+
+  # Gitee 镜像（国内下载加速）。**GitHub 仍是唯一事实源**，这里只搬字节。
+  #
+  # 为什么不和 release 合成一个 job（2026-12-09）：镜像失败不该让 GitHub 发布失败 ——
+  # 但也不能静默跳过（镜像落后几个版本没人发现，与 doc-30 静默过期是同一类失效）。
+  # 所以：缺 GITEE_TOKEN 时这一 job 明确失败并说清原因，且 consistency 脚本会比对
+  # "Gitee 最新 tag == GitHub 最新 tag"，落后会被另一道闸抓出来。
+  mirror-gitee:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 令牌与前置
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -z "${GITEE_TOKEN}" ]; then
+            echo "::error::缺 GITEE_TOKEN：Gitee 镜像未跑。到 Gitee → 设置 → 私人令牌（勾 projects）建一个，"
+            echo "::error::再加到本仓库 Settings → Secrets → GITEE_TOKEN。GitHub 侧发布已完成，未受影响。"
+            exit 1
+          fi
+          command -v jq >/dev/null || sudo apt-get install -y jq
+
+      - name: 取**本次** GitHub Release 的资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p mirror-assets
+          # 从 Release 取而不是本地重打：两边 builtAt 不同 → sha256 必然不同 →
+          # brew/scoop 清单里的哈希就对不上托管的 tar.gz。
+          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir mirror-assets
+          ( cd mirror-assets && shasum -a 256 -c SHA256SUMS )
+
+      - name: 上传附件 + 匿名回查
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: bash scripts/mirror-gitee.sh upload "${GITHUB_REF_NAME}" mirror-assets
+
+  # 三个仓库（主仓 + tap + bucket）的代码镜像。附件走上面那个 job；
+  # 这里只把 refs 推到 Gitee，让 `gitee.com/<user>/mnemo` 能翻代码/看 tag。
+  mirror-repos:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 配 SSH（Gitee 部署公钥）
+        env:
+          GITEE_SSH_KEY: ${{ secrets.GITEE_SSH_KEY }}
+        run: |
+          if [ -z "${GITEE_SSH_KEY}" ]; then
+            echo "::error::缺 GITEE_SSH_KEY：三仓代码镜像未跑（附件镜像不受影响）。"
+            echo "::error::在 Gitee 加一把只对该三个仓库有写权限的部署公钥，私钥放本仓库 secret GITEE_SSH_KEY。"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${GITEE_SSH_KEY}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -t ed25519 gitee.com >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: push --mirror 三仓
+        env:
+          GITEE_USER: ${{ secrets.GITEE_USER }}
+        run: |
+          user="${GITEE_USER:-null_593_5354}"
+          for r in mnemo homebrew-mnemo scoop-mnemo; do
+            echo "→ $r"
+            # 不用 `git push --mirror`：它连 refs/remotes/origin/* 一起推，而 Gitee 拒绝
+            # hidden ref（`! [remote rejected] origin/main`），结局是"refs 都上去了但退出码 1"。
+            # 显式给 refspec：分支 + tag 全量对齐，--prune 让远端多出来的分支也跟着删。
+            git push --force --prune "git@gitee.com:${user}/${r}.git" \
+              "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
+          done
