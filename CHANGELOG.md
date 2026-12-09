@@ -26,6 +26,12 @@
   tap/bucket 的清单也改成从 release 资产取（`gh release download --pattern 'mnemo.rb'`），
   本地渲染只算预览。前验还要求 tag 指向 HEAD、说明在 tag 树里 —— 否则门禁验的和 CI 发的不是同一份代码。
 
+## v0.5.4 · 2026-12-09
+
+tag 打在 2026-12-08 晚的 `05b2127`（`mnemo version` 里仍是构建时的 `e98b697`，见
+`docs/releases/v0.5.4.md` 的口径说明）。这一版的正文见 `docs/releases/v0.5.4.md`，
+以下是它的逐条变更记录：
+
 **2026-12-08 整库重钉与家族通道来源过滤**
 
 - **地板整库重钉（同一份快照 + 重排开 + 同一批二进制）**：`multi-pages` 重造为 12 题

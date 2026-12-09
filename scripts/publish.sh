@@ -42,6 +42,13 @@ git rev-parse -q --verify "refs/tags/${tag}" >/dev/null || { echo "本地没有 
 dirty="$(git status --porcelain)"
 [ -z "$dirty" ] ||
   { echo "✗ 工作树不干净，先提交（发布说明也要入库，tag 树里才带着它）：" >&2; echo "$dirty" >&2; exit 1; }
+# 分支必须是 main —— **无条件**（2026-12-09 审查）：它与"扫不扫泄漏"无关，第 2 步推的是本地
+# `main` ref；在 feature 分支上发布时，CI 拿 tag 树发的代码与推上去的 main 不是同一条线。
+# 以前这条写在门禁的 else 分支里，`MNEMO_SKIP_PRECHECK=1` 会把它一起跳过。
+head_ref="$(git rev-parse --abbrev-ref HEAD)"
+[ "$head_ref" = "main" ] ||
+  { echo "✗ 当前分支是 ${head_ref}，门禁验的树与推上去的 main 不是同一份。切到 main（或 git checkout -B main）再来" >&2; exit 1; }
+
 # tag 必须指向 HEAD（2026-12-09 审查 medium）：门禁验的是**检出树**，而 CI 用
 # `${{ github.ref_name }}` 检出 **tag 树**、连发布说明也从 tag 树里取 —— tag 指向旧提交时，
 # 被验的代码和被发布/被扫描的代码不是同一份（实测 v0.5.4 的 tag 就在很旧的提交上，
@@ -52,7 +59,14 @@ tag_short="$(git rev-parse --short "${tag}^{commit}")"
 head_short="$(git rev-parse --short HEAD)"
 if [ "$tag_commit" != "$head_commit" ]; then
   echo "✗ tag ${tag} 不指向 HEAD（${tag_short} vs ${head_short}）：门禁验的树不是要发布的树。" >&2
-  echo "  先重打 tag（git tag -f -a ${tag} -m '...'）或删掉旧 tag 再来；CI 发布的正是 tag 那份代码。" >&2
+  # 已推送的 tag 可能已经挂过 release：强移会让老用户按 tag 取到与托管资产不一致的代码，
+  # 所以只对"本地还没推过"的误打建议 tag -f，其余一律建议发新版本号（2026-12-09 审查）。
+  if git ls-remote --tags origin "refs/tags/${tag}" 2>/dev/null | grep -q .; then
+    echo "  origin 上已经有 tag ${tag}（可能已发过 release）：别强移公开的 tag —— 老用户按 tag 取到的代码" >&2
+    echo "  会与已托管的产物不一致。改发一个新版本号（vX.Y.Z+1）再来；确有把握要覆盖，就手工删远端 tag 再重打。" >&2
+  else
+    echo "  这个 tag 还没推到 origin：重打（git tag -f -a ${tag} -m '...'）后再发；CI 发布的正是 tag 那份代码。" >&2
+  fi
   exit 1
 fi
 
@@ -108,12 +122,7 @@ fi
 if [ "${MNEMO_SKIP_PRECHECK:-0}" = "1" ]; then
   printf '\033[31m⚠ 已跳过公开门禁（MNEMO_SKIP_PRECHECK=1）—— 泄漏风险自负\033[0m\n'
 else
-  echo "步骤 1.5/3 公开门禁（自检 + 只读扫描 + 分支断言）"
-  # 分支断言（2026-12-08 审查）：门禁扫的是**当前检出树**，第 2 步推的却是 main。
-  # 在 feature 分支上发布时，被推上去的 main 提交根本没被这条闸门看过 → 先对齐。
-  head_ref="$(git rev-parse --abbrev-ref HEAD)"
-  [ "$head_ref" = "main" ] ||
-    { echo "✗ 当前分支是 ${head_ref}，门禁验的树与推上去的 main 不是同一份。切到 main（或 git checkout -B main）再来" >&2; exit 1; }
+  echo "步骤 1.5/3 公开门禁（自检 + 只读扫描）"
   # 工作树干净度在前验段已无条件断言（2026-12-09 审查），这里不再重复。
 
   # 自检的输出**不能丢进 /dev/null**（2026-12-08 审查）：失败项名在 stdout，吞掉之后
