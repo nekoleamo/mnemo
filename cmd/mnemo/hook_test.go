@@ -347,3 +347,25 @@ func TestCheckEntryChainTable(t *testing.T) {
 		t.Fatalf("要给出可执行的修复命令：\n%s", out)
 	}
 }
+
+// TestInstallBinFromEnvSelf 显式指定安装位时不该报"找不到安装位"（2026-12-09 实测 v0.5.5 安装）。
+//
+// `install.sh` 的调用形态是 `MNEMO_SETUP_BIN=$PREFIX/mnemo $PREFIX/mnemo setup` ——
+// self == exe 是预期的（我们在跑刚装好的那份），但 installBinIsSelf 只看"是否回退到本进程"，
+// 于是每次安装都打一条假警告。
+func TestInstallBinFromEnvSelf(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil || self == "" {
+		t.Skip("拿不到本进程路径")
+	}
+	t.Setenv("MNEMO_SETUP_BIN", self)
+	if !installBinFromEnv() {
+		t.Fatal("显式指定时 installBinFromEnv 必须为真")
+	}
+	// 没有环境变量、也没有安装位时，两条判据都应指向"是自指"
+	t.Setenv("MNEMO_SETUP_BIN", "")
+	t.Setenv("MNEMO_BIN", "")
+	if installBinFromEnv() {
+		t.Fatal("没指定时不该为真")
+	}
+}

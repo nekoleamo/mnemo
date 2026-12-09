@@ -89,6 +89,20 @@ func resolveInstallBin(home string) string {
 	return "mnemo"
 }
 
+// installBinFromEnv 安装位是不是调用方**显式指定**的（MNEMO_SETUP_BIN / MNEMO_BIN）。
+//
+// 为什么要它：`install.sh` 正是这么干的 —— `MNEMO_SETUP_BIN="$PREFIX/mnemo" "$PREFIX/mnemo" setup`。
+// 这时 self == exe 是**预期的**（我们在跑刚装好的那份），但 installBinIsSelf 只看"是否回退到本进程"，
+// 于是每次安装都会打一条「⚠ 找不到安装位」的假警告（2026-12-09 实测：v0.5.5 安装时命中）。
+func installBinFromEnv() bool {
+	for _, envKey := range []string{"MNEMO_SETUP_BIN", "MNEMO_BIN"} {
+		if strings.TrimSpace(os.Getenv(envKey)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // installBinIsSelf 解析结果是否只能回退到"当前进程" —— 也就是一个安装位都没找到。
 //
 // 为什么要单独判：兜底到 os.Executable 时写进真机配置的可能是仓库里的 dev 构建，

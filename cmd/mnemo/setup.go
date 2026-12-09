@@ -149,9 +149,12 @@ func setupCmd() *cobra.Command {
 			}
 			exe := resolveInstallBin(home)
 			switch self, err := os.Executable(); {
-			case installBinIsSelf(exe):
+			case installBinIsSelf(exe) && !installBinFromEnv():
 				// 一个安装位都没有 → 只能写当前进程。这多半是仓库里的 dev 构建，
 				// 写进真机配置就是"仓库一挪，记忆链路当轮全断"（2026-12-06 实测过）。
+				// 但调用方**显式指定**安装位时要跳过这条：`install.sh` 就是
+				// `MNEMO_SETUP_BIN=$PREFIX/mnemo $PREFIX/mnemo setup`，此时 self == exe 是预期
+				// （2026-12-09 实测：v0.5.5 安装时每次都会打这条假警告）。
 				fmt.Fprintf(out, "⚠ 找不到安装位（PATH 与 %s/.local/bin 都没有 mnemo），MCP 配置与钩子会指向当前进程 %s\n"+
 					"  在用开发构建时请显式指定：`MNEMO_SETUP_BIN=<安装位> mnemo setup`（或先把 mnemo 装进 PATH）\n", home, exe)
 			case err == nil && self != "" && !sameFile(self, exe):
