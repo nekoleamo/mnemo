@@ -68,7 +68,7 @@ jobs:
       # 的文档数字烧一个新版本号不值。第一道在 publish.sh 的 push 之前（`--artifact-only`，
       # 那时 tag 还未公开）；本地那份 dist/ 与 CI 重打包的字节可能略有出入，两道都留着。
       - name: 产物体积对账（README ↔ dist/）
-        run: python3 scripts/check-docs-consistency.py --offline
+        run: python3 scripts/check-docs-consistency.py --offline --dist-dir "dist/${{ github.ref_name }}"
 
       - name: 安装脚本自检（语法 + 不联网的静态路径）
         run: |

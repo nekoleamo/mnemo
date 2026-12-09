@@ -262,13 +262,23 @@ def latest_dist_version():
     return sorted(vers, key=key)[-1]
 
 
-def artifact_sizes():
-    """**最新版本**的 tar.gz 成员大小（不解包，`tar -tvzf` 就够）。"""
+def artifact_sizes(dist_dir=None):
+    """tar.gz 成员大小（不解包，`tar -tvzf` 就够）。
+
+    dist_dir 为空时用 `dist/` 下**版本号最大**的目录（按版本排序，不是 mtime）；
+    publish.sh 用 `--dist-dir dist/<tag>` 显式指定本次发布那份 —— 否则 hotfix 的版本号
+    比已有 dist 目录小（或本地还留着上几版）时验的是别人，却显示成功
+    （2026-12-10 审查 low）。
+    """
     out = {}
-    latest = latest_dist_version()
-    if not latest:
-        return out
-    for tgz in glob.glob(os.path.join(ROOT, "dist", latest, "*.tar.gz")):
+    if dist_dir:
+        base = dist_dir if os.path.isabs(dist_dir) else os.path.join(ROOT, dist_dir)
+    else:
+        latest = latest_dist_version()
+        if not latest:
+            return out
+        base = os.path.join(ROOT, "dist", latest)
+    for tgz in glob.glob(os.path.join(base, "*.tar.gz")):
         try:
             res = subprocess.run(["tar", "-tvzf", tgz], capture_output=True, text=True)
         except OSError:
@@ -286,13 +296,25 @@ def artifact_sizes():
     return out
 
 
-def check_artifact_bytes(rep):
-    sizes = artifact_sizes()
+def check_artifact_bytes(rep, strict=False, dist_dir=None):
+    """第 4 项：dist/ 里的 darwin 二进制体积 ↔ README 体积承诺。
+
+    strict（publish.sh 的 pre-push 用 `--artifact-only` 开）：取不到被比较值就判**红**。
+    非 strict 时三处都判跳过 —— CI 上的确有“没有 dist/”的情况，那是环境不具备；
+    但发布前跑的时候，同一个分支就变成“这次没验体积却绿灯放行”（2026-12-10 审查 medium：
+    空目录 / 缺 darwin 包 / 最新目录为空而旧目录有货，三种都曾 rc=0）。
+    """
+
+    def skip(msg):
+        rep.add("4. 产物字节", not strict, msg + ("（发布前必须真跑：缺产物/缺 darwin 包都算红）" if strict else ""),
+                skip=not strict)
+
+    sizes = artifact_sizes(dist_dir)
     if sizes is None:
-        rep.add("4. 产物字节", True, "没有 tar 命令", skip=True)
+        skip("没有 tar 命令")
         return
     if not sizes:
-        rep.add("4. 产物字节", True, "没有 dist/ 产物（先跑 scripts/package.sh）", skip=True)
+        skip(f"没有产物（{dist_dir or 'dist/'} 下没有 *.tar.gz，先跑 scripts/package.sh）")
         return
     # 期望值**从 README 读**，不在脚本里写死常量（2026-12-09 审查）：写死时二进制涨到 18.0，
     # 即使 README 已同步成 18.0，这条仍红且文案写「README 写 17.7」（实测并不读 README）。
@@ -325,7 +347,7 @@ def check_artifact_bytes(rep):
             if key in name:
                 checks.append((want[key], name, size / 1024 / 1024))
     if not checks:
-        rep.add("4. 产物字节", True, "dist/ 里没有 darwin 产物", skip=True)
+        skip(f"没有 darwin 产物（{dist_dir or 'dist/'}）—— 发布要两个 darwin 包，缺了 brew 那条渠道就断了")
         return
     bad = []
     for want_mib, name, mib in checks:
@@ -545,7 +567,9 @@ def main():
     ap = argparse.ArgumentParser(description="文档一致性检查（数字与代码/产物/库逐个对账）")
     ap.add_argument("--offline", action="store_true", help="不联网（CI 用）：跳过镜像 tag 比对")
     ap.add_argument("--artifact-only", action="store_true",
-                    help="只跑第 4 项（产物体积 ↔ README）—— 发布前 pre-push 用，此时没有二进制与活库")
+                    help="只跑第 4 项（产物体积 ↔ README）—— 发布前 pre-push 用，此时没有二进制与活库；取不到被比较值即红")
+    ap.add_argument("--dist-dir", default="",
+                    help="指定产物目录（如 dist/v0.5.8）；缺省用 dist/ 下版本号最大的那个")
     ap.add_argument("--binary", default="", help="mnemo 可执行文件（默认依次试 bin/mnemo、mnemo、$PATH）")
     ap.add_argument("--db", default=os.path.join(ROOT, "mnemo.db"), help="活库路径（对 doc-30 用）")
     a = ap.parse_args()
@@ -566,14 +590,18 @@ def main():
 
     rep = Report()
     if a.artifact_only:
-        # 第 4 项是唯一不需要二进制/活库的断言，也是唯一一个"红了就得烧一个新版本号"的项
-        check_artifact_bytes(rep)
-        return 1 if rep.fail else 0
+        # 第 4 项是唯一不需要二进制/活库的断言，也是唯一一个"红了就得烧一个新版本号"的项。
+        # strict：取不到被比较值（空目录 / 缺 darwin 包 / 没有 tar）一律判红而不是跳过。
+        check_artifact_bytes(rep, strict=True, dist_dir=a.dist_dir)
+        if rep.fail:
+            print("\n结论：产物体积没验成或与 README 不一致 —— 发布前这一步不允许跳过")
+            return 1
+        return 0
     measured = mcp_tools_bytes(binary)
     check_tools_bytes(rep, binary, measured)
     check_command_count(rep, first_screen_commands(binary))
     check_schema_and_deps(rep)
-    check_artifact_bytes(rep)
+    check_artifact_bytes(rep, dist_dir=a.dist_dir)
     check_latency_load(rep)
     check_doc30(rep, a.db)
     check_mirror_tag(rep, a.offline)

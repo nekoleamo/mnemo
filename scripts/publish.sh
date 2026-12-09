@@ -172,10 +172,13 @@ fi
 # 但 tag 已经公开、本脚本又禁止强移 —— 为一个 0.1 MiB 的文档数字烧一个新版本号。这里验的是
 # 同一批数字（同一个脚本、同一段正则），而 tag 还没公开。
 # 只跑第 4 项（--artifact-only）：其余各项要跑二进制、读活库，属于开发期体检，不是发布前验。
+# 目录用 --dist-dir 显式钉成本次 ${dist}：脚本缺省取"dist/ 下版本号最大"的那个，
+# 本地还留着上几版、或发 hotfix（版本号小于已有目录）时会验错产物（2026-12-10 审查 low）。
 # 不受 MNEMO_SKIP_PRECHECK 影响 —— 那个逃生阀是给“确认过就要推”的泄漏扫描用的，不是给体积用的。
 echo "步骤 1.6/3 产物体积对账（README ↔ ${dist}）"
-python3 scripts/check-docs-consistency.py --offline --artifact-only || {
-  echo "✗ README 的体积承诺与这次产物不一致：改 README 再重新打 tag（此时 tag 还没推，重打代价为零）" >&2
+python3 scripts/check-docs-consistency.py --offline --artifact-only --dist-dir "${dist}" || {
+  echo "✗ 产物体积没验成或与 README 不一致（缺 darwin 包也算红）：改 README 或重打产物再打 tag。" >&2
+  echo "  此时 tag 还没推，重打代价为零。" >&2
   exit 1
 }
 
