@@ -61,8 +61,10 @@ PAIRS = [
     ("浅色 · 链接/小字强调", "ink", "parchment", 4.5),
     ("浅色 · 元信息", "stone", "parchment", 4.5),
     ("浅色 · 品牌底上的字", "on-brand", "brand", 4.5),
+    ("浅色 · hover 底上的字", "on-brand", "brand-hover", 4.5),  # 带字按钮的 hover 底
     ("深色 · 正文", "olive", "parchment", 4.5),          # 深色档同名令牌，值由下方深色块覆盖
     ("深色 · 品牌底上的字", "on-brand", "brand", 4.5),
+    ("深色 · hover 底上的字", "on-brand", "brand-hover", 4.5),
 ]
 
 BLOCKS = [
@@ -148,7 +150,10 @@ def main():
             continue
         r = ratio(f, b)
         add(f"对比度 · {label}", r >= need, f"{f} on {b} = {r:.2f}:1（需 ≥{need}）")
-    # brand-light 是"只做 hover 表面"的令牌：按设计不达 AA 作为文字色，这里只报告
+    # brand-light 是"只做图形/描边 hover 表面"的令牌：按设计不达 AA 作为文字色，这里只报告。
+    # 带字的按钮 hover 底用 --brand-hover（上面 PAIRS 里已断言）。2026-12-09：以前按钮
+    # hover 也指向 brand-light，白字压上去只有 4.03:1（impeccable detect 报 4.1:1），
+    # 所以那条"永不做文字色"的备注本身是个**没被断言的漏洞**，现在 hover 底单列令牌 + 断言。
     bl, pg = token_value(css, "brand-light"), token_value(css, "parchment")
     if bl and pg:
         report.append({"name": "备注 · brand-light", "ok": True,

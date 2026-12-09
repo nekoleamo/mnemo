@@ -8,7 +8,8 @@
    品牌四档（数值都是在 mnemo 的纸色 #fbfaf6 上算的实际对比度，改色必须重算）：
      --brand       #1b6f5a  5.80:1  大色块 / 按钮底（配 --on-brand #fbfaf8 = 5.80:1）
      --ink         #155e4b  7.36:1  正文链接、小字强调（**小字只许用这个**）
-     --brand-light #2f8a70  4.03:1  只做 hover 表面，永不做文字色
+     --brand-light #2f8a70  4.03:1  只做图形/描边的 hover 表面，永不做文字底
+     --brand-hover #14594a  7.87:1  带字的按钮 hover 底（比 --brand 更深，见 §a11y 注）
      --brand-tint  #e8f2ee   —      徽章底、行 hover
    深色档（底 #16161a）：
      --brand       #6fd3b4 10.01:1  强调色
@@ -36,7 +37,11 @@
 
   /* ---------- 品牌（唯一的彩度来源） ---------- */
   --brand:       #1b6f5a; /* mnemo 绿 · 5.80:1（纸底）→ 大色块/按钮底，配 --on-brand */
-  --brand-light: #2f8a70; /* 4.03:1 —— **只做 hover 表面**，永不做文字色 */
+  --brand-light: #2f8a70; /* 4.03:1 —— 只做图形/描边的 hover 表面，永不做文字底 */
+  /* 带字按钮的 hover 底：hover 要**变深**而不是变浅。浅一档（--brand-light）时
+     --on-brand 白字只有 4.03:1，低于 AA 的 4.5（2026-12-09 impeccable detect 实测 4.1:1）。
+     变深既过线（7.87:1）又更像「按下」，比把按钮调亮更贴设计意图。 */
+  --brand-hover: #14594a;
   --ink:         #155e4b; /* 7.36:1 —— 正文链接、徽章字、小字强调一律用这个 */
   --brand-tint:  #e8f2ee; /* 绿的 4% 落地：徽章底、行 hover */
   /* 品牌色底上的字色。浅色档下 = ivory；深色档要反过来（见 fusion 令牌） */
@@ -161,7 +166,8 @@
      ink    5.96:1 → 正文链接、小字强调（小字必须用这个）
      light  4.1:1  → 只做 hover 表面，不做文字色 */
   --brand:       #1b6f5a; /* 5.80:1（#fbfaf6 上）—— 大色块与按钮底 */
-  --brand-light: #2f8a70; /* 4.03:1 —— 只做 hover 表面 */
+  --brand-light: #2f8a70; /* 4.03:1 —— 只做图形/描边的 hover 表面 */
+  --brand-hover: #14594a; /* 带字按钮的 hover 底：白字 7.87:1（--brand-light 只有 4.03） */
   --ink:         #155e4b; /* 7.36:1 —— 正文链接与小字强调 */
   --brand-tint:  #e8f2ee; /* 徽章底、行 hover */
 
@@ -207,7 +213,10 @@
     --warm-sand: #26262c;
 
     --brand:       #6fd3b4; /* 10.01:1（#16161a 上）—— 深色档的强调色 */
-    --brand-light: #8ee0c6; /* 只做 hover 表面 */
+    --brand-light: #8ee0c6; /* 只做图形/描边的 hover 表面 */
+    /* 深色档反过来：hover 底的**字是深墨**（--on-brand #0f1a17），
+       底色越亮对比越高（11.71:1），所以这里照旧用亮一档。 */
+    --brand-hover: #8ee0c6;
     --ink:         #8ee0c6; /* 深色档正文链接：在 #16161a 上 ≥ 4.5 */
     --brand-tint:  #1f2b28; /* 深底的淡绿块：比页面底亮一档，不刺眼 */
     /* 深色档 brand 上的字**必须反过来用深墨**：白字压在 #6fd3b4 上只有 1.9:1，
@@ -245,6 +254,7 @@ html[data-theme="dark"] {
 
   --brand:       #6fd3b4;
   --brand-light: #8ee0c6;
+  --brand-hover: #8ee0c6; /* 深色档字是深墨，hover 底越亮越好 */
   --ink:         #8ee0c6;
   --brand-tint:  #1f2b28;
   --on-brand:    #0f1a17; /* 深色档 brand 上必须用深墨：白字 1.9:1，深字 9.87:1 */
@@ -406,7 +416,7 @@ img { max-width: 100%; display: block; }
   transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
 }
 .nav-btn--solid { background: var(--brand); border: 1px solid var(--brand); color: var(--on-brand) !important; }
-.nav-btn--solid:hover { background: var(--brand-light); border-color: var(--brand-light); }
+.nav-btn--solid:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
 .nav-btn--line { background: transparent; border: 1px solid var(--brand); color: var(--brand) !important; }
 .nav-btn--line:hover { background: var(--brand-tint); }
 
@@ -473,7 +483,7 @@ img { max-width: 100%; display: block; }
   transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast), transform var(--t-fast);
 }
 .btn--primary { background: var(--brand); border: 1px solid var(--brand); color: var(--on-brand) !important; }
-.btn--primary:hover { background: var(--brand-light); border-color: var(--brand-light); transform: translateY(-1px); }
+.btn--primary:hover { background: var(--brand-hover); border-color: var(--brand-hover); transform: translateY(-1px); }
 .btn--ghost { background: transparent; border: 1px solid var(--line); color: var(--near-black) !important; }
 .btn--ghost:hover { border-color: var(--stone); transform: translateY(-1px); }
 
@@ -1083,7 +1093,7 @@ section { margin-bottom: var(--section-gap); }
   font-weight: 500;
   transition: background var(--t-fast), border-color var(--t-fast), transform var(--t-fast);
 }
-.copy:hover { background: var(--brand-light); border-color: var(--brand-light); }
+.copy:hover { background: var(--brand-hover); border-color: var(--brand-hover); }
 .copy:active { transform: scale(0.97); }
 .copy.done {
   background: var(--brand-tint);

@@ -103,16 +103,25 @@ func installBinFromEnv() bool {
 	return false
 }
 
-// installBinIsSelf 解析结果是否只能回退到"当前进程" —— 也就是一个安装位都没找到。
+// installBinResolved 是不是**真有一个安装位**（显式指定 / PATH 里能找到 / ~/.local/bin 里有）。
 //
 // 为什么要单独判：兜底到 os.Executable 时写进真机配置的可能是仓库里的 dev 构建，
 // 这是"仓库一挪记忆链路全断"的来路，调用方必须能看见并出警告（2026-12-08 审查）。
-func installBinIsSelf(bin string) bool {
-	self, err := os.Executable()
-	if err != nil || self == "" {
-		return false
+//
+// 但**不能拿"解析结果 == 当前进程"当"没找到安装位"**（2026-12-09 实测踩到）：
+// 用 brew / install.sh 装好之后，跑的就是那份安装位，self == exe 是正常的;
+// 以前这种情况会打一条「⚠ 找不到安装位…会指向当前进程」的假警告，而它指的正是安装位本身。
+func installBinResolved(home string) bool {
+	if installBinFromEnv() {
+		return true
 	}
-	return sameFile(self, bin)
+	if _, err := exec.LookPath("mnemo"); err == nil {
+		return true
+	}
+	if st, err := os.Stat(filepath.Join(home, ".local", "bin", "mnemo")); err == nil && !st.IsDir() {
+		return true
+	}
+	return false
 }
 
 // renderHookTemplate 把模板里的占位符换成安装位/库的绝对路径（Go 侧唯一注入点）。

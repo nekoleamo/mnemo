@@ -42,14 +42,24 @@ python3 -m http.server -d site 8000     # 然后开 http://127.0.0.1:8000/
 ```bash
 python3 scripts/check-site.py        # 零外部资源 / 对比度 / 九个区块 / 统计条数字
 python3 scripts/precheck-public.py --offline   # 站点也会被扫（私有词、真会话 id、家密钥形态）
-impeccable detect site/              # 设计反模式（可选；本仓页面当前 0 条）
+impeccable detect site/              # 设计反模式（可选；实跑 0 条，留 1 条 advisory：正文 em-dash 16 处）
 ```
+
+那条 advisory（`em-dash-overuse`）**有意不修**：文案里的破折号是作者写的，不是生成痕迹；
+要它闭嘴就加 `--no-advisory`。⚠️ `impeccable detect site/` 只对纯 `.css` 部分规则生效
+（需要解析 DOM 的规则会跳过），要全量就把 dev server 地址或构建后的 `.html` 给它。
+
+2026-12-09 它报过一条**真**问题：三个带字的按钮 hover 底用的是 `--brand-light`（#2f8a70），
+白字压上去只有 4.03:1（低于 AA 4.5）—— 现在带字的 hover 底单列 `--brand-hover`
+（浅色档 #14594a = 7.87:1，深色档仍用亮一档 #8ee0c6，因为那边字是深墨），
+`check-site.py` 里也跟着加了两条断言。`--brand-light` 自此只给图形/描边用。
 
 `check-site.py` 钉住四件事，其中两件是最容易在改版时悄悄破的：
 
 - **零外部资源**：一旦引了 CDN / 第三方字体 / 统计脚本，站点的隐私承诺（`SECURITY.md` 里写着
   "无统计、无 Cookie、无第三方字体"）就假了；
-- **对比度**：品牌四档在纸色与深色底上的实际比值。改色必须重算，`--brand-light` 只做 hover 表面。
+- **对比度**：品牌四档 + 两档 hover 底在纸色与深色底上的实际比值。改色必须重算；
+  `--brand-light` 只做图形/描边的 hover 表面，**带字的按钮 hover 底用 `--brand-hover`**。
 
 浏览器侧的量法（无头 Chrome，两页都要）：
 

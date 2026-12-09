@@ -369,3 +369,44 @@ func TestInstallBinFromEnvSelf(t *testing.T) {
 		t.Fatal("没指定时不该为真")
 	}
 }
+
+// TestInstallBinResolvedBrew 用 brew 装好后跑的就是安装位：不该报"找不到安装位"。
+//
+// 2026-12-09 实测：`brew install null_593_5354/mnemo/mnemo` 之后 `mnemo setup --dry` 仍打印
+// 「⚠ 找不到安装位（PATH 与 ~/.local/bin 都没有 mnemo）…会指向当前进程 <brew 路径>」——
+// 它指的正是安装位。旧判据是 `installBinIsSelf(exe) && !installBinFromEnv()`，把
+// "解析结果 == 当前进程" 当成"没找到安装位"，而装好之后这两者必然相同。
+func TestInstallBinResolvedBrew(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MNEMO_SETUP_BIN", "")
+	t.Setenv("MNEMO_BIN", "")
+
+	// 1) PATH 里有 mnemo（brew / 手工装进任何前缀都属于这种）→ 已解析
+	d := t.TempDir()
+	bin := filepath.Join(d, "mnemo")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", d)
+	if !installBinResolved(home) {
+		t.Fatal("PATH 里有 mnemo 时必须算已解析（否则 brew 安装会打假警告）")
+	}
+
+	// 2) PATH 里没有、~/.local/bin 也没有 → 未解析（这才该警告）
+	t.Setenv("PATH", t.TempDir())
+	if installBinResolved(home) {
+		t.Fatal("一个安装位都没有时不该算已解析")
+	}
+
+	// 3) ~/.local/bin/mnemo 存在（install.sh 的落点）→ 已解析
+	local := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(local, "mnemo"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !installBinResolved(home) {
+		t.Fatal("~/.local/bin/mnemo 存在时必须算已解析")
+	}
+}

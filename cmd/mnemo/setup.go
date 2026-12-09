@@ -149,7 +149,7 @@ func setupCmd() *cobra.Command {
 			}
 			exe := resolveInstallBin(home)
 			switch self, err := os.Executable(); {
-			case installBinIsSelf(exe) && !installBinFromEnv():
+			case !installBinResolved(home):
 				// 一个安装位都没有 → 只能写当前进程。这多半是仓库里的 dev 构建，
 				// 写进真机配置就是"仓库一挪，记忆链路当轮全断"（2026-12-06 实测过）。
 				// 但调用方**显式指定**安装位时要跳过这条：`install.sh` 就是
