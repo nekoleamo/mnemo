@@ -113,7 +113,19 @@ echo
 
 if [ -z "$repo_slug" ]; then
   if command -v gh >/dev/null; then
-    slug="$(gh api user -q .login)/$(basename "$PWD")"
+    # 首次建仓：`gh api user` 是**远端调用**（2026-12-09 审查）——
+    #   ① 干跑承诺"不做任何远端操作"，这里以前照样调它；
+    #   ② `set -e` + 命令替换失败会让脚本**静默退出**（gh 未登录时 EXIT=1、什么都没打印）。
+    # 所以只在真发时问一次，并且显式报错；干跑用占位 slug 把计划打印全。
+    if [ "$yes" = 1 ]; then
+      if ! owner="$(gh api user -q .login 2>/dev/null)" || [ -z "$owner" ]; then
+        echo "✗ 拿不到 gh 的登录名（gh 未登录？先跑 gh auth login，或 git remote add origin <url>）" >&2
+        exit 1
+      fi
+      slug="${owner}/$(basename "$PWD")"
+    else
+      slug="<owner>/$(basename "$PWD")"
+    fi
     echo "步骤 1/3 建仓库 ${slug}（public）"
     run gh repo create "$slug" --public --source=. --remote=origin --description "本地优先的 agent 记忆层"
     repo_slug="$slug"
