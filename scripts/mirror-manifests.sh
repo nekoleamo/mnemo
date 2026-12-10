@@ -42,6 +42,9 @@ while [ $# -gt 0 ]; do
 done
 
 user="${GITEE_USER:-null_593_5354}"
+# 镜像基址可覆盖（默认 Gitee）：本地用 file:// 裸仓跑一遍非 dry 路径，才能验到 commit+push
+# 真的发生了 —— `--dry` 不经过那段，2026-12-11 审查的「漏 git add」正是这样漏过去的。
+mirror_base="${MIRROR_BASE:-https://gitee.com}"
 
 if [ -z "$dir" ]; then
   dir="$(mktemp -d)"
@@ -73,10 +76,10 @@ publish() {
   # 失败也要清临时目录：.git/config 里存着明文令牌（2026-12-09 审查 low）。
   trap 'rm -rf "$tmp"' RETURN
   # 公开读、令牌写：dry 模式（没有令牌）也要能 clone 下来判断"是不是已经是这一版"。
-  url="https://gitee.com/${user}/${repo}.git"
+  url="${mirror_base}/${user}/${repo}.git"
   push_url="$url"
-  if [ -n "${GITEE_TOKEN:-}" ]; then
-    push_url="https://${user}:${GITEE_TOKEN}@gitee.com/${user}/${repo}.git"
+  if [ -n "${GITEE_TOKEN:-}" ] && [[ "$mirror_base" == https://* ]]; then
+    push_url="${mirror_base/https:\/\//https://${user}:${GITEE_TOKEN}@}/$user/${repo}.git"
     url="$push_url"
   fi
   git clone -q "$url" "$tmp/repo"
@@ -92,13 +95,17 @@ publish() {
     echo "[dry] ${repo}: 会更新 $dst（$(wc -l < "$src" | tr -d ' ') 行）"
     return 0
   fi
+  # 必须先 add（2026-12-11 审查 high）：`cp` 之后直接 commit，未暂存时 git 返回 1
+  # （"nothing added to commit"），set -e 会把整轮推清单中断 —— 而 --dry 不走这段，
+  # 自检根本发现不了。抽脚本时就是漏了这行。
+  git -C "$tmp/repo" add "$dst"
   git -C "$tmp/repo" -c user.name="mnemo release bot" -c user.email="noreply@localhost" \
     commit -q -m "清单: ${tag}（Gitee 版，由 gen-packaging.sh --mirror gitee 渲染）"
   git -C "$tmp/repo" push -q "$push_url" HEAD
   echo "· ${repo}: 已更新 $dst"
 }
 
-if [ "$dry" = 0 ] && [ -z "${GITEE_TOKEN:-}" ]; then
+if [ "$dry" = 0 ] && [ -z "${GITEE_TOKEN:-}" ] && [[ "$mirror_base" == *gitee.com* ]]; then
   echo "缺 GITEE_TOKEN（Gitee → 设置 → 私人令牌，勾 projects）。dry 模式不需要令牌。" >&2
   exit 1
 fi

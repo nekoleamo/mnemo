@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要重跑的版本号（如 v0.5.9；必须已有对应的 tag 与 release）"
+        description: "要重跑的版本号（如 v0.5.9；必须已有对应的 tag 与 release）。只重跑镜像链（Gitee 附件 / refs / 清单），不重新打包、不覆盖已发布资产"
         required: true
         type: string
 
@@ -60,11 +60,13 @@ jobs:
         run: python3 scripts/precheck-public.py --history
 
       - name: 打产物
+        if: github.event_name == 'push'
         run: |
           chmod +x scripts/package.sh
           ./scripts/package.sh "${TAG}"
 
       - name: 自检（产物里有二进制与校验和）
+        if: github.event_name == 'push'
         run: |
           ver="${TAG}"
           ls -1sh "dist/${ver}"
@@ -83,14 +85,17 @@ jobs:
       # 的文档数字烧一个新版本号不值。第一道在 publish.sh 的 push 之前（`--artifact-only`，
       # 那时 tag 还未公开）；本地那份 dist/ 与 CI 重打包的字节可能略有出入，两道都留着。
       - name: 产物体积对账（README ↔ dist/）
-        run: python3 scripts/check-docs-consistency.py --offline --dist-dir "dist/${{ github.ref_name }}"
+        if: github.event_name == 'push'
+        run: python3 scripts/check-docs-consistency.py --offline --artifact-only --dist-dir "dist/${TAG}"
 
       - name: 安装脚本自检（语法 + 不联网的静态路径）
+        if: github.event_name == 'push'
         run: |
-          sh -n dist/${{ github.ref_name }}/install.sh
-          sh dist/${{ github.ref_name }}/install.sh --help
+          sh -n "dist/${TAG}/install.sh"
+          sh "dist/${TAG}/install.sh" --help
 
       - name: 分发清单（homebrew / scoop 模板渲染）
+        if: github.event_name == 'push'
         run: bash scripts/gen-packaging.sh "${TAG}"
 
       # 唯一的发布者（2026-12-09 审查 high）：本地 `publish.sh` 不再建 release ——
@@ -101,6 +106,7 @@ jobs:
       # （以前手写说明放在 gitignore 的 dist/ 下，CI 根本读不到，用户看到的是自动生成的
       # commit 列表）。仓库里没有这个文件时才退回 GitHub 自动生成。
       - name: 发布（说明取 docs/releases/<tag>.md，没有就自动生成）
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -147,6 +153,7 @@ jobs:
       # 改成在这里显式 dispatch（需要 actions: write）。失败不让发布变量：站点没重建只影响
       # 页脚那个版本号，下次 site/ 一改就会自己上来。
       - name: 触发站点重建（release 事件不会自动引发新 run）
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
