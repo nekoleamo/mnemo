@@ -49,7 +49,10 @@ func contaminateCmd() *cobra.Command {
 				return err
 			}
 			defer db.Close()
-			excludes := evalExcludes(excludeFile)
+			excludes, xerr := loadExcludes(excludeFile)
+			if xerr != nil {
+				warnExcludeMissing(cmd.ErrOrStderr(), excludeFile, xerr)
+			}
 			// 真值保护：哨兵只说明"这个会话里逐字出现过 ≥min 条问题"，**不等于**该排除 ——
 			// 2026-11-26 实测：9 个命中里 8 个正是各套集的 expect_session（用户会在不同会话里问
 			// 同一个问题），盲目加排除表 = 删真值。命中真值的一律标出来。

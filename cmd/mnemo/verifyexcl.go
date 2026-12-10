@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bufio"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,17 +25,27 @@ import (
 //
 // 判据：真值是会话时，扣掉它自己（前缀匹配，排除表与 expect 都是半截 id 的写法）；
 // 真值是笔记/页/文档或没有真值时，全部算候选（那类查询本来就不该出现在任何会话正文里）。
-func excludeCandidates(c VerifyCase) []string {
+//
+// truth（其它题的真值前缀）命中的候选一律不要 —— **这是今天的复发机制**：
+// multi-pages 每题 5~8 条真值，A 题的脏候选完全可以是 B 题的真值，追加进去就是删真值
+// （2026-12-10 实测：4 条真值被追进排除表，整套 R@8 上限锁在 0.955）。
+// 第二个返回值是被拦的条数（给输出用，不能默默吞掉）。
+func excludeCandidates(c VerifyCase, truth map[string]bool) ([]string, int) {
 	var out []string
+	blocked := 0
 	expect := strings.ToLower(strings.TrimSpace(c.Expect))
 	for _, sid := range c.Matched {
 		s := strings.ToLower(sid)
 		if expect != "" && !isPseudoSession(expect) && strings.HasPrefix(s, expect) {
 			continue
 		}
+		if len(s) >= 8 && truth[s[:8]] {
+			blocked++
+			continue
+		}
 		out = append(out, sid)
 	}
-	return out
+	return out, blocked
 }
 
 // sessionBriefLines 会话 id → 一行身份，按开始时间**新→旧**排列。
@@ -117,7 +132,8 @@ func appendExcludeFile(path string, ids []string) ([]string, error) {
 	}
 	old, _ := os.ReadFile(path)
 	if len(old) > 0 {
-		if err := os.WriteFile(path+".bak", old, 0o644); err != nil {
+		// 备份带时分：滚动覆写的单个 .bak 会在一天内补两次时把上一次的证据冲掉。
+		if err := os.WriteFile(path+".bak-"+time.Now().Format("20060102-1504"), old, 0o644); err != nil {
 			return nil, err
 		}
 	}
@@ -142,4 +158,227 @@ func appendExcludeFile(path string, ids []string) ([]string, error) {
 		return nil, err
 	}
 	return added, f.Close()
+}
+
+// ---- 排除表归档（a7，2026-12-10）----
+
+// 背景：排除表不入库（含真实会话 id），于是"当时排了哪些"只能靠文件本身追溯。
+// 表越攒越长，里面必然有"库里的这个会话早就不在了"的僵尸条目（已 forget / 被洗历史）。
+// 这里只搬**查无此会话**的那种；软删（deleted_at 非空）只报不搬 —— 行还在、源文件
+// 可能被游标重写回，搬走就是给下一次召回埋雷。
+
+// excludeArchivePath 现役表 → 归档表：x.txt → x.archive.txt。
+func excludeArchivePath(path string) string {
+	base := strings.TrimSuffix(path, ".txt")
+	if base == path {
+		return path + ".archive.txt"
+	}
+	return base + ".archive.txt"
+}
+
+// requireGitIgnored 归档文件的硬前置：必须已被 .gitignore 覆盖。
+//
+// 2026-12-10 实测：.gitignore 只写了精确名 `bench/golden/exclude-sessions.txt`，
+// `git check-ignore bench/golden/exclude-sessions.archive.txt` 返回 1（未被忽略）——
+// 归档文件一建就会被 git 跟踪，把真实会话 id 提交进公开仓（2026-11-28 清洗移出的正是它）。
+func requireGitIgnored(path string) error {
+	cmd := exec.Command("git", "check-ignore", "-q", "--", path)
+	cmd.Dir = filepath.Dir(path)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("git check-ignore 未命中 %s（%v）", filepath.Base(path), err)
+	}
+	return nil
+}
+
+// excludeEntry 排除表的一行：id + 可选注释（section 头与空行不算条目）。
+type excludeEntry struct {
+	ID, Note string
+}
+
+// readExcludeEntries 带注释读排除表（evalExcludes 只留 id，归档要连原注一起搬）。
+func readExcludeEntries(path string) ([]excludeEntry, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []excludeEntry
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		e := excludeEntry{ID: line}
+		if i := strings.IndexAny(line, " \t"); i > 0 {
+			e.ID = line[:i]
+			e.Note = strings.TrimSpace(line[i:])
+			e.Note = strings.TrimSpace(strings.TrimPrefix(e.Note, "#"))
+		}
+		out = append(out, e)
+	}
+	return out, sc.Err()
+}
+
+// classifyExcludes 每条前缀 → 活/软删/查无此会话（只有第三种是归档候选）。
+func classifyExcludes(db *store.DB, ids []string) (live, soft, missing []string) {
+	for _, id := range ids {
+		var nLive, nSoft int64
+		err := db.R().QueryRow(`SELECT
+			COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END),0),
+			COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END),0)
+			FROM sessions WHERE id LIKE ?1 || '%'`, id).Scan(&nLive, &nSoft)
+		switch {
+		case err != nil:
+			live = append(live, id) // 查不了库就别动它：宁可不动，不可乱搬
+		case nLive > 0:
+			live = append(live, id)
+		case nSoft > 0:
+			soft = append(soft, id)
+		default:
+			missing = append(missing, id)
+		}
+	}
+	return live, soft, missing
+}
+
+// archiveExcludes `bench verify --archive-excludes`：把僵尸条目搬进归档表。
+//
+// 默认 dry-run：只打印"将搬走 N 条 + id + 原注"，加 --apply 才写。
+// 写前备份（带时分）；归档行自带上下文 —— 表不入库，git log 追不到历史口径，
+// <id>  # 归档日期 · 原注=<原注> · 当期条目数=<N> 就是唯一线索。
+func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply bool) error {
+	abs, err := filepath.Abs(excludeFile)
+	if err != nil {
+		return err
+	}
+	arch := excludeArchivePath(abs)
+	if err := requireGitIgnored(arch); err != nil {
+		return fmt.Errorf("拒绝归档：%s 未被 .gitignore 覆盖（%v）—— 先把规则扩成 `bench/golden/exclude-sessions*.txt*`，否则归档文件会被 git 跟踪、把真实会话 id 提交进公开仓", filepath.Base(arch), err)
+	}
+	entries, err := readExcludeEntries(abs)
+	if err != nil {
+		return fmt.Errorf("读排除表 %s: %w", excludeFile, err)
+	}
+	ids := make([]string, 0, len(entries))
+	note := make(map[string]string, len(entries))
+	for _, e := range entries {
+		ids = append(ids, strings.ToLower(e.ID))
+		note[strings.ToLower(e.ID)] = e.Note
+	}
+	_, soft, missing := classifyExcludes(db, ids)
+	if len(soft) > 0 {
+		fmt.Fprintf(out, "· 软删（行还在、源文件可能被游标重写回）%d 条：只报不搬\n", len(soft))
+		for _, id := range soft {
+			fmt.Fprintf(out, "    %s\n", shortSession(id))
+		}
+	}
+	if len(missing) == 0 {
+		fmt.Fprintf(out, "僵尸排除条目 0 条（%d 条现役全部能匹配到会话）\n", len(ids))
+		return nil
+	}
+	fmt.Fprintf(out, "僵尸排除条目 %d 条（按前缀在当前库查无此会话）：\n", len(missing))
+	for _, id := range missing {
+		fmt.Fprintf(out, "    %s", shortSession(id))
+		if n := note[id]; n != "" {
+			fmt.Fprintf(out, "  # %s", n)
+		}
+		fmt.Fprintln(out)
+	}
+	if !apply {
+		fmt.Fprintf(out, "\n（dry-run：没写任何文件。确认后加 --apply 搬到 %s）\n", filepath.Base(arch))
+		return nil
+	}
+	move := make(map[string]bool, len(missing))
+	for _, id := range missing {
+		move[id] = true
+	}
+	// 从现役表里逐行删（保留分节头与其余注释原样，不重建文件）
+	raw, err := os.ReadFile(abs)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(abs+".bak-"+time.Now().Format("20060102-1504"), raw, 0o644); err != nil {
+		return err
+	}
+	var kept []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		low := strings.ToLower(t)
+		if i := strings.IndexAny(low, " \t"); i > 0 {
+			low = low[:i]
+		}
+		if t != "" && !strings.HasPrefix(t, "#") && move[low] {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if err := os.WriteFile(abs, []byte(strings.TrimRight(strings.Join(kept, "\n"), "\n")+"\n"), 0o644); err != nil {
+		return err
+	}
+	// 追加进归档表（年份分节由本命令自动写且幂等：节头存在就不再写）
+	if err := appendArchive(arch, entries, missing, len(ids)-len(missing)); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "已搬走 %d 条 → %s（现役 %d 条；现役表备份 %s.bak-%s）\n",
+		len(missing), filepath.Base(arch), len(ids)-len(missing), filepath.Base(abs), time.Now().Format("20060102-1504"))
+	return nil
+}
+
+// appendArchive 往归档表里追条目：按归档年份分节，节头幂等。
+//
+// 重建成"前言 + 各年分节"的规范形态（而不是就地插行）：文件很短，宁可重写也不要
+// 在插入点附近打洞 —— 那份逻辑写错一次就会把历史条目吞掉。
+func appendArchive(arch string, entries []excludeEntry, missing []string, remain int) error {
+	note := make(map[string]string, len(entries))
+	for _, e := range entries {
+		note[strings.ToLower(e.ID)] = e.Note
+	}
+	year := fmt.Sprintf("# --- %d ---", time.Now().Year())
+	old, err := os.ReadFile(arch)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	pre := []string{
+		"# 排除表归档：只收「当前库查无此会话」的僵尸条目（软删不算）。",
+		"# 一行一条，行尾自带归档上下文；分节按**归档年份**。此文件不入库。",
+	}
+	sections := map[string][]string{}
+	cur := ""
+	for _, ln := range strings.Split(string(old), "\n") {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "# --- ") {
+			cur = t
+			if _, ok := sections[cur]; !ok {
+				sections[cur] = nil
+			}
+			continue
+		}
+		if cur == "" || t == "" {
+			continue // 前言与空行都不搬（前言由上面重建）
+		}
+		sections[cur] = append(sections[cur], ln)
+	}
+	day := time.Now().Format("2006-01-02")
+	for _, id := range missing {
+		ctx := "归档 " + day + " · 当期条目数=" + strconv.Itoa(remain)
+		if n := note[id]; n != "" {
+			ctx = "归档 " + day + " · 原注=" + n + " · 当期条目数=" + strconv.Itoa(remain)
+		}
+		sections[year] = append(sections[year], shortSession(id)+"  # "+ctx)
+	}
+	years := make([]string, 0, len(sections))
+	for y := range sections {
+		years = append(years, y)
+	}
+	sort.Strings(years) // "# --- 2025 ---" < "# --- 2026 ---"：零填充年份的字典序即时间序
+	var b strings.Builder
+	b.WriteString(strings.Join(pre, "\n") + "\n")
+	for _, y := range years {
+		b.WriteString("\n" + y + "\n")
+		for _, ln := range sections[y] {
+			b.WriteString(ln + "\n")
+		}
+	}
+	return os.WriteFile(arch, []byte(b.String()), 0o644)
 }

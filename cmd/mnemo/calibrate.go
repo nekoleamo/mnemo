@@ -121,7 +121,10 @@ func calibrateCmd() *cobra.Command {
 			out := cmd.OutOrStdout()
 			// 排除表：校准和 eval 必须用同一套口径。出题/分析会话的正文里原样含有评测问题，
 			// 不排除的话它们永远占住 rank1 —— 那不是"权重不好"，是分母被污染了（§40/§59.5）。
-			excludes := evalExcludes(excludeFile)
+			excludes, xerr := loadExcludes(excludeFile)
+			if xerr != nil {
+				warnExcludeMissing(cmd.ErrOrStderr(), excludeFile, xerr)
+			}
 
 			// 稳定切分：按查询文本哈希，同一个查询永远落在同一侧（可复现）
 			var dev, holdout []goldenQuery

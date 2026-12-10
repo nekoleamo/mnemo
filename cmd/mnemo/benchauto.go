@@ -23,6 +23,7 @@ import (
 func benchAutoCmd() *cobra.Command {
 	var dbPath, filesCSV, setPath string
 	var quiet bool
+	var exclFile, excludeSince string
 	var tiersCSV, allDir string
 	var allSets, dry bool
 	c := &cobra.Command{
@@ -84,6 +85,23 @@ func benchAutoCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 
+			// 排除表路径**绝对化**（a1，2026-12-10）：子 eval 的默认值是相对路径，
+			// 而本命令的 cwd 不保证是仓库根（maintain/cron/UI 全是 spawn）。
+			// 优先用 --all 解析到的清单目录（与 eval-sets.txt 同处），否则用第一套集所在目录。
+			exclPath := exclFile
+			if exclPath == "" {
+				if setsDir != "" {
+					exclPath = filepath.Join(setsDir, "exclude-sessions.txt")
+				} else if d, derr := filepath.Abs(filepath.Dir(files[0])); derr == nil {
+					exclPath = filepath.Join(d, "exclude-sessions.txt")
+				}
+			}
+			// 读不到就不再静默失效：只打 ⚠（退出码仍 0，否则后台评测会从“能跑”变“失败”），
+			// 并把“不可归因”写进输出 —— ⚠ 行在 autoBenchReport 的 quiet 白名单里，不会丢。
+			if _, xerr := loadExcludes(exclPath); xerr != nil {
+				warnExcludeMissing(out, exclPath, xerr)
+			}
+
 			// 1) 冻结快照（放到 weekly-snap：与周任务同一处目录、**互斥的文件名前缀**）。
 			// 必须**不以 `mnemo-` 开头**：周任务的清理是 `find -name 'mnemo-*.db' -mtime +7`，
 			// 只要我们的名字落在那个 glob 里，被成绩行引用的快照过 7 天照样会被它删掉
@@ -95,6 +113,7 @@ func benchAutoCmd() *cobra.Command {
 				fmt.Fprintf(out, "  活库：%s\n", dbPath)
 				fmt.Fprintf(out, "  快照：%s/bench-auto-<日期>-<时间>-<pid>.db（会新冻结一份，带 .snapshot 名片）\n", dir)
 				fmt.Fprintf(out, "  档位：%s\n", tierLabelAll(tiers))
+				fmt.Fprintf(out, "  排除表：%s（读不到就是本轮不含排除、不可归因）\n", exclPath)
 				fmt.Fprintf(out, "  集（%d 套）：\n", len(files))
 				for _, f := range files {
 					mark := ""
@@ -141,6 +160,12 @@ func benchAutoCmd() *cobra.Command {
 					_ = os.Setenv("MNEMO_TIER", t)
 				}
 				args := []string{"bench", "sweep", "--db", snap, "--files", strings.Join(files, ","), "--save"}
+				if exclPath != "" {
+					args = append(args, "--exclude-file", exclPath)
+				}
+				if excludeSince != "" {
+					args = append(args, "--exclude-since", excludeSince)
+				}
 				var buf strings.Builder
 				sub := rootCmd()
 				sub.SetOut(&buf)
@@ -177,6 +202,8 @@ func benchAutoCmd() *cobra.Command {
 	f.BoolVar(&allSets, "all", false, "跑 <dir>/eval-sets.txt 里的全部在册集（钉地板用它，别手抄 --files）")
 	f.StringVar(&allDir, "dir", "", "--all 使用的评测集目录（含 eval-sets.txt；默认从 cwd/上级/库同目录里找）")
 	f.StringVar(&tiersCSV, "tiers", "", "逗号分隔的档位（base,pro）：钉地板必须两档一起；不给则跟当前口径")
+	f.StringVar(&exclFile, "exclude-file", "", "排除表（默认 <清单目录>/exclude-sessions.txt，解析成绝对路径）")
+	f.StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（冻结口径对照；不落库、不进唯一出处表）")
 	f.BoolVar(&dry, "dry", false, "只打印会跑什么（集/档位/快照目录），不冻结不评测")
 	f.BoolVar(&quiet, "quiet", false, "只保留每集合计行 + ⚠/跳过/口径类警告，其余明细丢掉（非 quiet 原样输出）")
 	return c

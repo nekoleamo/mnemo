@@ -240,8 +240,8 @@ func labelIssueCount(db *store.DB, setPath string) (bad, total int) {
 
 func benchVerifyCmd() *cobra.Command {
 	var dbPath, setPath string
-	var asJSON, mark, appendExcl bool
-	var excludeFile string
+	var asJSON, mark, appendExcl, archiveExcl, applyArch bool
+	var excludeFile, expectDir string
 	c := &cobra.Command{
 		Use:   "verify",
 		Short: "污染检查：确认评测集里每条查询的真值仍然唯一（或应 0 命中）",
@@ -255,7 +255,14 @@ func benchVerifyCmd() *cobra.Command {
 				return err
 			}
 			defer db.Close()
-			res, err := VerifySet(db, cases, evalExcludes(excludeFile))
+			if archiveExcl {
+				return archiveExcludes(cmd.OutOrStdout(), db, excludeFile, applyArch)
+			}
+			excl, xerr := loadExcludes(excludeFile)
+			if xerr != nil {
+				warnExcludeMissing(cmd.ErrOrStderr(), excludeFile, xerr)
+			}
+			res, err := VerifySet(db, cases, excl)
 			if err != nil {
 				return err
 			}
@@ -294,16 +301,26 @@ func benchVerifyCmd() *cobra.Command {
 				// 2026-12-01 之前这里是纯人工：看数字不对 → 翻库找 id → 手编辑排除表。
 				var cands []string
 				seen := map[string]bool{}
+				// 真值保护（2026-12-10）：A 题的脏候选可以是 B 题的真值。以前只跳过滤化题
+				// 自己的 Expect，于是 multi-pages 题 1/题 2 的 4 条真值被追进排除表，
+				// 整套 R@8 上限被锁在 0.955（那 4 条永远拿不到分）。
+				truth := expectSessionPrefixes(expectDir)
+				blocked := 0
 				for _, r := range res {
 					if r.OK {
 						continue
 					}
-					for _, sid := range excludeCandidates(r) {
+					keep, n := excludeCandidates(r, truth)
+					blocked += n
+					for _, sid := range keep {
 						if !seen[sid] {
 							seen[sid] = true
 							cands = append(cands, sid)
 						}
 					}
+				}
+				if blocked > 0 {
+					fmt.Fprintf(out, "\n⚑ %d 个候选是**其它题的真值**（按 %s 核），已拦截不追加（加进去就是删真值）\n", blocked, expectDir)
 				}
 				if len(cands) > 0 {
 					fmt.Fprintf(out, "\n可加进排除表的多余会话 %d 个（新→旧；最新的一般就是刚写文档那个）：\n", len(cands))
@@ -380,9 +397,14 @@ func benchVerifyCmd() *cobra.Command {
 	c.Flags().BoolVar(&asJSON, "json", false, "JSON 输出")
 	c.Flags().BoolVar(&mark, "mark", false, "把问题条目写回 label_issue（先备份 .bak）")
 	c.Flags().BoolVar(&appendExcl, "append-excludes", false,
-		"把「多出来的会话」追加进排除表（先备份 .bak；与 --mark 二选一：前者补口径，后者摘分母）")
+		"把「多出来的会话」追加进排除表（先备份 .bak-日期-时分；与 --mark 二选一：前者补口径，后者摘分母）")
 	c.Flags().StringVar(&excludeFile, "exclude-file", "bench/golden/exclude-sessions.txt",
 		"排除的出题会话（一行一个 id；不算进污染计数）")
+	c.Flags().StringVar(&expectDir, "expect-dir", "bench/golden",
+		"从哪个目录读各套集的 expect_session（命中真值的候选一律不追加）")
+	c.Flags().BoolVar(&archiveExcl, "archive-excludes", false,
+		"把「查无此会话」的僵尸排除条目搬进 exclude-sessions.archive.txt（默认 dry-run，加 --apply 才写）")
+	c.Flags().BoolVar(&applyArch, "apply", false, "配合 --archive-excludes：真的写盘（先备份）")
 	return c
 }
 
@@ -449,7 +471,10 @@ func benchEvalCmd() *cobra.Command {
 			}
 			// 出题/分析会话自己会把评测查询原样写进正文（写报告、贴清单都会），
 			// 于是"哪个会话提到这句查询"的第一名永远是它们。排除表与 verify 同一份口径。
-			excl := evalExcludes(evalExclFile)
+			excl, xerr := loadExcludes(evalExclFile)
+			if xerr != nil {
+				warnExcludeMissing(cmd.ErrOrStderr(), evalExclFile, xerr)
+			}
 			rc := retrieve.New(db)
 			retrieve.ResetRerankDegraded()      // 每集从 0 数：跨集累计没法判断"这组数字可不可信"
 			retrieve.ResetRerankRemoteBlocked() // 同上（外发闸被拦的次数也要逐集归零）
@@ -1014,6 +1039,7 @@ func benchScheduleCmd() *cobra.Command {
 // 代价：每集多一次进程启动（几十毫秒），一周一次，可以忽略。
 func benchSweepCmd() *cobra.Command {
 	var dbPath, dir, filesCSV string
+	var excludeFile, excludeSince string
 	var save bool
 	var quiet bool
 	c := &cobra.Command{
@@ -1093,6 +1119,17 @@ func benchSweepCmd() *cobra.Command {
 				if save {
 					args = append(args, "--save")
 				}
+				// 排除表与时间窗往下透传：bench auto 把排除表解析成绝对路径后交给这里，
+				// 否则子 eval 用相对默认值 —— 换个 cwd 就是 19 条排除全静默失效（a1）。
+				// 冻结口径（--exclude-since）同理：只作对照实验用，不落库（a2）。
+				if kind != benchSetDoc {
+					if excludeFile != "" {
+						args = append(args, "--exclude-file", excludeFile)
+					}
+					if excludeSince != "" {
+						args = append(args, "--exclude-since", excludeSince)
+					}
+				}
 				var buf strings.Builder
 				sub := rootCmd()
 				sub.SetOut(&buf)
@@ -1128,6 +1165,8 @@ func benchSweepCmd() *cobra.Command {
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	f.StringVar(&dir, "dir", "", "评测集目录（绝对或相对当前目录）")
 	f.StringVar(&filesCSV, "files", "", "只跑这几套（逗号分隔的完整路径；maintain 补跑过期集用）")
+	f.StringVar(&excludeFile, "exclude-file", "", "排除的出题会话表（不传则用子 eval 的相对默认值）")
+	f.StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（冻结口径对照；不落库）")
 	f.BoolVar(&save, "save", false, "把每套结果落库（doctor 与 /trend 用它）")
 	f.BoolVar(&quiet, "quiet", false, "只报错，不逐集打印合计")
 	return c
@@ -1841,6 +1880,9 @@ func baselineDocPath() string {
 // 688/633，库里最新批次是 684/629 —— 两边零交集，谁也不知道该信哪个。现在表由
 // `mnemo bench baseline --write-doc` 生成，doctor 负责在漂移时报出来（含修复命令）。
 func checkBaselineDoc(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	// 排除表的两条体检挂在这里（2026-12-10）：doctor 只有这一个出口同时拿着 store.DB
+	// 与「评测口径自检」这一节；两条都只报不写，误改排除表会让整套成绩不可归因。
+	benchExcludeDoctorChecks(warn, ok, db)
 	path := baselineDocPath()
 	if path == "" {
 		return

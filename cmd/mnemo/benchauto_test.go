@@ -154,3 +154,78 @@ func TestResolveEvalSetsDir(t *testing.T) {
 		t.Fatalf("显式目录缺清单应返回空串并带试过路径：got=%q tried=%v", got, tried)
 	}
 }
+
+// TestBenchAutoDryWarnsMissingExclude a1：bench auto 把排除表解析成绝对路径，
+// 读不到就打 ⚠（退出码仍 0）—— 以前是零告警、19 条排除静默失效。
+func TestBenchAutoDryWarnsMissingExclude(t *testing.T) {
+	dir := t.TempDir()
+	set := filepath.Join(dir, "x.jsonl")
+	if err := os.WriteFile(set, []byte(`{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "bench", "auto", "--db", filepath.Join(dir, "mnemo.db"), "--set", set, "--dry")
+	if err != nil {
+		t.Fatalf("--dry 不该失败（退出码必须 0）：%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "exclude") || !strings.Contains(out, "⚠") {
+		t.Fatalf("排除表读不到时必须打 ⚠：\n%s", out)
+	}
+}
+
+// TestBenchEvalWarnsMissingExclude a1：eval 显式给了读不到的排除表 → ⚠ 且不失败；
+// 线上路径（recall / inject 不带 --exclude-sessions）保持安静。
+func TestBenchEvalWarnsMissingExclude(t *testing.T) {
+	t.Setenv("MNEMO_PREFLIGHT", "0")
+	dbPath, _ := fixtureDB(t)
+	dir := t.TempDir()
+	set := filepath.Join(dir, "x.jsonl")
+	if err := os.WriteFile(set, []byte(`{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000-aaaa-bbbb-cccc-dddddddddddd"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "bench", "eval", "--db", dbPath, "--set", set, "--exclude-file", filepath.Join(dir, "nope.txt"), "--show-miss", "0")
+	if err != nil {
+		t.Fatalf("读不到排除表不该让评测失败：%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "exclude 表读不到") {
+		t.Fatalf("必须打「exclude 表读不到」：\n%s", out)
+	}
+	// 线上路径：recall 不带 --exclude-sessions 时不得有这行
+	out, err = runCLI(t, "recall", "沙箱", "--db", dbPath, "--no-log")
+	if err != nil {
+		t.Fatalf("recall: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "exclude") {
+		t.Fatalf("recall 没配排除表时不该报警：\n%s", out)
+	}
+}
+
+// TestBenchSweepExcludeSince a2：--exclude-since 能透传到子 eval（出数），且不落 mode 行。
+func TestBenchSweepExcludeSince(t *testing.T) {
+	t.Setenv("MNEMO_PREFLIGHT", "0")
+	dbPath, _ := fixtureDB(t)
+	dir := t.TempDir()
+	set := filepath.Join(dir, "a.jsonl")
+	if err := os.WriteFile(set, []byte(`{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000-aaaa-bbbb-cccc-dddddddddddd"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 未来时间窗 → 一条都召回不到，但命令必须出数（不是报错）
+	out, err := runCLI(t, "bench", "sweep", "--db", dbPath, "--files", set, "--save", "--exclude-since", "2999-01-01", "--quiet")
+	if err != nil {
+		t.Fatalf("sweep --exclude-since: %v\n%s", err, out)
+	}
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n, modes int
+	if err := db.R().QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE COALESCE(mode,'') <> '') FROM bench_results`).Scan(&n, &modes); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("sweep --save 应落库（冻结口径只是不额外加 mode 行）")
+	}
+	if modes != 0 {
+		t.Fatalf("--exclude-since 不该新增 mode 非空的行：%d 行", modes)
+	}
+}

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 )
@@ -15,10 +17,18 @@ import (
 //
 // 记录方式：`bench/golden/exclude-sessions.txt`，一行一个会话 id（支持 8 位前缀、
 // # 注释、空行）。文件不存在就是空表（不影响没有污染的题集）。
-func evalExcludes(path string) []string {
+//
+// 2026-12-10：这个函数以前 open 失败直接 return nil —— 换个 cwd 就是 19 条排除
+// 全静默失效（默认值是**相对路径**），分数被逐字抢答压低却看不出原因。
+// 现在拆成两半：显式给了路径却读不到 → 返回 error，由 bench 家族打 ⚠（退出码仍 0）；
+// 路径为空 = “本来就不排”（recall/inject 的默认），继续静默。
+func loadExcludes(path string) ([]string, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer f.Close()
 	var out []string
@@ -33,7 +43,22 @@ func evalExcludes(path string) []string {
 		}
 		out = append(out, strings.ToLower(line))
 	}
+	return out, sc.Err()
+}
+
+// evalExcludes 静默版（非 bench 家族用：排不排都不影响结论的那些路径）。
+func evalExcludes(path string) []string {
+	out, _ := loadExcludes(path)
 	return out
+}
+
+// warnExcludeMissing 统一的「排除表读不到」告警：只说事实与后果，不 exit 非 0。
+//
+// 为什么只 ⚠ 不退：后台评测走 spawnSelf，输出只进 ~/.mnemo/trend/bench-auto.log，
+// 非 0 退出会把 maintain/UI 的自动评测从“能跑”变成“失败”；⚠ 行本就在
+// autoBenchReport 的 quiet 白名单里，不会丢证据。
+func warnExcludeMissing(w io.Writer, path string, err error) {
+	fmt.Fprintf(w, "⚠ exclude 表读不到（%s：%v）：本轮不含任何排除，成绩不可归因（不在仓库根跑就是这条；用 --exclude-file 指绝对路径）\n", path, err)
 }
 
 // hitExcluded 判断**一行文本**里是否出现被排除的会话 id。

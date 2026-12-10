@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -167,4 +168,237 @@ func shortHome(p string) string {
 		return "~" + strings.TrimPrefix(p, home)
 	}
 	return p
+}
+
+// ---- 排除表体检（a4，2026-12-10）----
+//
+// 两条都**只报不写**：doctor 不该替人改评测口径（排除表是口径的唯一记录，
+// 误改一次整套成绩就不可归因）。修法都写在提醒里，动手由人或 `bench verify` 完成。
+//
+// 为什么落在这个文件、由 checkBaselineDoc 调用：doctor 已经在那边拿着 store.DB，
+// 而这两条与"基线文档与库是否自洽"同属评测口径自检（同一节输出，读一条就够）。
+
+const (
+	// contamWindowMaxSessions 窗口内最多判多少个会话（超过只判最近这么多并注明已截断）。
+	contamWindowMaxSessions = 200
+	// contamWindowMaxBytes 窗口内 events.text 的字节上限；超过就从最旧的一端丢会话。
+	contamWindowMaxBytes = 5 << 20
+	// contamMinHits 命中几条不同题面才算"疑似出题/分析会话"（与 bench contaminate 同一判据）。
+	contamMinHits = 2
+)
+
+// benchExcludeDoctorChecks doctor 的两个排除表体检（只报不写）。
+func benchExcludeDoctorChecks(warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	if db == nil {
+		return
+	}
+	dir, tried := resolveEvalSetsDir("", defaultDB())
+	excludeContaminationCheck(warn, ok, db, dir, tried)
+	excludeZombieCheck(warn, ok, db, dir)
+}
+
+// excludeContaminationCheck a4-1「含题面但未排除」。
+//
+// 判据接现成的 `bench contaminate`（≥2 条不同题面；跳过已在排除表的会话），但**不**走
+// 「每会话 × 每题一次 instr」那条路 —— 实测窗口上 0.97 ms/条会把 2.4 s 的体检拖成 3.7 s（+51%）。
+// 这里改成「一次取窗口 events.text，Go 侧内存匹配」（0.53 MB × 1205 条题面 ≈ 几十 ms）。
+// 时间窗 = 最近一次带版本印记的地板行（bench_results.created_at 最大值）：那是"上一次重钉
+// 到现在"之间新增的会话，也就是最可能含本轮题面的那批。库里没有地板行 → 显式报「无参照」
+// （CI / 新库必然如此），不许静默绿。
+func excludeContaminationCheck(warn, ok func(string, ...any), db *store.DB, dir string, tried []string) {
+	if dir == "" {
+		// 不是 git checkout / 不在仓库里跑 doctor 是常态：这不是健康问题，但要显式说明跳过了什么。
+		ok("排除表体检：没找到评测集清单 eval-sets.txt（试过：%s）→ 本轮不核对新会话是否含题面", strings.Join(tried, "、"))
+		return
+	}
+	var since int64
+	if err := db.R().QueryRow(`SELECT COALESCE(MAX(created_at),0) FROM bench_results
+		WHERE COALESCE(mnemo_version,'') <> ''`).Scan(&since); err != nil {
+		warn("排除表体检：读不到最近一次带版本印记的评测地板（%v）→ 跳过「新会话含题面」判断", err)
+		return
+	}
+	if since == 0 {
+		// 显式「无参照」而不是静默绿：新库 / CI 必然走到这里，但读者要知道这条没判。
+		ok("排除表体检：库里没有带版本印记的地板行（无参照）→ 跳过「新会话含题面」判断（先跑一次 bench auto 钉地板）")
+		return
+	}
+	// 题面：在册集（eval-sets.txt）里 ≥8 字的，去重；label_issue / 无真值的不当判据（contaminate 同口径）
+	sets, known := evalManifestSets(dir)
+	if !known {
+		ok("排除表体检：%s 里没有 eval-sets.txt → 本轮不核对在册题面", dir)
+		return
+	}
+	seen := map[string]bool{}
+	var qs []string
+	for name := range sets {
+		rows, err := readGolden(filepath.Join(dir, name+".jsonl"))
+		if err != nil {
+			continue
+		}
+		for _, g := range rows {
+			q := strings.TrimSpace(g.Q)
+			if g.Expect == "" || g.LabelIssue || len([]rune(q)) < 8 || seen[q] {
+				continue
+			}
+			seen[q] = true
+			qs = append(qs, q)
+		}
+	}
+	if len(qs) < contamMinHits {
+		ok("排除表体检：在册集里可判定的长题面只有 %d 条（< %d），跳过污染扫描", len(qs), contamMinHits)
+		return
+	}
+	excl := evalExcludes(filepath.Join(dir, "exclude-sessions.txt"))
+
+	type sess struct {
+		id, title string
+		at        int64
+	}
+	var list []sess
+	truncated := false
+	rows, err := db.R().Query(`SELECT id, COALESCE(title,''), started_at FROM sessions
+		WHERE started_at > ?1 ORDER BY started_at DESC`, since)
+	if err != nil {
+		warn("排除表体检：查窗口会话失败（%v）→ 跳过", err)
+		return
+	}
+	for rows.Next() {
+		var s sess
+		if err := rows.Scan(&s.id, &s.title, &s.at); err != nil {
+			rows.Close()
+			warn("排除表体检：读窗口会话失败（%v）→ 跳过", err)
+			return
+		}
+		if len(list) >= contamWindowMaxSessions {
+			truncated = true
+			continue
+		}
+		if hitExcluded(s.id, excl) {
+			continue
+		}
+		list = append(list, s)
+	}
+	rows.Close()
+	if len(list) == 0 {
+		ok("排除表体检：上次重钉之后新增的 %d 个会话里没有未排除的（题面 %d 条）", 0, len(qs))
+		return
+	}
+	// 一次取窗口 events.text（分批：SQLite 变量上限 999）
+	texts := make(map[string]string, len(list))
+	totalBytes := 0
+	for i := 0; i < len(list); i += 400 {
+		j := i + 400
+		if j > len(list) {
+			j = len(list)
+		}
+		ph := make([]string, len(list[i:j]))
+		args := make([]any, len(list[i:j]))
+		for k, s := range list[i:j] {
+			ph[k] = "?" + strconv.Itoa(k+1)
+			args[k] = s.id
+		}
+		er, err := db.R().Query(`SELECT session_id, COALESCE(text,'') FROM events
+			WHERE session_id IN (`+strings.Join(ph, ",")+`)`, args...)
+		if err != nil {
+			warn("排除表体检：读窗口正文失败（%v）→ 跳过", err)
+			return
+		}
+		for er.Next() {
+			var sid, tx string
+			if err := er.Scan(&sid, &tx); err != nil {
+				continue
+			}
+			texts[sid] += tx
+			texts[sid] += "\n"
+		}
+		er.Close()
+	}
+	// 字节超限：从最旧的一端丢会话（list 是新→旧）
+	keep := list
+	for _, s := range keep {
+		totalBytes += len(texts[s.id])
+	}
+	for len(keep) > 1 && totalBytes > contamWindowMaxBytes {
+		totalBytes -= len(texts[keep[len(keep)-1].id])
+		keep = keep[:len(keep)-1]
+		truncated = true
+	}
+	var suspects []string
+	for _, s := range keep {
+		tx := texts[s.id]
+		if tx == "" {
+			continue
+		}
+		n := 0
+		for _, q := range qs {
+			if strings.Contains(tx, q) {
+				n++
+			}
+		}
+		if n >= contamMinHits {
+			suspects = append(suspects, fmt.Sprintf("%s(含 %d 条)", shortSession(s.id), n))
+		}
+	}
+	note := ""
+	if truncated {
+		note = fmt.Sprintf("；窗口 %d+ 个会话/正文超 %d MB 已截断到最近 %d 个", len(list), contamWindowMaxBytes>>20, len(keep))
+	}
+	if len(suspects) == 0 {
+		ok("排除表体检：上次重钉后 %d 个新会话里没有含 ≥%d 条题面又未排除的%s", len(keep), contamMinHits, note)
+		return
+	}
+	warn("%d 个会话含 ≥%d 条在册题面却不在排除表里：%s%s → 加进 bench/golden/exclude-sessions.txt（逐字抢答会隐形压低地板；`mnemo contaminate` 可复核）",
+		len(suspects), contamMinHits, strings.Join(suspects, "、"), note)
+}
+
+// excludeZombieCheck a4-2「僵尸排除条目」：三态分开报 —— 活 / 软删 / 查无此会话。
+//
+// 只有「查无此会话」是归档候选（`bench verify --archive-excludes`）；软删行还在、
+// 源文件可能被游标重写回，一律只报不搬。
+func excludeZombieCheck(warn func(string, ...any), ok func(string, ...any), db *store.DB, dir string) {
+	path := filepath.Join(dir, "exclude-sessions.txt")
+	entries, err := readExcludeEntries(path)
+	if err != nil {
+		return // 线上/新克隆没有这张表是常态，不当缺陷
+	}
+	if len(entries) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		ids = append(ids, strings.ToLower(e.ID))
+	}
+	live, soft, missing := classifyExcludes(db, ids)
+	if len(live) == 0 && len(soft) == 0 {
+		// 表里一条都匹配不到：这个库不是攒这张表的那个库（测试库 / 别人的库）。
+		// 那不是"14 条僵尸"，而是"这张表与这个库无关" —— 报成问题只会制造假警报。
+		ok("排除表体检：%d 条排除条目在当前库一条都匹配不到（表与这个库不是同一批语料）→ 跳过僵尸判断", len(ids))
+		return
+	}
+	if len(soft) > 0 {
+		warn("排除表里 %d 条只匹配到软删会话（行还在、源文件可能被游标重写回）：只报不搬 → %s",
+			len(soft), shortIDList(soft, 6))
+	}
+	if len(missing) > 0 {
+		warn("排除表里 %d 条按前缀在当前库查无此会话（僵尸条目）：%s → `mnemo bench verify --archive-excludes`（默认 dry-run）",
+			len(missing), shortIDList(missing, 6))
+		return
+	}
+	ok("排除表 %d 条：活 %d / 软删 %d / 查无此会话 0", len(ids), len(live), len(soft))
+}
+
+// shortIDList 前 n 个短 id，多余的用「等 N 条」收尾（体检不刷长表）。
+func shortIDList(ids []string, n int) string {
+	if len(ids) <= n {
+		out := make([]string, len(ids))
+		for i, id := range ids {
+			out[i] = shortSession(id)
+		}
+		return strings.Join(out, "、")
+	}
+	out := make([]string, n)
+	for i := 0; i < n; i++ {
+		out[i] = shortSession(ids[i])
+	}
+	return strings.Join(out, "、") + fmt.Sprintf(" 等 %d 条", len(ids))
 }

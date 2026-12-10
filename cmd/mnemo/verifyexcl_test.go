@@ -1,10 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nekoleamo/mnemo/internal/store"
 )
 
 // 排除表一键补的判据（2026-12-01：本轮两次漏掉污染会话，每次都是"发现数字不对 → 手翻库 → 手编辑"）。
@@ -14,20 +20,20 @@ import (
 //  2. 追加只写新的、写的是 8 位短 id（与既有排除表风格一致、前缀匹配照样有效）；
 //  3. 追加前先备份 —— golden 集与排除表是评测口径的唯一记录。
 func TestExcludeCandidates(t *testing.T) {
-	got := excludeCandidates(VerifyCase{
+	got, _ := excludeCandidates(VerifyCase{
 		Expect:  "01a00005-aaaa-bbbb-cccc-dddd00000005",
 		Matched: []string{"01a00005-aaaa-bbbb-cccc-dddd00000005", "01a000c1-aaaa-bbbb-cccc-dddd000000c1"},
-	})
+	}, nil)
 	if len(got) != 1 || got[0] != "01a000c1-aaaa-bbbb-cccc-dddd000000c1" {
 		t.Fatalf("真值自己必须扣掉：%v", got)
 	}
 	// 真值是笔记 → 会话层命中的每一个都算候选（笔记题不该在会话正文里出现）
-	got = excludeCandidates(VerifyCase{Expect: "note:12", Matched: []string{"01a000c1-aaaa-bbbb-cccc-dddd000000c1"}})
+	got, _ = excludeCandidates(VerifyCase{Expect: "note:12", Matched: []string{"01a000c1-aaaa-bbbb-cccc-dddd000000c1"}}, nil)
 	if len(got) != 1 {
 		t.Fatalf("伪会话真值时应全算：%v", got)
 	}
 	// 没有真值（负例集）→ 全算
-	got = excludeCandidates(VerifyCase{Matched: []string{"s1", "s2"}})
+	got, _ = excludeCandidates(VerifyCase{Matched: []string{"s1", "s2"}}, nil)
 	if len(got) != 2 {
 		t.Fatalf("无真值时应全算：%v", got)
 	}
@@ -60,12 +66,142 @@ func TestAppendExcludeFile(t *testing.T) {
 	if !strings.Contains(string(body), "01a000c1  # bench verify ") {
 		t.Fatalf("应是 8 位短 id + 出处：\n%s", body)
 	}
-	if bak, err := os.ReadFile(path + ".bak"); err != nil || string(bak) != old {
+	baks, _ := filepath.Glob(path + ".bak-*")
+	if len(baks) != 1 {
+		t.Fatalf("改前必须备份（.bak-日期-时分）：%v", baks)
+	}
+	if bak, err := os.ReadFile(baks[0]); err != nil || string(bak) != old {
 		t.Fatalf("改前必须备份：%v %q", err, bak)
 	}
 	// 再追加同一批 → 无事可做
 	again, err := appendExcludeFile(path, []string{"01a000c1-aaaa-bbbb-cccc-dddd000000c1"})
 	if err != nil || len(again) != 0 {
 		t.Fatalf("重复追加应为空操作：%v %v", again, err)
+	}
+}
+
+// TestArchiveExcludes a7：归档的三道闸（.gitignore 未覆盖就拒绝 / dry-run 不落盘 / --apply 才搬）。
+//
+// 表不入库，搬错一次就只剩 .bak 能救，所以三件事都必须有用例盯着。
+func TestArchiveExcludes(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.OpenRead(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "exclude-sessions.txt")
+	body := "# --- 2026 ---\n01cli000  # 活会话\n01gone00  # 早就 forget 掉的\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) 不在 git 仓库里（等价于 .gitignore 没覆盖）→ 直接拒绝，且不写任何文件
+	var buf bytes.Buffer
+	if err := archiveExcludes(&buf, db, path, true); err == nil || !strings.Contains(err.Error(), ".gitignore") {
+		t.Fatalf("未覆盖时应拒绝：%v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != body {
+		t.Fatalf("拒绝时不得改表：\n%s", got)
+	}
+	if _, err := os.Stat(excludeArchivePath(path)); !os.IsNotExist(err) {
+		t.Fatal("拒绝时不得创建归档文件")
+	}
+
+	// 2) 造一个覆盖了归档名的 git 仓库
+	git := func(args ...string) {
+		c := exec.Command("git", args...)
+		c.Dir = dir
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("exclude-sessions*.txt*\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3) dry-run：只报不写
+	buf.Reset()
+	if err := archiveExcludes(&buf, db, path, false); err != nil {
+		t.Fatalf("dry-run: %v", err)
+	}
+	if !strings.Contains(buf.String(), "01gone00") || !strings.Contains(buf.String(), "--apply") {
+		t.Fatalf("dry-run 应列出将搬的条目并提示 --apply：\n%s", buf.String())
+	}
+	if got, _ := os.ReadFile(path); string(got) != body {
+		t.Fatalf("dry-run 不得改表：\n%s", got)
+	}
+	if _, err := os.Stat(excludeArchivePath(path)); !os.IsNotExist(err) {
+		t.Fatal("dry-run 不得创建归档文件")
+	}
+
+	// 4) --apply：搬走僵尸、留下活条目，归档行自带上下文
+	buf.Reset()
+	if err := archiveExcludes(&buf, db, path, true); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	got, _ := os.ReadFile(path)
+	if strings.Contains(string(got), "01gone00") || !strings.Contains(string(got), "01cli000") {
+		t.Fatalf("搬走后应只剩活条目：\n%s", got)
+	}
+	if n := len(evalExcludes(path)); n != 1 {
+		t.Fatalf("现役条目应剩 1 条，实际 %d", n)
+	}
+	arch, err := os.ReadFile(excludeArchivePath(path))
+	if err != nil {
+		t.Fatalf("归档文件没写出来：%v", err)
+	}
+	if !strings.Contains(string(arch), "01gone00") || !strings.Contains(string(arch), "原注=早就 forget 掉的") {
+		t.Fatalf("归档行必须自带上下文：\n%s", arch)
+	}
+	if !strings.Contains(string(arch), "# --- "+strconv.Itoa(time.Now().Year())+" ---") {
+		t.Fatalf("归档应按年份分节：\n%s", arch)
+	}
+
+	// 5) 幂等：再跑一次没有僵尸可搬，表与归档都不再变
+	archBefore, _ := os.ReadFile(excludeArchivePath(path))
+	buf.Reset()
+	if err := archiveExcludes(&buf, db, path, true); err != nil {
+		t.Fatal(err)
+	}
+	if archAfter, _ := os.ReadFile(excludeArchivePath(path)); string(archAfter) != string(archBefore) {
+		t.Fatal("没有僵尸时归档文件不该变")
+	}
+}
+
+// TestGoldenFilesGitignored 新建归档文件后 git 不得看见它（.gitignore 通配规则的回归闸）。
+func TestGoldenFilesGitignored(t *testing.T) {
+	root := repoRoot(t)
+	path := filepath.Join(root, "bench", "golden", "exclude-sessions.archive.txt")
+	if err := os.WriteFile(path, []byte("01zzz000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+	out, err := exec.Command("git", "-C", root, "status", "--porcelain", "--", "bench/golden/").Output()
+	if err != nil {
+		t.Skipf("不是 git 仓库或 git 不可用：%v", err)
+	}
+	if strings.Contains(string(out), "exclude-sessions.archive.txt") {
+		t.Fatalf("归档文件被 git 看见了（.gitignore 规则没覆盖）：\n%s", out)
+	}
+}
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			t.Skip("找不到仓库根")
+		}
+		dir = parent
 	}
 }

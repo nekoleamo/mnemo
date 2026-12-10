@@ -15,7 +15,7 @@
 **不发布的原因**：这些集合是从真实会话里生成的，query 文本里带着个人绝对路径、会话标题（也就是你在做什么），
 而 `expect_session` 是本机会话 id——对别人来说既无法复现，又把你自己的历史公开了。发布评测数据没有隐私豁免。
 
-`exclude-sessions.txt` 同理**不入库**（含 42 个真实会话 id）：它是"出题/分析会话本身"的排除名单，
+`exclude-sessions.txt` 同理**不入库**（现役 14 个真实会话 id）：它是"出题/分析会话本身"的排除名单，
 一行一个 session id 或 8 位前缀，`#` 开头是注释。判据是"这些会话的正文里逐字出现过至少两条评测问题"——
 它们会把题面当语料带进召回，历史上造成过假反转。**自己的名单自己攒**：
 
@@ -23,6 +23,21 @@
 ./bin/mnemo bench contaminate --db ./mnemo.db --set bench/golden/queries-v2.jsonl \
   --exclude-file bench/golden/exclude-sessions.txt   # 报出"该加进名单"的会话
 ```
+
+三条约定（2026-12-10 加，都是踩过的坑）：
+
+1. **年份分节**：现役表按年份加注释分节（`# --- 2026 ---`），由**人工**维护；解析器只跳 `#` 行与空行，
+   分节不影响排除条数。`bench verify --append-excludes` 只往表尾追加，不自动找年份节。
+2. **归档**：医生体检（`mnemo doctor`）会报「僵尸排除条目」= 按前缀在当前库**查无此会话**的条目。
+   归档只人工执行（`mnemo bench verify --archive-excludes`，默认 dry-run，加 `--apply` 才写）：
+   搬进 `exclude-sessions.archive.txt`，每行自带 `<id>  # 归档日期 · 原注=… · 当期条目数=N` 上下文
+   （表不入库，git log 追不到当时口径，这行注释是唯一线索）。**软删（`deleted_at` 非空）不算僵尸**——
+   行还在、源文件可能被游标重写回，只报不搬。
+3. **`.gitignore` 用精确名的陷阱**：规则原来只写了 `bench/golden/exclude-sessions.txt`，
+   实测 `git check-ignore bench/golden/exclude-sessions.archive.txt` 返回 1（未被忽略）——
+   归档文件一建就会被 git 跟踪，把真实会话 id 提交进公开仓（2026-11-28 清洗移出的正是它）。
+   现在规则是 `exclude-sessions*.txt*`，且 `scripts/check-docs-consistency.py` 第 9 项会拦"手滑 add"；
+   `--archive-excludes` 在规则未覆盖时直接拒绝运行。
 
 ## 怎么得到你自己的评测集
 

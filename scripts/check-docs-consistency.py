@@ -566,6 +566,33 @@ def check_channels(rep):
                 "、".join(f"{n}×{len(v)}" for n, v in seen.items()) + "（都在 GitHub / Gitee 两种认可写法内）")
 
 
+
+def check_golden_untracked(rep):
+    """9. bench/golden 里的评测集与排除表不得入库。
+
+    2026-12-10：`.gitignore` 只写了精确名 `bench/golden/exclude-sessions.txt`，
+    实测 `git check-ignore bench/golden/exclude-sessions.archive.txt` 返回 1 —— 归档
+    文件一建就会被跟踪，把真实会话 id 提交进公开仓（2026-11-28 清洗移出的正是它）。
+    规则已扩成 `exclude-sessions*.txt*`；这条断言防的是"下次有人手滑 add"。
+    """
+    try:
+        out = subprocess.run(["git", "-C", ROOT, "ls-files", "bench/golden/"],
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as e:
+        rep.add("9. 评测集不入库", True, f"跳过（git 不可用：{e}）", skip=True)
+        return
+    if out.returncode != 0:
+        rep.add("9. 评测集不入库", True, "跳过（不是 git 仓库）", skip=True)
+        return
+    bad = [ln for ln in out.stdout.splitlines()
+           if ln.strip() and ("exclude-sessions" in ln or ln.endswith(".jsonl"))]
+    if bad:
+        rep.add("9. 评测集不入库", False,
+                "bench/golden 里有被跟踪的评测集/排除表（含真实会话 id、不入库）：" + "、".join(bad) +
+                " → `git rm --cached` 后确认 .gitignore 规则")
+    else:
+        rep.add("9. 评测集不入库", True, "bench/golden 下没有跟踪 exclude-sessions* / *.jsonl")
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -611,6 +638,7 @@ def main():
     check_doc30(rep, a.db)
     check_mirror_tag(rep, a.offline)
     check_channels(rep)
+    check_golden_untracked(rep)
 
     if rep.fail:
         print(f"\n结论：{rep.fail} 项不一致 —— 先改文档或先改代码，别让两套数并存")

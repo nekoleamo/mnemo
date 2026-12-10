@@ -27,7 +27,9 @@ feedback.jsonl
 /mnemo.exe
 
 # 评测排除名单：含真实会话 id（本机产物）。格式见 bench/golden/README.md
-bench/golden/exclude-sessions.txt
+# 规则写成通配：精确名只护住 .txt，.archive.txt / .txt.bak-* 一建就会被跟踪
+# （2026-12-10 实测 `git check-ignore bench/golden/exclude-sessions.archive.txt` 返回 1）
+bench/golden/exclude-sessions*.txt*
 __pycache__/
 
 # pi 工作流扩展的项目级覆盖文件（wf-sync 生成，含本机 gate 配置）
