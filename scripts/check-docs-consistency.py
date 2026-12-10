@@ -612,12 +612,19 @@ def check_changelog_versions(rep):
                 f"详细版本段有 {len(vers)} 个（{', '.join(vers)}），文件头的承诺是「只留最近三版」"
                 " → 把更早的那版折进「历史版本一览」")
         return
-    if not has_unreleased:
-        rep.add("10. CHANGELOG 版本段", False,
-                "没有「## 未发布」段：下一个版本的用户可见变化无处登记（publish.sh 也会因缺 docs/releases/<tag>.md 拦）")
+    if has_unreleased:
+        # 有「未发布」段就必须有内容：空标题等于下一个人以为已经有地方记了。
+        body = text.split("## 未发布", 1)[1].split("\n## ", 1)[0]
+        if not body.strip():
+            rep.add("10. CHANGELOG 版本段", False, "「## 未发布」是空的：要么写内容，要么删掉这段")
+            return
+        rep.add("10. CHANGELOG 版本段", True,
+                f"{len(vers)} 段（{'、'.join(vers)}）+ 未发布段")
         return
+    # 刚发完版的那一刻没有「未发布」段是正常的（publish.sh 反而要求它已被转成版本段），
+    # 所以这里**只提示不判红** —— 判红会让"发版提交"本身过不去。
     rep.add("10. CHANGELOG 版本段", True,
-            f"{len(vers)} 段（{'、'.join(vers)}）+ 未发布段")
+            f"{len(vers)} 段（{'、'.join(vers)}）；当前没有「未发布」段（刚发完版或还没开新周期）", skip=True)
 
 # ---------------------------------------------------------------- main
 
