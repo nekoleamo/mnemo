@@ -101,6 +101,9 @@ PRIVATE_WORDS_FILES = [
     os.path.join(HOME_DIR, ".config", "mnemo", "precheck-private.txt"),
 ]
 
+# 2026-12-11：历史上 2 个文档版本里出现过 2 个 8 位前缀，当天已用 `git filter-repo --replace-text`
+# 洗净并强推两端（记录在 docs/发版检查.md「已处理的历史泄漏」）。本规则仍保留 —— 它防的是下一次。
+# H3 出现命中时按同一流程处理：先 `git bundle` 备份，再 filter-repo，再强推，最后在这里确认 H3 为 0。
 SESSION_ID = re.compile(r"\b01a[0-9a-f]{5}\b")
 # 仓库自己的假值族：`01a000` + 两位（历史那一轮洗出来的）。真会话 id 的 6 位前缀不是它。
 SESSION_ID_ALLOW_PREFIX = "01a000"

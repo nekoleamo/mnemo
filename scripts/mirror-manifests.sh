@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# 把 Homebrew / Scoop 清单渲染好并提交到 Gitee 的 tap / bucket（可单独重跑）。
+#
+# 为什么单独成脚本（2026-12-11 审查 medium）：这段逻辑原来只活在 release.yml 的 job 里，
+# 而 v0.5.9 实测那一轮它在「渲染清单」这步挂了（`--mirror gitee` 只写 packaging-gitee/，
+# 后面那条 diff 对不存在的 packaging/mnemo.rb 报错），于是 Gitee 的两份清单停在上一版；
+# 想补就得重跑整个 workflow run，而 `gh run rerun --job` 在 run 未结束时直接拒绝。
+# 有了它，错过的清单一条命令补：
+#
+#   GITEE_TOKEN=… scripts/mirror-manifests.sh v0.5.9              # 现下资产 → 渲染 → 提交
+#   GITEE_TOKEN=… scripts/mirror-manifests.sh v0.5.9 --dir /tmp/a # 用已下载的资产
+#   scripts/mirror-manifests.sh v0.5.9 --dir /tmp/a --dry         # 只渲染 + 打印，不推
+#
+# 环境：
+#   GITEE_TOKEN  Gitee 令牌（勾 projects）；缺了直接报错退出，不静默跳过。
+#   GITEE_USER   默认 null_593_5354。
+#   GH_TOKEN     只在没给 --dir 时用来下载 release 资产（gh CLI 自己认）。
+#
+# 校验（每一步失败就停，别把错清单推上去）：
+#   1. 两版清单里的 sha256 必须逐字相同（换源不该动哈希）；
+#   2. 每个 sha256 都能在本次 release 的 SHA256SUMS 里找到（gen-packaging.sh 自检）；
+#   3. 提交前用 `git status --porcelain` 判"有没有变"，没变就跳过（不产生空提交）。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+tag="${1:-}"
+case "$tag" in
+  v[0-9]*) ;;
+  *) echo "用法：scripts/mirror-manifests.sh <tag，如 v0.5.9> [--dir <资产目录>] [--dry]" >&2; exit 2 ;;
+esac
+shift
+
+dir=""
+dry=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) dir="${2:?--dir 需要值}"; shift 2 ;;
+    --dry) dry=1; shift ;;
+    *) echo "未知参数：$1" >&2; exit 2 ;;
+  esac
+done
+
+user="${GITEE_USER:-null_593_5354}"
+
+if [ -z "$dir" ]; then
+  dir="$(mktemp -d)"
+  trap 'rm -rf "$dir"' EXIT
+  repo="${GITHUB_REPOSITORY:-$(git remote get-url origin 2>/dev/null | sed -E 's#^.*[:/]([^/]+/[^/]+)(\.git)?$#\1#')}"
+  echo "下载 ${tag} 的 release 资产（${repo}）…"
+  gh release download "$tag" --repo "$repo" --dir "$dir" --clobber
+fi
+[ -f "$dir/SHA256SUMS" ] || { echo "缺 $dir/SHA256SUMS：先下载 release 资产，或确认 tag 有产物" >&2; exit 1; }
+
+# 两版都渲染：`--mirror gitee` 只写 packaging-gitee/，不产出 packaging/（2026-12-10 实测踩过）。
+bash scripts/gen-packaging.sh "$tag" --dir "$dir" >/dev/null
+bash scripts/gen-packaging.sh "$tag" --dir "$dir" --mirror gitee >/dev/null
+
+# 换源不该动哈希：两版清单的 sha256 序列必须逐字相同。
+if ! diff -q <(grep -oE '[0-9a-f]{64}' "$dir/packaging/mnemo.rb") \
+             <(grep -oE '[0-9a-f]{64}' "$dir/packaging-gitee/mnemo.rb") >/dev/null; then
+  echo "✗ 两版清单的 sha256 不一致（换源换错了？）" >&2
+  diff <(grep -oE '[0-9a-f]{64}' "$dir/packaging/mnemo.rb") \
+       <(grep -oE '[0-9a-f]{64}' "$dir/packaging-gitee/mnemo.rb") >&2 || true
+  exit 1
+fi
+echo "✓ 哈希两版一致（$(grep -cE '[0-9a-f]{64}' "$dir/packaging-gitee/mnemo.rb") 个）"
+
+# publish <仓库> <目标路径> <源文件>
+publish() {
+  local repo="$1" dst="$2" src="$3" tmp url push_url
+  tmp="$(mktemp -d)"
+  # 失败也要清临时目录：.git/config 里存着明文令牌（2026-12-09 审查 low）。
+  trap 'rm -rf "$tmp"' RETURN
+  # 公开读、令牌写：dry 模式（没有令牌）也要能 clone 下来判断"是不是已经是这一版"。
+  url="https://gitee.com/${user}/${repo}.git"
+  push_url="$url"
+  if [ -n "${GITEE_TOKEN:-}" ]; then
+    push_url="https://${user}:${GITEE_TOKEN}@gitee.com/${user}/${repo}.git"
+    url="$push_url"
+  fi
+  git clone -q "$url" "$tmp/repo"
+  mkdir -p "$(dirname "$tmp/repo/$dst")"
+  cp "$src" "$tmp/repo/$dst"
+  # 用 git status 判，不用 `git diff --quiet`：目标文件在清单仓里尚不存在时（新建 tap/bucket
+  # 或换路径），diff 对未跟踪文件恒返回 0 → 打印"已是本次内容"且不提交，清单永远建不出来。
+  if [ -z "$(git -C "$tmp/repo" status --porcelain -- "$dst")" ]; then
+    echo "· ${repo}: 清单已是 ${tag}，跳过"
+    return 0
+  fi
+  if [ "$dry" = 1 ]; then
+    echo "[dry] ${repo}: 会更新 $dst（$(wc -l < "$src" | tr -d ' ') 行）"
+    return 0
+  fi
+  git -C "$tmp/repo" -c user.name="mnemo release bot" -c user.email="noreply@localhost" \
+    commit -q -m "清单: ${tag}（Gitee 版，由 gen-packaging.sh --mirror gitee 渲染）"
+  git -C "$tmp/repo" push -q "$push_url" HEAD
+  echo "· ${repo}: 已更新 $dst"
+}
+
+if [ "$dry" = 0 ] && [ -z "${GITEE_TOKEN:-}" ]; then
+  echo "缺 GITEE_TOKEN（Gitee → 设置 → 私人令牌，勾 projects）。dry 模式不需要令牌。" >&2
+  exit 1
+fi
+[ "$dry" = 1 ] && [ -z "${GITEE_TOKEN:-}" ] && echo "⚠ 没有 GITEE_TOKEN：dry 模式仍能把「该不该推」判出来"
+
+publish homebrew-mnemo Formula/mnemo.rb "$dir/packaging-gitee/mnemo.rb"
+publish scoop-mnemo bucket/mnemo.json "$dir/packaging-gitee/mnemo.json"
+
+cat <<'NOTE'
+
+GitHub 侧的两份清单不在本脚本里（要另一个仓库的写权限，CI 的 GITHUB_TOKEN 只覆盖本仓）：
+  cp <资产目录>/mnemo.rb   homebrew-mnemo/Formula/mnemo.rb
+  cp <资产目录>/mnemo.json scoop-mnemo/bucket/mnemo.json
+  git -C homebrew-mnemo commit -am "清单: <tag>" && git -C homebrew-mnemo push
+  git -C scoop-mnemo    commit -am "清单: <tag>" && git -C scoop-mnemo    push
+NOTE

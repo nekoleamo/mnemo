@@ -18,6 +18,11 @@ CI 跑同样这几条（ubuntu + macos）。`gofmt -l .` 有输出就是没格�
    钉住 `MNEMO_MAINT=0 / MNEMO_AUTODETECT=0 / MNEMO_REFRESH_DERIVED=0`，**别删那三行**（有守卫用例盯着）。
 2. **别并行跑多个 `go test ./...`**：每个包起自己的测试二进制，叠加就是几个核；要并行用 `-p 4`。
 
+## 发版
+
+维护者的发版清单在 [docs/发版检查.md](docs/发版检查.md)：发之前跑三条门禁 + 体积对账，发完核
+GitHub / Gitee 两侧的 release 与 tap/bucket，最后重钉地板。**发完版必须重钉**（见该文档第 3 节）。
+
 ## 改行为要带证据
 
 默认值大多是量出来的，不是拍的（方法论与**已验证无效的方向**见 [docs/方法-评测与调参.md](docs/方法-评测与调参.md)）。

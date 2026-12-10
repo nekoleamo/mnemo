@@ -96,7 +96,10 @@ def readme_arm64_size():
             text = f.read()
     except OSError:
         return None
-    m = re.search(r"(\d+\.\d+) MiB（darwin/arm64）", text) or re.search(r"(\d+\.\d+) MiB \(darwin/arm64\)", text)
+    # 写法放宽到 check-docs-consistency.py 认的那几种（2026-12-11 审查）：README 里可能是
+    # `17.8 MiB（darwin/arm64）`、`**17.8 MiB**（darwin/arm64）` 或 `17.8 MiB (darwin/arm64)`。
+    # 只认一种的话，README 换成加粗形态后这里取不到 → 期望值空 → 门禁要么假绿要么拿旧常量判红。
+    m = re.search(r"(\d+\.\d+)\s*MiB\**\s*[（(]\s*darwin/arm64[^）)]*[）)]", text)
     return m.group(1) if m else None
 
 
@@ -216,6 +219,13 @@ def main():
         add(f"区块 · {page}", not missing, "九块齐" if not missing else f"缺：{missing}")
 
     # 4. 统计条的数字（与基线页同串）
+    #
+    # 体积格从 README 现读；**读不到就不拿旧常量冒充**（2026-12-11 审查）：以前 size 为 None 时
+    # want[0] 仍是写死的 "17.7"，README 一换写法就报「期望 17.7 / 实际 17.8」，还随页面循环重复两遍。
+    size = readme_arm64_size()
+    if size is None:
+        add("数字条 · 体积期望值", False,
+            "README 里取不到「X.Y MiB（darwin/arm64）」—— 体积格无法核对（不拿旧常量冒充）")
     for page in pages:
         html = read(os.path.join(SITE, page))
         m = re.search(r'<ul class="stats">(.*?)</ul>', html, re.S)
@@ -223,12 +233,13 @@ def main():
             add(f"数字条 · {page}", False, "找不到 .stats")
             continue
         got = re.findall(r"<b>([^<]+)</b>", m.group(1))
-        want = list(STAT_NUMBERS)
-        size = readme_arm64_size()
-        if size:
-            want[0] = size
-        else:
-            add("数字条 · 体积期望值", False, "README 里取不到「X.Y MiB（darwin/arm64）」—— 无法判断站点体积格")
+        if size is None:
+            ok = got[1:] == STAT_NUMBERS[1:]
+            add(f"数字条 · {page}", ok,
+                f"{' / '.join(got)}（体积格未核：README 取不到）" if ok
+                else f"期望 后四格 {' / '.join(STAT_NUMBERS[1:])}，实际 {' / '.join(got[1:])}")
+            continue
+        want = [size] + STAT_NUMBERS[1:]
         ok = got == want
         add(f"数字条 · {page}", ok,
             f"{' / '.join(got)}" if ok else f"期望 {' / '.join(want)}（体积取自 README），实际 {' / '.join(got)}")

@@ -593,6 +593,32 @@ def check_golden_untracked(rep):
     else:
         rep.add("9. 评测集不入库", True, "bench/golden 下没有跟踪 exclude-sessions* / *.jsonl")
 
+
+def check_changelog_versions(rep):
+    """10. CHANGELOG 的详细版本段 ≤ 3（更早的折进「历史版本一览」）。
+
+    2026-12-11 审查：文件头写着「只留最近三版」，实际并列了四版（v0.5.9/0.5.8/0.5.7/0.5.6），
+    而且 v0.5.9 之后 5 个提交一度连「未发布」段都没有 —— 发布物缺口靠人眼发现。
+    这里只钉"段数"，内容归 author。
+    """
+    text = read("CHANGELOG.md")
+    if not text:
+        rep.add("10. CHANGELOG 版本段", False, "读不到 CHANGELOG.md")
+        return
+    vers = re.findall(r"^## (v\d+\.\d+\.\d+)", text, re.M)
+    has_unreleased = bool(re.search(r"^## 未发布", text, re.M))
+    if len(vers) > 3:
+        rep.add("10. CHANGELOG 版本段", False,
+                f"详细版本段有 {len(vers)} 个（{', '.join(vers)}），文件头的承诺是「只留最近三版」"
+                " → 把更早的那版折进「历史版本一览」")
+        return
+    if not has_unreleased:
+        rep.add("10. CHANGELOG 版本段", False,
+                "没有「## 未发布」段：下一个版本的用户可见变化无处登记（publish.sh 也会因缺 docs/releases/<tag>.md 拦）")
+        return
+    rep.add("10. CHANGELOG 版本段", True,
+            f"{len(vers)} 段（{'、'.join(vers)}）+ 未发布段")
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -639,6 +665,7 @@ def main():
     check_mirror_tag(rep, a.offline)
     check_channels(rep)
     check_golden_untracked(rep)
+    check_changelog_versions(rep)
 
     if rep.fail:
         print(f"\n结论：{rep.fail} 项不一致 —— 先改文档或先改代码，别让两套数并存")

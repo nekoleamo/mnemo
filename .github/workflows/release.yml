@@ -5,10 +5,23 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # 手工重跑（2026-12-11 审查 medium）：v0.5.9 实测出两处发版链缺陷后，只能"再打一个 tag"或
+  # 重跑整个 run —— 而 `gh run rerun --job` 在 run 未结束时直接拒绝，job 之间又没有先后。
+  # 现在可以只重跑这一条链：gh workflow run release.yml -f tag=v0.5.9
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要重跑的版本号（如 v0.5.9；必须已有对应的 tag 与 release）"
+        required: true
+        type: string
 
 permissions:
   contents: write # 建 release 需要
   actions: write  # 发完版后 `gh workflow run pages.yml` 需要（见最后一步）
+
+env:
+  # push 走 tag 名，workflow_dispatch 走输入 —— 两者在这里合流，下面的步骤只认 TAG。
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
@@ -16,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
           fetch-depth: 0 # package.sh 用 git describe 取版本
 
       - uses: actions/setup-go@v5
@@ -48,11 +62,11 @@ jobs:
       - name: 打产物
         run: |
           chmod +x scripts/package.sh
-          ./scripts/package.sh "${GITHUB_REF_NAME}"
+          ./scripts/package.sh "${TAG}"
 
       - name: 自检（产物里有二进制与校验和）
         run: |
-          ver="${GITHUB_REF_NAME}"
+          ver="${TAG}"
           ls -1sh "dist/${ver}"
           tar tzf "dist/${ver}/mnemo_${ver}_linux_amd64.tar.gz" | head -5
           unzip -l "dist/${ver}/mnemo_${ver}_windows_amd64.zip"
@@ -77,7 +91,7 @@ jobs:
           sh dist/${{ github.ref_name }}/install.sh --help
 
       - name: 分发清单（homebrew / scoop 模板渲染）
-        run: bash scripts/gen-packaging.sh "${GITHUB_REF_NAME}"
+        run: bash scripts/gen-packaging.sh "${TAG}"
 
       # 唯一的发布者（2026-12-09 审查 high）：本地 `publish.sh` 不再建 release ——
       # 两条路都会 package，而 ldflags.sh 把 builtAt 打进二进制，两边 sha256 必然不同，
@@ -91,7 +105,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          ver="${GITHUB_REF_NAME}"
+          ver="${TAG}"
           notes="docs/releases/${ver}.md"
           args=(--title "mnemo ${ver}")
           if [ -f "$notes" ]; then
@@ -150,6 +164,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: 令牌与前置
         env:
@@ -169,13 +185,13 @@ jobs:
           mkdir -p mirror-assets
           # 从 Release 取而不是本地重打：两边 builtAt 不同 → sha256 必然不同 →
           # brew/scoop 清单里的哈希就对不上托管的 tar.gz。
-          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir mirror-assets
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir mirror-assets
           ( cd mirror-assets && shasum -a 256 -c SHA256SUMS )
 
       - name: 上传附件 + 匿名回查
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-        run: bash scripts/mirror-gitee.sh upload "${GITHUB_REF_NAME}" mirror-assets
+        run: bash scripts/mirror-gitee.sh upload "${TAG}" mirror-assets
 
   # 代码与清单镜像：主仓 refs + 两个清单仓的**Gitee 版**清单。
   #
@@ -237,50 +253,12 @@ jobs:
           git push --force --prune "$remote" \
             "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
 
-      - name: 渲染 Gitee 版清单（哈希取自本次 release 的 SHA256SUMS）
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p mirror-assets
-          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir mirror-assets
-          # 两版都要渲染：`--mirror gitee` 只写 packaging-gitee/，不产出 packaging/（2026-12-10
-          # 实测：v0.5.9 那轮只渲染 Gitee 版，后面那条 diff 对不存在的 packaging/mnemo.rb 报
-          # "No such file or directory"，整步失败 → tap/bucket 没被提交）。
-          bash scripts/gen-packaging.sh "${GITHUB_REF_NAME}" --dir mirror-assets
-          bash scripts/gen-packaging.sh "${GITHUB_REF_NAME}" --dir mirror-assets --mirror gitee
-          # 换源不该动哈希：两版清单里的 sha256 必须逐字相同（脚本里已自检，这里再核一次）
-          diff <(grep -oE '[0-9a-f]{64}' mirror-assets/packaging/mnemo.rb) \
-               <(grep -oE '[0-9a-f]{64}' mirror-assets/packaging-gitee/mnemo.rb)
-
       - name: 提交清单到 Gitee 的 tap / bucket
         env:
           GITEE_USER: ${{ secrets.GITEE_USER }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-        run: |
-          set -eu
-          user="${GITEE_USER:-null_593_5354}"
-          ver="${GITHUB_REF_NAME}"
-          publish() { # <仓库> <目标路径> <源文件>
-            local repo="$1" dst="$2" src="$3" dir
-            dir="$(mktemp -d)"
-            # 失败也要清临时目录：.git/config 里存着明文令牌（2026-12-09 审查 low）。
-            # EXIT 管“set -e 直接退出”（RETURN 这时**不会**跑，实测），RETURN 管正常返回与
-            # 提前 return；两者共用同一个 handler，跑完就把两个 trap 一起拆掉。
-            trap 'rm -rf "$dir"; trap - EXIT RETURN' EXIT RETURN
-            git clone -q "https://${user}:${GITEE_TOKEN}@gitee.com/${user}/${repo}.git" "$dir/repo"
-            mkdir -p "$(dirname "$dir/repo/$dst")"
-            cp "$src" "$dir/repo/$dst"
-            # 用 git status 判，不用 `git diff --quiet`（2026-12-09 审查）：目标文件在清单仓里
-            # 尚不存在时（新建 tap/bucket 或换路径），diff 对未跟踪文件恒返回 0 → 打印
-            # "已是本次内容，跳过" 且不提交，镜像清单永远建不出来。
-            if [ -z "$(git -C "$dir/repo" status --porcelain -- "$dst")" ]; then
-              echo "· ${repo}: 清单已是本次内容，跳过"
-              return 0
-            fi
-            git -C "$dir/repo" add "$dst"
-            git -C "$dir/repo" commit -q -m "清单: ${ver}（Gitee 版，由 gen-packaging.sh --mirror gitee 渲染）"
-            git -C "$dir/repo" push -q "https://${user}:${GITEE_TOKEN}@gitee.com/${user}/${repo}.git" HEAD
-            echo "· ${repo}: 已更新 $dst"
-          }
-          publish homebrew-mnemo Formula/mnemo.rb mirror-assets/packaging-gitee/mnemo.rb
-          publish scoop-mnemo bucket/mnemo.json mirror-assets/packaging-gitee/mnemo.json
+        # 逻辑在 scripts/mirror-manifests.sh（2026-12-11 审查）：这一步以前是内联 bash，
+        # job 挂掉之后只能重跑整个 run 才能补清单。抽成脚本后可以：
+        #   GITEE_TOKEN=… scripts/mirror-manifests.sh ${TAG} --dir mirror-assets
+        run: bash scripts/mirror-manifests.sh "${TAG}" --dir mirror-assets
+
