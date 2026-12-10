@@ -12,14 +12,14 @@ SQLite 文件，之后只用**一个 MCP 工具**，就能把「我以前是不�
 | 红线 | 实测（口径见下） |
 |---|---|
 | 运行时**不调模型**（base 档） | 召回就是一次 SQLite 查询；pro 档才多一层 embedding（本机 0.6B 或任意 OpenAI 兼容端点） |
-| 二进制 **≤20 MiB**、堆 **≤96 MiB** | 17.7 MiB（darwin/arm64）· 19.1 MiB（darwin/amd64，距门禁 873 KiB）；堆由 `debug.SetMemoryLimit` 钉住 |
+| 二进制 **≤20 MiB**、堆 **≤96 MiB** | 17.8 MiB（darwin/arm64）· 19.2 MiB（darwin/amd64，距门禁 752 KiB）；堆由 `debug.SetMemoryLimit` 钉住 |
 | 召回 **p95 ≤130 ms** | base 101 / pro 118 ms（needles-950，n=688，@ 1 分钟负载 0.5/核） |
 
 ## 三个数字
 
 - **632 B** —— 整个 MCP `tools/list` 的 `result` 载荷（compact JSON）：八个 `mode` 加一个 `deep` 开关都在里面，
   不占 agent 的上下文预算。写回也只有一条路（`mode=remember`，落成 `pending` 笔记，人 `accept` 后才进召回）。
-- **17.7 / 19.1 MiB** —— darwin arm64 / amd64 的发布二进制（`-trimpath -ldflags="-s -w"`，纯 Go、无 cgo，直接依赖 6 个）。
+- **17.8 / 19.2 MiB** —— darwin arm64 / amd64 的发布二进制（`-trimpath -ldflags="-s -w"`，纯 Go、无 cgo，直接依赖 6 个）。
 - **101 / 118 ms** —— 召回 p95（base / pro），同一份快照、同一批 688 条 needle；p50 是 30 / 33 ms。
   延迟只跟「同负载下跑的」比：负载口径与每次读数见 [docs/实测与基线.md](docs/实测与基线.md)。
 

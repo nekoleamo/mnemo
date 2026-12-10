@@ -10,11 +10,11 @@ Website: [nekoleamo.github.io/mnemo](https://nekoleamo.github.io/mnemo/) (built 
 | Red line | Measured |
 |---|---|
 | **No model at runtime** (base tier) | recall is one SQLite query; only the pro tier adds one embedding call (local 0.6B or any OpenAI-compatible endpoint) |
-| Binary **≤20 MiB**, heap **≤96 MiB** | 17.7 MiB (darwin/arm64) · 19.1 MiB (darwin/amd64, 873 KiB headroom); heap pinned by `debug.SetMemoryLimit` |
+| Binary **≤20 MiB**, heap **≤96 MiB** | 17.8 MiB (darwin/arm64) · 19.2 MiB (darwin/amd64, 752 KiB headroom); heap pinned by `debug.SetMemoryLimit` |
 | Recall **p95 ≤130 ms** | base 101 / pro 118 ms (needles-950, n=688, at a 1-min load of 0.5/core) |
 
 Headline numbers: the whole `tools/list` **`result` payload** is **632 B** (compact JSON, eight `mode`s + one
-`deep` flag); binaries are **17.7 / 19.1 MiB** (pure Go, no cgo, 6 direct dependencies); recall p95 is
+`deep` flag); binaries are **17.8 / 19.2 MiB** (pure Go, no cgo, 6 direct dependencies); recall p95 is
 **101 / 118 ms**, p50 30 / 33 ms. Latency only compares at the same load — see [docs/实测与基线.md](docs/实测与基线.md).
 
 ## Install
