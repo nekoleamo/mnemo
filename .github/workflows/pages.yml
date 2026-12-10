@@ -23,7 +23,10 @@ on:
       - ".github/workflows/pages.yml"
   release:
     types: [published]   # 发版 = 版本号变了，页脚那个数字要跟着走
-  workflow_dispatch:
+    # ⚠ 这一路实际跑不起来：用 GITHUB_TOKEN 建的 release 不会再派发 workflow run（防递归）。
+    # 真正的触发在 release.yml 的最后一步（`gh workflow run pages.yml --ref main`）。
+    # 留着它是因为“人手工建 release”那个场景仍然成立。
+  workflow_dispatch:      # 手工重建（release.yml 的 dispatch 也走这一路）
 
 # 最小权限：只有 Pages 需要的三项。contents:read 是 checkout 的下限，
 # pages:write 建部署，id-token:write 让 deploy-pages 拿到 OIDC 令牌。

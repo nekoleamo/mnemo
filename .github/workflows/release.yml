@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write # 建 release 需要
+  actions: write  # 发完版后 `gh workflow run pages.yml` 需要（见最后一步）
 
 jobs:
   release:
@@ -126,6 +127,18 @@ jobs:
             gh release create "$ver" "${args[@]}" "${assets[@]}"
           fi
 
+      # 站点随发版重建（2026-12-10 实测：`release: published` 没触发 pages）——
+      # 用 GITHUB_TOKEN 建的 release，GitHub **不会**再为它派发新的 workflow run（防递归），
+      # 所以 pages.yml 上那条 `release: published` 是个假修：版本号会一直停在上一个 tag。
+      # 改成在这里显式 dispatch（需要 actions: write）。失败不让发布变量：站点没重建只影响
+      # 页脚那个版本号，下次 site/ 一改就会自己上来。
+      - name: 触发站点重建（release 事件不会自动引发新 run）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run pages.yml --ref main \
+            || echo "::warning::pages.yml dispatch 失败（不影响本次发布；GitHub Release 已就绪）"
+
   # Gitee 镜像（国内下载加速）。**GitHub 仍是唯一事实源**，这里只搬字节。
   #
   # 为什么不和 release 合成一个 job（2026-12-09）：镜像失败不该让 GitHub 发布失败 ——
@@ -214,6 +227,12 @@ jobs:
           # 不用 `git push --mirror`：它连 refs/remotes/origin/* 一起推，而 Gitee 拒绝 hidden ref
           # （`! [remote rejected] origin/main`），结局是"refs 都上去了但退出码 1"。
           # 显式 refspec + --prune：分支与 tag 全量对齐，远端多出来的分支跟着删。
+          #
+          # 先把远端的 heads 抓成本地同名 ref（2026-12-10 实测失败）：tag 触发的 checkout 是
+          # detached HEAD，本地**没有** refs/heads/main —— `+refs/heads/*` 匹配到零个 ref，
+          # 配上 `--prune` 就等于“删掉 Gitee 的 main”，Gitee 直接拒：“refusing to delete the
+          # current branch”。拉一次之后本地有 main，--prune 才只删真的多余分支。
+          git fetch --no-tags origin "+refs/heads/*:refs/heads/*"
           remote="https://${user}:${GITEE_TOKEN}@gitee.com/${user}/mnemo.git"
           git push --force --prune "$remote" \
             "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"

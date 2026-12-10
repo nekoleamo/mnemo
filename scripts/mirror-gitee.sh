@@ -148,9 +148,19 @@ release_id() { # tag 不存在则创建；--dry 时只打印
             -d "access_token=${TOKEN}" -d "tag_name=${tag}" -d "name=mnemo ${tag}" \
             -d "body=自动镜像自 GitHub Release ${tag}（GitHub 仍是唯一事实源，哈希两边通用）。" \
             -d "target_commitish=main" | jq -r '.id')"
-    say "已在 Gitee 创建 Release ${tag}（id=${id}）"
+    # 提示必须走 stderr（2026-12-10 实测）：函数是 `id="$(release_id)"` 被捕获的，
+    # say 走 stdout 就会把这句话拼进 id → 后续 URL 变成
+    # `…/releases/已在 Gitee 创建…/attach_files`，curl 报“Malformed input to a URL function”，
+    # 而前面几步都是 `|| true`，表现为"清理说成功、上传全失败"。
+    say "已在 Gitee 创建 Release ${tag}（id=${id}）" >&2
   fi
-  [ -n "${id}" ] && [ "${id}" != "null" ] || { echo "取不到 Release id（令牌权限不足？需 projects）" >&2; exit 1; }
+  # 只认纯数字：上面那条坑就是靠这行提前把“id 里掺了汉字”变成一句人话
+  case "${id}" in
+    '' | *[!0-9]*)
+      echo "取不到 Release id（需 projects 权限；拿到的是 ${id:-<空>}）" >&2
+      exit 1
+      ;;
+  esac
   printf '%s' "${id}"
 }
 

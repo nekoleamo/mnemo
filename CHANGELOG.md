@@ -9,7 +9,19 @@
 
 ## 未发布
 
-（暂无）
+发布链三处真缺陷（v0.5.8 发货时实测出来的，已在 main 上修好，v0.5.8 的镜像已手工补齐）：
+
+- **Gitee 附件镜像实际上传不上去**：新建 Release 时那句提示写进了 stdout，被
+  `id="$(release_id)"` 一并捕获 → 后续请求的 URL 里掺了整句中文，curl 报
+  `Malformed input to a URL function`；而前几步都是 `|| true`，于是日志看上去像
+  "清理旧版本成功、上传全失败"。现在提示走 stderr，id 只认纯数字。
+- **主仓 refs 镜像会删掉 Gitee 的 main**：tag 触发的 checkout 是 detached HEAD，本地没有
+  `refs/heads/main`，`--prune` 把远端 main 当成"本地已删"，Gitee 直接拒（`refusing to delete
+  the current branch`）。现在 push 前先把远端 heads 抓成本地同名 ref。
+- **`release: published` 触发不了 Pages**：用 `GITHUB_TOKEN` 建的 release 不会再派发新的
+  workflow run（防递归），站点版本号会一直停在上一个 tag —— v0.5.7 里那条"发版重建"其实是假修。
+  现在 release job 末尾显式 `gh workflow run pages.yml`（补 `actions: write`），
+  pages.yml 也补上 `workflow_dispatch`。
 
 ## v0.5.8 · 2026-12-09
 
