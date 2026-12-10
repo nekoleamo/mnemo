@@ -88,7 +88,9 @@ publish() {
   # 用 git status 判，不用 `git diff --quiet`：目标文件在清单仓里尚不存在时（新建 tap/bucket
   # 或换路径），diff 对未跟踪文件恒返回 0 → 打印"已是本次内容"且不提交，清单永远建不出来。
   if [ -z "$(git -C "$tmp/repo" status --porcelain -- "$dst")" ]; then
-    echo "· ${repo}: 清单已是 ${tag}，跳过"
+    # 跳过也要能核（2026-12-11 审查 low）：只比字节时，清单内容没变而 tag 变了，
+    # 读者看到的是一句「已是 ${tag}」—— 而远端那版的真实来历只能靠这条 subject。
+    echo "· ${repo}: 清单内容与 ${tag} 渲染结果一致，跳过（远端最后一条：$(git -C "$tmp/repo" log -1 --format='%h %s')）"
     return 0
   fi
   if [ "$dry" = 1 ]; then

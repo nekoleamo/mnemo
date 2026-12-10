@@ -260,6 +260,17 @@ jobs:
           git push --force --prune "$remote" \
             "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
 
+      # 资产必须在**本 job 内**下载：job 之间不共享工作区，mirror-gitee 那份 mirror-assets/
+      # 在另一个 runner 上（2026-12-11 审查 medium：抽脚本时把渲染步骤连下载一起搬走了，
+      # 于是脚本必然以「缺 mirror-assets/SHA256SUMS」退出 1，清单又只能手工补）。
+      - name: 取**本次** GitHub Release 的资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p mirror-assets
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --dir mirror-assets
+          ( cd mirror-assets && shasum -a 256 -c SHA256SUMS )
+
       - name: 提交清单到 Gitee 的 tap / bucket
         env:
           GITEE_USER: ${{ secrets.GITEE_USER }}
