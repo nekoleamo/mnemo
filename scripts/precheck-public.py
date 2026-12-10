@@ -123,7 +123,9 @@ SELF_SKIP = {"scripts/precheck-public.py"}
 
 REQUIRED_IGNORES = [
     "bench/golden/*.jsonl",
-    "bench/golden/exclude-sessions.txt",
+    # 2026-12-10：规则从精确名扩成通配 —— 精确名只护住 .txt，归档文件
+    # （exclude-sessions.archive.txt）与 .bak-* 一建就会被 git 跟踪。
+    "bench/golden/exclude-sessions*.txt*",
     "*.db",
     "/bin/",
     "/dist/",
