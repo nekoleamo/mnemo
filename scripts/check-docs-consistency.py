@@ -10,7 +10,8 @@
   1. 工具面字节       README/英文页里的 `tools/list` 数字 == 真跑一次 MCP 握手量出来的
   2. 命令数           文档里的"首屏 27 / 第二屏 12" == `mnemo --help` 数出来的
   3. schema / 依赖    "schema v23" == internal/store 的常量；"6 个依赖" == go.mod 直接依赖条数
-  4. 产物字节与余量   README 的 arm64/amd64 体积 == dist/ 里那份 tar.gz 的真实大小（无 dist → 跳过）
+  4. 产物字节与余量   README 的 arm64/amd64 体积 == dist/ 里那份 tar.gz 的真实大小
+                      （无 dist → 跳过；`--artifact-only` 下设「跳过」的情况一律判红）
   5. 延迟必须带负载   出现 p95/ms 的段落里必须有负载口径词，否则读数不可归因
   6. doc-30 == 库     基线页里那组 hit@1/3/8 与 MRR == bench_results 里最新一条 kind='doc'
   7. 镜像 tag 对齐    Gitee 最新 release tag == GitHub 最新 tag（--offline 跳过）
@@ -20,6 +21,10 @@
   python3 scripts/check-docs-consistency.py                 # 全跑（有网就查 Gitee）
   python3 scripts/check-docs-consistency.py --offline       # CI 用：不联网
   python3 scripts/check-docs-consistency.py --binary ./bin/mnemo --db ./mnemo.db
+
+发布前（pre-push，由 scripts/publish.sh 自动调用；release.yml 里是二次兜底）：
+  python3 scripts/check-docs-consistency.py --offline --artifact-only --dist-dir dist/<tag>
+  # 只跑第 4 项；strict —— 目录空 / 缺 darwin 包 / 没有 tar 都算红（跳过等于没把关）
 """
 import argparse
 import glob
