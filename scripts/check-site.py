@@ -81,7 +81,23 @@ BLOCKS = [
 
 # 数字条的五个格子（顺序固定）：二进制体积 / 常驻 / 依赖 / 工具面 / mode 数。
 # 判据是"格子里的数字"，不是"页面里出现过这个数"—— 后者在正文里早就出现过了，等于没测。
-STAT_NUMBERS = ["17.7", "0", "6", "632", "8"]
+#
+# 体积那一格**从 README 现读**（2026-12-11 审查）：写死 17.7 的后果是"发版后产物变 17.8，
+# 这条门禁仍按旧值判绿"，然后站点与 README 长期各说一套（v0.5.9 就是这样）。
+# 依赖数 / 工具面字节同理由 check-docs-consistency 那几项盯着，这里只跟体积这一个会随发版变的数。
+STAT_NUMBERS = ["17.7", "0", "6", "632", "8"]  # 第 0 格会被 readme_arm64_size() 覆盖
+
+
+def readme_arm64_size():
+    """README 里承诺的 darwin/arm64 产物体积（如 `17.8 MiB（darwin/arm64）`）。取不到返回 None。"""
+    path = os.path.join(ROOT, "README.md")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = re.search(r"(\d+\.\d+) MiB（darwin/arm64）", text) or re.search(r"(\d+\.\d+) MiB \(darwin/arm64\)", text)
+    return m.group(1) if m else None
 
 
 def token_value(css, name, dark=False):
@@ -207,9 +223,15 @@ def main():
             add(f"数字条 · {page}", False, "找不到 .stats")
             continue
         got = re.findall(r"<b>([^<]+)</b>", m.group(1))
-        ok = got == STAT_NUMBERS
+        want = list(STAT_NUMBERS)
+        size = readme_arm64_size()
+        if size:
+            want[0] = size
+        else:
+            add("数字条 · 体积期望值", False, "README 里取不到「X.Y MiB（darwin/arm64）」—— 无法判断站点体积格")
+        ok = got == want
         add(f"数字条 · {page}", ok,
-            f"{' / '.join(got)}" if ok else f"期望 {' / '.join(STAT_NUMBERS)}，实际 {' / '.join(got)}")
+            f"{' / '.join(got)}" if ok else f"期望 {' / '.join(want)}（体积取自 README），实际 {' / '.join(got)}")
 
     if a.json:
         print(json.dumps({"ok": not fails, "checks": report}, ensure_ascii=False, indent=2))

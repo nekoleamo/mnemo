@@ -32,5 +32,5 @@ env vars: [../环境变量.md](../环境变量.md) · backup / forget / redactio
 ## Numbers
 
 Every number in the English pages is the same string as in the Chinese page (**`result` payload 632 B**,
-binaries **17.7 / 19.1 MiB**, recall p95 **101 / 118 ms**). If they ever disagree, the baseline page wins —
+binaries **17.8 / 19.2 MiB**, recall p95 **101 / 118 ms**). If they ever disagree, the baseline page wins —
 [../实测与基线.md](../实测与基线.md).

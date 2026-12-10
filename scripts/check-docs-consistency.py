@@ -39,7 +39,7 @@ OK, INFO, BAD = "✅", "ℹ️", "❌"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 门面文件：这些是"用户第一眼看到的"，也是数字漂移最容易发生的地方。
-FACE = ["README.md", "README.en.md", "docs/en/commands.md"]
+FACE = ["README.md", "README.en.md", "docs/en/commands.md", "docs/en/README.md"]
 
 
 def face_files():
