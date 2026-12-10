@@ -243,6 +243,10 @@ jobs:
         run: |
           mkdir -p mirror-assets
           gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir mirror-assets
+          # 两版都要渲染：`--mirror gitee` 只写 packaging-gitee/，不产出 packaging/（2026-12-10
+          # 实测：v0.5.9 那轮只渲染 Gitee 版，后面那条 diff 对不存在的 packaging/mnemo.rb 报
+          # "No such file or directory"，整步失败 → tap/bucket 没被提交）。
+          bash scripts/gen-packaging.sh "${GITHUB_REF_NAME}" --dir mirror-assets
           bash scripts/gen-packaging.sh "${GITHUB_REF_NAME}" --dir mirror-assets --mirror gitee
           # 换源不该动哈希：两版清单里的 sha256 必须逐字相同（脚本里已自检，这里再核一次）
           diff <(grep -oE '[0-9a-f]{64}' mirror-assets/packaging/mnemo.rb) \
