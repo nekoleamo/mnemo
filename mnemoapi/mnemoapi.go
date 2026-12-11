@@ -89,3 +89,12 @@ func NowMS() int64 { return store.NowMS() }
 func Recall(ctx context.Context, r *Recaller, query string, opt Options) ([]Hit, Stats, error) {
 	return r.Recall(ctx, query, opt)
 }
+
+// SlimIndex 关掉 events_trgm(子串路)并只留 events_fts + events_cjk(幂等)。
+//
+// 内嵌方(gah)用它把索引裁到"中文 bigram + 英文词法"两套:实测全库里 events_trgm
+// 占 234 MiB / 19.2%,而 gah 的检索目标(找会话)由 cjk 覆盖。用户自己的库不走这条。
+func SlimIndex(db *DB) error { return db.SlimIndex() }
+
+// HasTrgm 报告 events_trgm 是否还在(契约测试用:内嵌库必须为 false)。
+func HasTrgm(db *DB) bool { return db.HasTrgm() }
