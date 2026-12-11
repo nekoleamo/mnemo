@@ -77,6 +77,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           for f in scripts/*.sh; do bash -n "$f"; done
+          # shellcheck（2026-12-11 审查）：`bash -n` 只验语法，看不出 `set -euo pipefail` 下
+          # `cmd | grep -q` 的 SIGPIPE 竞态（SC2337）与 `rm -rf "$x/$y"` 空展开（SC2115）——
+          # 前者会让一条"发布硬拦"静默失效，后者可能删掉整个目录。warning 级别即视为失败。
+          shellcheck -S warning scripts/*.sh
           sh -n scripts/install.sh            # POSIX sh：用户侧可能是 dash/busybox
           sh scripts/install.sh --help >/dev/null
           # PowerShell 只做语法解析（Linux runner 自带 pwsh）：Windows 侧的镜像档逻辑不该

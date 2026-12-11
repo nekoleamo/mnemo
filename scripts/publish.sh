@@ -91,15 +91,21 @@ git cat-file -e "${tag}^{commit}:${notes_src}" 2>/dev/null ||
 # 发布态标记必须清掉（2026-12-11 审查）：release.yml 是 `gh release create --notes-file`，
 # 这份文件会**原样**成为 GitHub release 正文 —— 标题里的「（未发布）」会被当成正式说明发出去；
 # CHANGELOG 的「## 未发布」同理是"还没转成版本号"的意思，发完版两个版本就并列了。
-# 与上面那条同级：都读 **tag 树**，只看工作树等于没拦（未提交的说明照样放行）。
-if git cat-file -p "${tag}^{commit}:${notes_src}" | grep -q '未发布'; then
-  echo "✗ ${notes_src} 里仍有「未发布」标记：它会原样成为 release 正文。先改成「# mnemo ${tag}」并提交、再打 tag" >&2
+#
+# 判据只有一处（`check-docs-consistency.py --release-ready`），不再在这里写第二份 grep：
+# 以前这里两处 grep 的宽严与第 10 项不一致（一处整文件匹配、一处锚行尾），松的会放行
+# `## 未发布（v0.5.11）`，紧的把正文里提到「未发布」四字也挡掉。
+#
+# 另外：**别写 `… | grep -q`**（2026-12-11 审查 medium / shellcheck SC2337）。脚本是
+# `set -euo pipefail`，grep -q 命中即退，写端被 SIGPIPE 打断时整条管道返回 141 → if 判 false →
+# 标记照常放行。文件小的时候看不出来，一长就会静默失效。
+#
+# 读工作树不读 tag 树：上面已经无条件要求「工作树干净 + tag 指向 HEAD」，两者等价；
+# 而且脚本只读、不改任何东西。
+python3 scripts/check-docs-consistency.py --release-ready "${tag}" || {
+  echo "✗ 发布态标记没清（见上）：说明标题里的「未发布」会原样成为 release 正文，CHANGELOG 的「## 未发布」要转成「## ${tag} · 日期」。改完提交、再打 tag" >&2
   exit 1
-fi
-if git cat-file -p "${tag}^{commit}:CHANGELOG.md" | grep -qE '^## 未发布[[:space:]]*$'; then
-  echo "✗ tag ${tag} 的 CHANGELOG.md 里还有「## 未发布」段：发版前要把它转成「## ${tag} · 日期」并提交、再打 tag" >&2
-  exit 1
-fi
+}
 
 remote_url="$(git remote get-url origin 2>/dev/null || true)"
 repo_slug=""

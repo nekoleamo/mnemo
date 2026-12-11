@@ -96,7 +96,7 @@ run_one() {
 		skipped=$((skipped + 1))
 		return 0
 	fi
-	local stamp detail sum tmp
+	local stamp detail sum
 	stamp="$(date +%Y%m%d-%H%M%S)"
 	detail="$OUT/$name-$MODE-$TIER-$stamp.csv"
 	sum="$(mktemp)"

@@ -76,7 +76,7 @@ for t in "${targets[@]}"; do
   if [ "$os" = "windows" ]; then
     ( cd "$out/$name" && zip -q "$outabs/$name.zip" "$bin" )
   fi
-  rm -rf "$out/$name"
+  rm -rf "${out:?}/${name:?}"   # ${var:?}：空值直接退出，别让 rm -rf 展开成 / 或当前目录（SC2115）
 done
 
 # 安装脚本也放到产物目录根：release 资产里有它，raw.githubusercontent 不通时还能从 release 拿

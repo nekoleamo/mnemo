@@ -206,7 +206,9 @@ prune_old_releases() {
   local rid old_tag n aid
   while IFS= read -r rid; do
     old_tag="$(api_json "$API/releases/$rid?access_token=${TOKEN}" | jq -r '.tag_name')"
-    printf '%s\n' "$keep_tags" | grep -qx -- "$old_tag" && continue
+    # 别用 `printf … | grep -q`（SC2337）：脚本是 set -euo pipefail，grep -q 命中即退，
+    # 写端被 SIGPIPE 打断时整条管道返回 141 → 条件判 false → "要保留的 tag"被当成要清掉。
+    grep -qx -- "$old_tag" <<< "$keep_tags" && continue
     n="$(api_json "$API/releases/$rid/attach_files?access_token=${TOKEN}" | jq -r 'length')"
     [ "${n:-0}" -gt 0 ] || continue
     while IFS= read -r aid; do

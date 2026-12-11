@@ -626,11 +626,50 @@ def check_changelog_versions(rep):
     rep.add("10. CHANGELOG 版本段", True,
             f"{len(vers)} 段（{'、'.join(vers)}）；当前没有「未发布」段（刚发完版或还没开新周期）", skip=True)
 
+
+# ---------------------------------------------------------------- 发布态标记
+
+def release_ready(tag):
+    """`--release-ready <tag>`：publish.sh 在 tag 前调的**唯一**发布态判据。
+
+    为什么单独一条命令（2026-12-11 审查 low）：同一件事以前有三份实现 —— publish.sh 里两条
+    grep（notes 整文件匹配、CHANGELOG 行尾锚定）、这里第 10 项的宽松 substring，宽严不一：
+    松的那份会放行（`## 未发布（v0.5.11）` 漏拦），紧的那份会假阳（正文里出现「未发布」四字
+    就挡）。现在只有这一处：
+      · 说明文件看**首个标题行**（release.yml 是 `gh release create --notes-file`，只有标题会
+        成为正文首行；正文里提到「未发布」字样是正常的）；
+      · CHANGELOG 看**段名**（`^## 未发布`，不锚行尾 —— `## 未发布（v0.5.11）` 也算，别留漏网）。
+    返回 0/1 给 publish.sh 直接用。
+    """
+    rep = Report()
+    rel = f"docs/releases/{tag}.md"
+    notes = read(rel)
+    if not notes:
+        print(f"{BAD} 发布态 · 说明文件  找不到 {rel}")
+        return 1
+    head = ""
+    for line in notes.splitlines():
+        if line.strip().startswith("#"):
+            head = line.strip()
+            break
+    rep.add("发布态 · 说明标题", "未发布" not in head,
+            f"{head or '（无标题）'}" if "未发布" not in head
+            else f"{rel} 的首个标题里还有「未发布」：{head} —— 它会原样成为 release 正文，先改成「# mnemo {tag}」")
+    ch = read("CHANGELOG.md") or ""
+    m = re.search(r"^##[ \t]+未发布", ch, re.M)
+    rep.add("发布态 · CHANGELOG", m is None,
+            "没有「## 未发布」段" if m is None
+            else f"仍有「## 未发布」段：发版前要把它转成「## {tag} · 日期」")
+    return 0 if rep.fail == 0 else 1
+
+
 # ---------------------------------------------------------------- main
 
 def main():
     ap = argparse.ArgumentParser(description="文档一致性检查（数字与代码/产物/库逐个对账）")
     ap.add_argument("--offline", action="store_true", help="不联网（CI 用）：跳过镜像 tag 比对")
+    ap.add_argument("--release-ready", metavar="TAG", default=None,
+                    help="只验发布态标记（publish.sh 在 tag 前调）：说明标题不含「未发布」、CHANGELOG 没有「## 未发布」段")
     ap.add_argument("--artifact-only", action="store_true",
                     help="只跑第 4 项（产物体积 ↔ README）—— 发布前 pre-push 用，此时没有二进制与活库；取不到被比较值即红")
     ap.add_argument("--dist-dir", default="",
@@ -652,6 +691,9 @@ def main():
     if binary and not os.path.isabs(binary) and os.sep not in binary:
         from shutil import which
         binary = which(binary) or binary
+
+    if a.release_ready:
+        return release_ready(a.release_ready)
 
     rep = Report()
     if a.artifact_only:

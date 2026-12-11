@@ -29,6 +29,14 @@
   checkout 也真的检出那个 tag —— 以前只能"再打一个 tag"或重跑整个 run（`gh run rerun --job` 在 run 未结束时被拒）。
 - **清单镜像抽成 `scripts/mirror-manifests.sh`**：Gitee tap/bucket 的渲染 + 哈希对账 + 提交以前是内联 bash，
   job 挂掉后补不了；现在 `GITEE_TOKEN=… scripts/mirror-manifests.sh v0.5.9 --dry` 就能判断"要不要补"。
+- **`publish.sh` 在 tag 前多两条硬拦**：发布说明标题里的「（未发布）」与 CHANGELOG 的「## 未发布」段
+  会原样进 release 正文 / 让两个版本并列 —— 现在打 tag 前直接拒绝（判据只有一处：
+  `check-docs-consistency.py --release-ready <tag>`）。**`mirror-repos` 自己下载 release 资产**
+  （job 之间不共享工作区，以前它必然以「缺 SHA256SUMS」退出 1）。
+- **CI 加 `shellcheck -S warning scripts/*.sh`**：`bash -n` 只验语法，看不出 `set -euo pipefail`
+  下 `cmd | grep -q` 的 SIGPIPE 竞态（SC2337，会让一条发布硬拦静默失效）与 `rm -rf "$x/$y"` 的
+  空展开（SC2115）。三个既有告警一并修掉（`mirror-gitee.sh` 的 tag 保留判断、`package.sh` 的清理、
+  `run-eval-ext.sh` 的死变量）。
 - **清单渲染先出 GitHub 版再出 Gitee 版**：`--mirror gitee` 只写 `packaging-gitee/`，v0.5.9 那轮后面那条
   `diff` 对不存在的 `packaging/mnemo.rb` 报错，整步失败 → tap/bucket 停在上一版（已手工补齐）。
 
