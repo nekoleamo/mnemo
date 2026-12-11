@@ -80,11 +80,34 @@ jobs:
       # ⚠ 这段说明必须留在**YAML 注释**里，不能搬进 run 块：actionlint 会把 run 里以
       # `# shellcheck` 开头的注释当成 shellcheck 指令解析，中文全角括号直接让它报
       # SC1072/SC1073（actionlint 早于本步骤运行，CI 会先红在静态检查上）。
+      #
+      # 版本钉住（2026-12-11 审查 low）：与上面的 actionlint@v1.7.12、下面的 staticcheck@2026.2.2
+      # 同一约定 —— runner 镜像自带哪个版本不由我们决定，镜像一升级就可能"没人改代码但 main 变红"。
+      # 装的是 GitHub release 的官方二进制（arm/x86 都覆盖），装完先打版本号再执行。
+      - name: 装钉住的 shellcheck
+        if: runner.os == 'Linux'
+        env:
+          SHELLCHECK_VERSION: v0.12.0
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64|amd64) sh_arch=x86_64 ;;
+            aarch64|arm64) sh_arch=aarch64 ;;
+            *) echo "::error::未知架构 $arch，无法装 shellcheck"; exit 1 ;;
+          esac
+          url="https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.${sh_arch}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/shellcheck"
+          curl -fsSL "$url" | tar -xz -C "$RUNNER_TEMP/shellcheck" --strip-components=1
+          echo "$RUNNER_TEMP/shellcheck" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/shellcheck/shellcheck" --version
+
       - name: 脚本语法
         if: runner.os == 'Linux'
         run: |
           for f in scripts/*.sh; do bash -n "$f"; done
-          # 静态检查（说明见步骤上方的 YAML 注释，别写进 run 块）
+          # 静态检查（判断说明见步骤上方的 YAML 注释，别把以 # shellcheck 开头的注释写进 run 块）
+          shellcheck --version
           shellcheck -S warning scripts/*.sh
           sh -n scripts/install.sh            # POSIX sh：用户侧可能是 dash/busybox
           sh scripts/install.sh --help >/dev/null

@@ -33,7 +33,9 @@
   会原样进 release 正文 / 让两个版本并列 —— 现在打 tag 前直接拒绝（判据只有一处：
   `check-docs-consistency.py --release-ready <tag>`）。**`mirror-repos` 自己下载 release 资产**
   （job 之间不共享工作区，以前它必然以「缺 SHA256SUMS」退出 1）。
-- **CI 加 `shellcheck -S warning scripts/*.sh`**：`bash -n` 只验语法，看不出 `set -euo pipefail`
+- **CI 加 `shellcheck -S warning scripts/*.sh`**（版本钉 `v0.12.0`，与 `actionlint@v1.7.12` /
+  `staticcheck@2026.2.2` 同一约定 —— 镜像自带的版本升级会在没人改代码时把 main 判红）：
+  `bash -n` 只验语法，看不出 `set -euo pipefail`
   下 `cmd | grep -q` 的 SIGPIPE 竞态（SC2337，会让一条发布硬拦静默失效）与 `rm -rf "$x/$y"` 的
   空展开（SC2115）。三个既有告警一并修掉（`mirror-gitee.sh` 的 tag 保留判断、`package.sh` 的清理、
   `run-eval-ext.sh` 的死变量）。
