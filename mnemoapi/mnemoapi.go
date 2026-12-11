@@ -1,0 +1,91 @@
+// Package mnemoapi 是 mnemo 引擎的**薄封装**(给宿主内嵌用,不是新一层抽象)。
+//
+// 为什么要有它:gah 要把记忆检索**内嵌**进自己的二进制(每条会话检索不再起外部进程、
+// 不再扫 jsonl),但 mnemo 的实现全在 internal/ —— 外部模块 import 不了。做法有两个:
+// ① 把 internal 全部改成 public(等于放弃边界);② 只开一个薄门面,把"宿主真正要用的
+// 那几条路径"转发出去。这里选 ②:门面只有 12 个包的**闭包**(store/retrieve/rank/vecmath/
+// vector/project/tier + docs/domain/entity/payload/redact),不抬 llm/deep/reflect/digest/
+// ranker/work/expose/capture/maint/titlefit/modelcfg/detect —— 那些带模型调用与后台维护,
+// 内嵌方用不上,抬进来只会把二进制撑大(实测过:整包闭包比这个子集多 ~2 MiB)。
+//
+// 纪律:
+//   - 门面里**不写业务逻辑**:只有类型别名与一次性转发。任何"顺手加个便利方法"都意味着
+//     两处实现,迟早在两个宿主之间漂移;
+//   - 类型全部是别名(=),不是新结构体:宿主拿到的 Hit/EventRow 就是引擎自己的类型,
+//     不需要在边界上转换一遍(转换层是 bug 的温床:字段漏拷不会报错)。
+package mnemoapi
+
+import (
+	"context"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/tier"
+
+	"github.com/nekoleamo/mnemo/internal/retrieve"
+
+	// 闭包里其余包:通过上面的 store/retrieve 的传递依赖已经链进来;这里显式引用是为了
+	// 让"哪 12 个包属于内嵌闭包"在代码里可见(而不是靠链接器的巧合)。
+	_ "github.com/nekoleamo/mnemo/internal/docs"
+	_ "github.com/nekoleamo/mnemo/internal/domain"
+	_ "github.com/nekoleamo/mnemo/internal/entity"
+	_ "github.com/nekoleamo/mnemo/internal/payload"
+	_ "github.com/nekoleamo/mnemo/internal/project"
+	_ "github.com/nekoleamo/mnemo/internal/rank"
+	_ "github.com/nekoleamo/mnemo/internal/redact"
+	_ "github.com/nekoleamo/mnemo/internal/vecmath"
+	_ "github.com/nekoleamo/mnemo/internal/vector"
+)
+
+// —— 类型别名(与引擎完全同型)——
+
+// DB 数据库句柄(只读或读写)。
+type DB = store.DB
+
+// EventRow 一条待写入的事件(会话内的一条消息/工具结果)。
+type EventRow = store.EventRow
+
+// SessionRow 一条会话的元信息。
+type SessionRow = store.SessionRow
+
+// Source 采集来源(内嵌方一般只用一条:自己的会话日志)。
+type Source = store.Source
+
+// Hit 一条召回结果。
+type Hit = retrieve.Hit
+
+// Stats 本次召回的统计(延迟/候选数/字节数)。
+type Stats = retrieve.Stats
+
+// Options 召回参数(默认 DefaultOptions:Limit=8、Snippet=480)。
+type Options = retrieve.Options
+
+// Recaller 召回器(持有读连接,可并发复用)。
+type Recaller = retrieve.Recaller
+
+// Tier 档位(base/pro/…):内嵌方恒用 base(零模型)。
+type Tier = tier.Tier
+
+// —— 一次性转发 ——
+
+// Open 打开(或新建)数据库(读写)。
+func Open(path string) (*DB, error) { return store.Open(path) }
+
+// OpenRead 只读打开(宿主的检索路径用它,免得写入侧被误触)。
+func OpenRead(path string) (*DB, error) { return store.OpenRead(path) }
+
+// NewRecaller 构造召回器。
+func NewRecaller(db *DB) *Recaller { return retrieve.New(db) }
+
+// DefaultOptions 默认召回参数。
+func DefaultOptions() Options { return retrieve.DefaultOptions() }
+
+// ParseTier 解析档位字符串。
+func ParseTier(s string) (Tier, error) { return tier.Parse(s) }
+
+// NowMS 当前毫秒时间戳(写入事件的 TS 用它,与引擎同源)。
+func NowMS() int64 { return store.NowMS() }
+
+// Recall 一次召回(转发,不改语义;ctx 取消会中断查询)。
+func Recall(ctx context.Context, r *Recaller, query string, opt Options) ([]Hit, Stats, error) {
+	return r.Recall(ctx, query, opt)
+}
