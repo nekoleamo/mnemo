@@ -73,13 +73,18 @@ jobs:
           "$(go env GOPATH)/bin/actionlint" -version
           "$(go env GOPATH)/bin/actionlint"
 
+      # shellcheck 本身（2026-12-11 审查）：`bash -n` 只验语法，看不出 `set -euo pipefail` 下
+      # `cmd | grep -q` 的 SIGPIPE 竞态（SC2337）与 `rm -rf "$x/$y"` 的空展开（SC2115）——
+      # 前者会让一条"发布硬拦"静默失效，后者可能删掉整个目录。warning 级别即视为失败。
+      #
+      # ⚠ 这段说明必须留在**YAML 注释**里，不能搬进 run 块：actionlint 会把 run 里以
+      # `# shellcheck` 开头的注释当成 shellcheck 指令解析，中文全角括号直接让它报
+      # SC1072/SC1073（actionlint 早于本步骤运行，CI 会先红在静态检查上）。
       - name: 脚本语法
         if: runner.os == 'Linux'
         run: |
           for f in scripts/*.sh; do bash -n "$f"; done
-          # shellcheck（2026-12-11 审查）：`bash -n` 只验语法，看不出 `set -euo pipefail` 下
-          # `cmd | grep -q` 的 SIGPIPE 竞态（SC2337）与 `rm -rf "$x/$y"` 空展开（SC2115）——
-          # 前者会让一条"发布硬拦"静默失效，后者可能删掉整个目录。warning 级别即视为失败。
+          # 静态检查（说明见步骤上方的 YAML 注释，别写进 run 块）
           shellcheck -S warning scripts/*.sh
           sh -n scripts/install.sh            # POSIX sh：用户侧可能是 dash/busybox
           sh scripts/install.sh --help >/dev/null
