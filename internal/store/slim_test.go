@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -102,6 +103,22 @@ func TestSlimIndexSurvivesSchemaRepair(t *testing.T) {
 	n, err := db2.InsertEvents([]EventRow{{SessionID: "s1", TS: NowMS(), Text: "沙箱校验为什么不生效"}})
 	if err != nil || n == 0 {
 		t.Fatalf("瘦身库重开后的写入必须照常: n=%d err=%v", n, err)
+	}
+}
+
+// TestHasTrgmTablePropagatesError 探不到与没表必须区分：吞错归为 false 会让回填静默
+// 跳过 events_trgm 的重灌，还把 meta.text_norm_version 推进到新值 —— 子串索引停在旧口径、
+// 永不重试也不报错（2026-12-12 审查）。
+func TestHasTrgmTablePropagatesError(t *testing.T) {
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "x.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ok, herr := hasTrgmTable(raw); herr == nil || ok {
+		t.Fatalf("关闭的连接应如实返回 error（吞成 false 会静默跳过回填）：ok=%v err=%v", ok, herr)
 	}
 }
 

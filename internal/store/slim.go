@@ -37,10 +37,15 @@ END;
 
 // SlimIndex 删掉 events_trgm 与它的触发器,只留 events_fts + events_cjk(幂等)。
 //
-// 调用方必须在**每次**打开这个库之后调(或在建库那一次调)。成功时会写一个 meta
+// 调用方必须在**每次**打开这个库之后调(或在建库那一次调),成功时会写一个 meta
 // 标记(index_slim=1):schema 版本跳变时的 repairSchemaRaw 见到它就不再补建 events_trgm
 // ——只看"对象否在"的语料修复会把一张永远不再被喂的空表补回来,HasTrgm 翻 true,
 // 体积收益变成错觉且不报错(2026-12-12 审查)。
+//
+// **顺序:Open → SlimIndex → 建检索句柄(retrieve.New / mnemoapi.NewRecaller)。**
+// 子串路要不要发,是 retrieve.New 探一次表存在性后缓存在 Recaller 上的;
+// 先建 Recaller 再瘦身,那个句柄整个生命周期都带着 trgmTable=true 发必败查询,
+// 且没有任何提示。已有句柄请重建一个再检索。
 //
 // 另外:DROP 表不会让文件变小,SQLite 只把页标记为可复用。要真把 234 MiB 吐回磁盘,
 // 宿主得自己跑一次 `VACUUM`(代价:整库重写+需要两倍盘)。
@@ -96,10 +101,13 @@ func (d *DB) HasTrgm() (bool, error) {
 }
 
 // hasTrgmTable 库里还有 events_trgm 吗（ensureSchema 阶段只有 *sql.DB，所以不走 HasTrgm）。
-func hasTrgmTable(db *sql.DB) bool {
+//
+// 错误必须如实返回：“查不了”≠“没表”—— 拒回 false 会让调用方静默跳过本该做的回填，
+// 还把版本印记推进到新值，下次也不再重试（2026-12-12 审查）。
+func hasTrgmTable(db *sql.DB) (bool, error) {
 	var n int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='events_trgm'`).Scan(&n); err != nil {
-		return false
+		return false, fmt.Errorf("查 events_trgm 是否存在: %w", err)
 	}
-	return n > 0
+	return n > 0, nil
 }

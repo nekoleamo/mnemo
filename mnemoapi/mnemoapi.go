@@ -96,8 +96,11 @@ func Recall(ctx context.Context, r *Recaller, query string, opt Options) ([]Hit,
 // 占 234 MiB / 19.2%,而 gah 的检索目标(找会话)由 cjk 覆盖。用户自己的库不走这条。
 //
 // 两件宿主需要知道的事:
-//   - 不用再设 MNEMO_LANE_TRGM=0：retrieve.New 探一次表，缺 events_trgm 时子串路自动关
-//     （以前会每次召回发 2~6 条必败查询，错在 alive>0 时被丢弃）；
+//   - **顺序: Open → SlimIndex → NewRecaller。** 子串路要不要发是 NewRecaller 探一次表后
+//     缓存在 Recaller 上的：先建 Recaller 再瘦身，那个句柄会整个生命周期带着"表在"的
+//     判定发必败查询（不报错）。已经建了就重建一个。
+//   - 不用再设 MNEMO_LANE_TRGM=0：缺 events_trgm 时子串路自动关
+//     （以前每次召回会发 2~6 条必败查询，错在 alive>0 时被丢弃）；
 //   - DROP 不会让文件变小，要真吐回磁盘得自己跑一次 VACUUM（整库重写 + 两倍盘）。
 func SlimIndex(db *DB) error { return db.SlimIndex() }
 

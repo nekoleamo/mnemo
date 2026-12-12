@@ -88,7 +88,13 @@ func finishTextNorm(db *sql.DB) error {
 	}
 	// events_trgm 是**已声明可选**的对象（SlimIndex 会删掉它，内嵌库就是这样）：瘦身库不能
 	// 因为这两条硬 SQL 打不开 —— 以前直接报 "清空 events_trgm: no such table"（2026-12-12 审查）。
-	if hasTrgmTable(db) {
+	// 探不到表与探失败必须分开：探失败就把错抛上去（否则会静默跳过回填，还把版本印记
+	// 推进到新值 → 子串索引停在旧归一化口径、永不重试且不报错）。
+	trgmOK, terr := hasTrgmTable(db)
+	if terr != nil {
+		return terr
+	}
+	if trgmOK {
 		if _, err := db.Exec(`INSERT INTO events_trgm(events_trgm) VALUES('delete-all')`); err != nil {
 			return fmt.Errorf("清空 events_trgm: %w", err)
 		}
