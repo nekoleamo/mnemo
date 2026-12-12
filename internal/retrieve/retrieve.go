@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -160,6 +159,9 @@ type Recaller struct {
 	tmplOnce sync.Once
 	tmplHas  bool
 
+	// 库里有没有 events_trgm（瘦身库没有）：New 时探一次，子串路据此自己关。
+	trgmTable bool
+
 	// 库里有没有标题伪文档（v9；老库未迁移/没建过就整条路不查）
 	titleOnce sync.Once
 	titleHas  bool
@@ -193,32 +195,24 @@ func New(db *store.DB) *Recaller {
 	// 先验权重：库里的校准产物（meta.weights_json）在这里读一次，
 	// 之后所有 envFloat 调用点都能看到它（环境变量仍可临时覆盖）。
 	LoadWeights(db)
-	probeTrgmTable(db)
-	return &Recaller{db: db}
+	return &Recaller{db: db, trgmTable: probeTrgmTable(db)}
 }
 
-// trgmTableState events_trgm 的存在性（0=未知 / 1=在 / 2=缺）。
+// probeTrgmTable 库里还有 events_trgm 吗。
 //
 // 为什么要探一次：SlimIndex 把 events_trgm 删了之后，子串路仍然会按 env+字数
 // 发 2~6 条必败查询（主路/OR 兜底/PRF），错误在 alive>0 时被丢弃，不报不提示。
-// 这里缓存一次，缺表时直接把 lane.ok 置 false（2026-12-12 审查）。
-var trgmTableState atomic.Int32
-
-func probeTrgmTable(db *store.DB) {
+// 结果挂在 Recaller 上而不是包级变量：同进程开 slim 库 + 普通库是正常用法，
+// 包级状态会被最后一次 New 覆写，普通库会静默失去子串路（2026-12-12 审查）。
+func probeTrgmTable(db *store.DB) bool {
 	if db == nil || db.R() == nil {
-		trgmTableState.Store(0)
-		return
+		return true // 探不了就保持旧行为（宁可多发查询，也不要静默关功能）
 	}
 	var n int
 	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='events_trgm'`).Scan(&n); err != nil {
-		trgmTableState.Store(0) // 探不了就不改判据（保持旧行为）
-		return
+		return true
 	}
-	if n > 0 {
-		trgmTableState.Store(1)
-	} else {
-		trgmTableState.Store(2)
-	}
+	return n > 0
 }
 
 // Recall 两段式召回，返回会话级结果。
@@ -259,7 +253,7 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 	// 先发请求、再跑词法路，总时间改由较慢的那条决定。
 	vecPre := r.startVectorPrefetch(ctx, query, opt)
 
-	lanes := buildLanes(norm, bigram, false, opt.ExcludeSince)
+	lanes := buildLanes(norm, bigram, false, opt.ExcludeSince, r.trgmTable)
 	results, errs := r.runLanes(ctx, lanes, opt.ExcludeSince)
 
 	// AND 全空时退回逐词 OR 再试一次（多词中文按整串短语必 0 命中；英文自然问句逐词 AND 也必 0）。
@@ -271,7 +265,7 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 	var orResults [][]int64
 	weakIDs := map[int64]bool{}
 	if lexicalRows(results) == 0 && orFallbackOK(norm) {
-		orLanes = buildLanes(norm, bigram, true, opt.ExcludeSince)
+		orLanes = buildLanes(norm, bigram, true, opt.ExcludeSince, r.trgmTable)
 		var orErrs []error
 		orResults, orErrs = r.runLanes(ctx, orLanes, opt.ExcludeSince)
 		// 英文分支补一层「会话级实词覆盖」闸门（AND-lite）：兜底候选的 bm25 名次只反映
@@ -324,7 +318,7 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 			var subResults [][]int64
 			var subLanes []lane
 			for _, sub := range subs {
-				ls := buildLanes(sub, store.Bigrams(sub), false, opt.ExcludeSince)
+				ls := buildLanes(sub, store.Bigrams(sub), false, opt.ExcludeSince, r.trgmTable)
 				if len(ls) == 0 {
 					continue
 				}
@@ -1215,7 +1209,7 @@ func mkTrgmCount(sqlText, arg string, ok bool, exact []string) lane {
 	return ln
 }
 
-func buildLanes(norm, bigram string, or bool, excludeSince int64) []lane {
+func buildLanes(norm, bigram string, or bool, excludeSince int64, hasTrgm bool) []lane {
 	if or {
 		terms := orTerms(norm)
 		var ftsParts, cjkParts, trgmParts []string
@@ -1238,7 +1232,7 @@ func buildLanes(norm, bigram string, or bool, excludeSince int64) []lane {
 			mkLane("fts", laneSQL("events_fts", false, excludeSince), orJoin(ftsParts, " OR "), len(ftsParts) > 0),
 			mkLane("cjk", laneSQL("events_cjk", false, excludeSince), orJoin(cjkParts, " OR "), len(cjkParts) > 0),
 			mkTrgm(trgmCandidateSQL(len(trgmExact), true), trgmMatch,
-				trgmOnFor(norm) && len(trgmExact) > 0, trgmExact),
+				trgmOnFor(norm, hasTrgm) && len(trgmExact) > 0, trgmExact),
 		}
 		// 会话聚合路按「该会话命中多少条」排序，天生对上这一轮的覆盖度判据；但它要 GROUP BY
 		// 整个命中集，在 80k 事件的真库上代价高（实测 p50 400ms），只有靠开关留着。
@@ -1246,7 +1240,7 @@ func buildLanes(norm, bigram string, or bool, excludeSince int64) []lane {
 			orLanes = append(orLanes,
 				mkLane("fts_cnt", countLaneSQL("events_fts", excludeSince), orJoin(ftsParts, " OR "), len(ftsParts) > 0),
 				mkTrgmCount(trgmCountSQL(len(trgmExact), true), trgmMatch,
-					trgmOnFor(norm) && len(trgmExact) > 0, trgmExact),
+					trgmOnFor(norm, hasTrgm) && len(trgmExact) > 0, trgmExact),
 			)
 		}
 		for i := range orLanes {
@@ -1268,7 +1262,7 @@ func buildLanes(norm, bigram string, or bool, excludeSince int64) []lane {
 	// 饥饿门（只在候选少时查子串路）没做：它省的是 p50 的 5~8 ms，而 trgm 的成本大头是
 	// 316 MB 存储（见 docs/bench-tuning.md §46）—— 门控一个字节都省不下来，还要把
 	// Recall 拆成两轮跑。要降成本只能改索引形态，别用门控糊。
-	trgmOn := envInt("MNEMO_LANE_TRGM", 1) == 1
+	trgmOn := envInt("MNEMO_LANE_TRGM", 1) == 1 && hasTrgm
 	trgmOK := func(s string) bool { return trgmOn && utf8.RuneCountInString(s) >= 3 }
 	// 子串路的查询形态（见 trgmAndQuery 的注释）：三元组 AND + instr 精确校验。
 	// 索引是 detail=column（不存位置 → 不能做短语查询），换来 96 MB 的空间。
@@ -1302,8 +1296,8 @@ func laneCountMode() int { return envInt("MNEMO_LANE_COUNT", 1) }
 
 // trgmOnFor 子串路开关（MNEMO_LANE_TRGM=0 只用于消融；短查询走不了 trigram）。
 // 库被瘦身（没有 events_trgm）时这路直接关掉：发出去也是必败查询。
-func trgmOnFor(norm string) bool {
-	if trgmTableState.Load() == 2 {
+func trgmOnFor(norm string, hasTrgm bool) bool {
+	if !hasTrgm {
 		return false
 	}
 	return envInt("MNEMO_LANE_TRGM", 1) == 1 && utf8.RuneCountInString(norm) >= 3

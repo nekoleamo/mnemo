@@ -86,12 +86,16 @@ func finishTextNorm(db *sql.DB) error {
 	if _, err := db.Exec(`INSERT INTO events_fts(events_fts) VALUES('rebuild')`); err != nil {
 		return fmt.Errorf("重建 events_fts: %w", err)
 	}
-	if _, err := db.Exec(`INSERT INTO events_trgm(events_trgm) VALUES('delete-all')`); err != nil {
-		return fmt.Errorf("清空 events_trgm: %w", err)
-	}
-	if _, err := db.Exec(`INSERT INTO events_trgm(rowid, text_norm)
-		SELECT id, text_norm FROM events WHERE length(text_norm) <= 500 OR kind = 'tool_result'`); err != nil {
-		return fmt.Errorf("重灌 events_trgm: %w", err)
+	// events_trgm 是**已声明可选**的对象（SlimIndex 会删掉它，内嵌库就是这样）：瘦身库不能
+	// 因为这两条硬 SQL 打不开 —— 以前直接报 "清空 events_trgm: no such table"（2026-12-12 审查）。
+	if hasTrgmTable(db) {
+		if _, err := db.Exec(`INSERT INTO events_trgm(events_trgm) VALUES('delete-all')`); err != nil {
+			return fmt.Errorf("清空 events_trgm: %w", err)
+		}
+		if _, err := db.Exec(`INSERT INTO events_trgm(rowid, text_norm)
+			SELECT id, text_norm FROM events WHERE length(text_norm) <= 500 OR kind = 'tool_result'`); err != nil {
+			return fmt.Errorf("重灌 events_trgm: %w", err)
+		}
 	}
 
 	// 3) 补建缺失对象（v6 脚本把触发器丢了，DDL 从 schema.sql 的内存副本取）

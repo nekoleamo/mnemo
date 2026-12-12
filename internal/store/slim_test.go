@@ -92,9 +92,43 @@ func TestSlimIndexSurvivesSchemaRepair(t *testing.T) {
 	if has, err := db2.HasTrgm(); err != nil || has {
 		t.Fatalf("版本跳变后 events_trgm 被补回来了（index_slim 标记没生效）: has=%v err=%v", has, err)
 	}
-	// 写入仍要能走（触发器还是瘦身版）
-	if _, err := db2.InsertEvents([]EventRow{{SessionID: "none", TS: NowMS(), Text: "x"}}); err == nil {
-		t.Log("插入没有会话边不算错")
+	// 写入仍要能走（触发器还是瘦身版）：建好外键再插，错误必须真实转红。
+	if err := db2.UpsertSource(Source{ID: "t", Kind: "harness", Root: t.TempDir()}); err != nil {
+		t.Fatalf("UpsertSource: %v", err)
+	}
+	if err := db2.UpsertSession(SessionRow{ID: "s1", SourceID: "t", StartedAt: NowMS()}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+	n, err := db2.InsertEvents([]EventRow{{SessionID: "s1", TS: NowMS(), Text: "沙箱校验为什么不生效"}})
+	if err != nil || n == 0 {
+		t.Fatalf("瘦身库重开后的写入必须照常: n=%d err=%v", n, err)
+	}
+}
+
+// TestSlimIndexTextNormBackfill 瘦身库重开时 finishTextNorm 会跑（meta 里没版本印记），
+// 它以前对 events_trgm 发两条硬 SQL：瘦身库直接以 "清空 events_trgm: no such table" 打不开。
+func TestSlimIndexTextNormBackfill(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "slim.db")
+	db, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SlimIndex(); err != nil {
+		t.Fatalf("SlimIndex: %v", err)
+	}
+	// 抹掉回填印记 → 下次 Open 必走 finishTextNorm
+	if _, err := db.W().Exec(`DELETE FROM meta WHERE key = 'text_norm_version'`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	db2, err := Open(p)
+	if err != nil {
+		t.Fatalf("瘦身库重开（跑 text_norm 回填）不该失败: %v", err)
+	}
+	defer db2.Close()
+	if has, err := db2.HasTrgm(); err != nil || has {
+		t.Fatalf("回填不该把 events_trgm 弄回来: has=%v err=%v", has, err)
 	}
 }
 

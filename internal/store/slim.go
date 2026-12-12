@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 )
 
@@ -47,18 +48,30 @@ func (d *DB) SlimIndex() error {
 	if d.ro || d.w == nil {
 		return fmt.Errorf("SlimIndex: 需要读写连接")
 	}
-	if _, err := d.w.Exec(slimDrops); err != nil {
+	// 三步 DDL + 标记放同一个事务：中途失败时库不能停在“删了表但没有标记”的形状 ——
+	// 那正是要防的状态（版本跳变时 repair 会补一张永不进料的黑洞表）。
+	tx, err := d.w.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(slimDrops); err != nil {
 		return fmt.Errorf("SlimIndex 删 trgm 对象: %w", err)
 	}
-	if _, err := d.w.Exec(slimTriggers); err != nil {
+	if _, err := tx.Exec(slimTriggers); err != nil {
 		return fmt.Errorf("SlimIndex 重建触发器: %w", err)
 	}
+	if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES(?1, '1')
+		ON CONFLICT(key) DO UPDATE SET value = '1'`, slimMarkerKey); err != nil {
+		return fmt.Errorf("SlimIndex 写标记: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("SlimIndex 提交: %w", err)
+	}
 	// 让 FTS5 表结构自检一次:漏了触发器在这里就会炸,而不是等第一次写入才炸。
+	// 放在提交之后：integrity-check 会扫全表，没必要抱着写事务跑。
 	if _, err := d.w.Exec("INSERT INTO events_fts(events_fts) VALUES('integrity-check')"); err != nil {
 		return fmt.Errorf("SlimIndex 后 integrity-check: %w", err)
-	}
-	if err := d.MetaSet(slimMarkerKey, "1"); err != nil {
-		return fmt.Errorf("SlimIndex 写标记: %w", err)
 	}
 	return nil
 }
@@ -80,4 +93,13 @@ func (d *DB) HasTrgm() (bool, error) {
 		return false, fmt.Errorf("HasTrgm: %w", err)
 	}
 	return n > 0, nil
+}
+
+// hasTrgmTable 库里还有 events_trgm 吗（ensureSchema 阶段只有 *sql.DB，所以不走 HasTrgm）。
+func hasTrgmTable(db *sql.DB) bool {
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='events_trgm'`).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
 }
