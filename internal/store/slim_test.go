@@ -106,6 +106,44 @@ func TestSlimIndexSurvivesSchemaRepair(t *testing.T) {
 	}
 }
 
+// TestSlimIndexSkipsWhenAlreadySlim 已瘦身时再调必须短路：那三步 DDL 之后还要跑
+// events_fts 的 integrity-check（external-content 表要扫全 events 比对索引），
+// 宿主按旧契约在每次 Open 里调就等于每次启动付一次全表扫描（2026-12-12 审查）。
+// 观察点用 PRAGMA schema_version：DDL（哪怕内容一样）会 bump 它，短路则不动。
+func TestSlimIndexSkipsWhenAlreadySlim(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "slim.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SlimIndex(); err != nil {
+		t.Fatal(err)
+	}
+	var before, after int
+	if err := db.R().QueryRow(`PRAGMA schema_version`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SlimIndex(); err != nil {
+		t.Fatalf("第二次 SlimIndex: %v", err)
+	}
+	if err := db.R().QueryRow(`PRAGMA schema_version`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("已瘦身的库再调不应跑 DDL（schema_version %d → %d）：说明又扫了一遍全表", before, after)
+	}
+	// 表被别的工具重建回来时仍要真干活：标记在，但表在 → 不允许短路。
+	if _, err := db.W().Exec(`CREATE TABLE events_trgm(x)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SlimIndex(); err != nil {
+		t.Fatalf("表被重建后应能重新瘦身: %v", err)
+	}
+	if has, err := db.HasTrgm(); err != nil || has {
+		t.Fatalf("重建的表应被重新删掉: has=%v err=%v", has, err)
+	}
+}
+
 // TestHasTrgmTablePropagatesError 探不到与没表必须区分：吞错归为 false 会让回填静默
 // 跳过 events_trgm 的重灌，还把 meta.text_norm_version 推进到新值 —— 子串索引停在旧口径、
 // 永不重试也不报错（2026-12-12 审查）。

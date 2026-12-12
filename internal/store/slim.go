@@ -37,10 +37,14 @@ END;
 
 // SlimIndex 删掉 events_trgm 与它的触发器,只留 events_fts + events_cjk(幂等)。
 //
-// 调用方必须在**每次**打开这个库之后调(或在建库那一次调),成功时会写一个 meta
-// 标记(index_slim=1):schema 版本跳变时的 repairSchemaRaw 见到它就不再补建 events_trgm
-// ——只看"对象否在"的语料修复会把一张永远不再被喂的空表补回来,HasTrgm 翻 true,
-// 体积收益变成错觉且不报错(2026-12-12 审查)。
+// **建库那一次调即可**,不必每次 Open 都调:成功后写了 meta 标记(index_slim=1),
+// 函数开头见到它就短路返回 —— 那三步 DDL 之外还要跑 events_fts 的 integrity-check,
+// 而 external-content 表的自检要扫全 events 比对索引。按旧契约每次启动都调 = 每次
+// 进程启动付一次全表扫描(2026-12-12 审查)。只在怀疑被别的工具重建过时才重跑。
+//
+// 标记的另一个作用: schema 版本跳变时 repairSchemaRaw 见到 index_slim 就不再补建
+// events_trgm —— 只看"对象在不在"的补缺会把一张永远不再被喂的空表修回来,
+// HasTrgm 翻 true,体积收益变成错觉且不报错。
 //
 // **顺序:Open → SlimIndex → 建检索句柄(retrieve.New / mnemoapi.NewRecaller)。**
 // 子串路要不要发,是 retrieve.New 探一次表存在性后缓存在 Recaller 上的;
@@ -52,6 +56,12 @@ END;
 func (d *DB) SlimIndex() error {
 	if d.ro || d.w == nil {
 		return fmt.Errorf("SlimIndex: 需要读写连接")
+	}
+	// 已瘦身就什么都不做（见上面的注释：这是 Open 路径上的常见调用）。
+	if mark, merr := d.MetaGet(slimMarkerKey); merr == nil && mark == "1" {
+		if has, herr := hasTrgmTable(d.w); herr == nil && !has {
+			return nil
+		}
 	}
 	// 三步 DDL + 标记放同一个事务：中途失败时库不能停在“删了表但没有标记”的形状 ——
 	// 那正是要防的状态（版本跳变时 repair 会补一张永不进料的黑洞表）。
