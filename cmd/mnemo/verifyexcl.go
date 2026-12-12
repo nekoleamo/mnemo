@@ -133,7 +133,7 @@ func appendExcludeFile(path string, ids []string) ([]string, error) {
 	old, _ := os.ReadFile(path)
 	if len(old) > 0 {
 		// 备份带时分：滚动覆写的单个 .bak 会在一天内补两次时把上一次的证据冲掉。
-		if err := os.WriteFile(path+".bak-"+time.Now().Format("20060102-1504"), old, 0o644); err != nil {
+		if _, err := writeBackup(path, old); err != nil {
 			return nil, err
 		}
 	}
@@ -307,7 +307,7 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(abs+".bak-"+time.Now().Format("20060102-1504"), raw, 0o644); err != nil {
+	if _, err := writeBackup(abs, raw); err != nil {
 		return err
 	}
 	// 先写归档、再动现役表：反过来的话，归档写失败时那些条目在本表里已没了，
@@ -333,6 +333,31 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 	fmt.Fprintf(out, "已搬走 %d 条 → %s（现役 %d 条；现役表备份 %s.bak-%s）\n",
 		len(missing), filepath.Base(arch), len(ids)-len(missing), filepath.Base(abs), time.Now().Format("20060102-1504"))
 	return nil
+}
+
+// writeBackup 写带时分的备份（.bak-YYYYmmdd-HHMM）并返回实际文件名。
+//
+// 为什么不用 os.WriteFile 直接写：备份名只到分钟，同一分钟内连跑两次（补排除表 + 归档，
+// 或连着两次 --apply）会静默覆掉上一份，而那已是唯一的历史证据（表不入库）。
+// O_EXCL 先占名再写：重名就加 -2 / -3，绝不覆写。
+func writeBackup(path string, data []byte) (string, error) {
+	base := path + ".bak-" + time.Now().Format("20060102-1504")
+	name := base
+	for i := 2; i < 100; i++ {
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			if _, werr := f.Write(data); werr != nil {
+				f.Close()
+				return "", werr
+			}
+			return name, f.Close()
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+		name = base + "-" + strconv.Itoa(i)
+	}
+	return "", fmt.Errorf("备份名冲突太多（%s-*）：先清一下旧备份", base)
 }
 
 // appendArchive 往归档表里追条目：按归档年份分节，节头幂等。

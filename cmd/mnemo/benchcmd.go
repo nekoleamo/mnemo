@@ -348,7 +348,7 @@ func benchVerifyCmd() *cobra.Command {
 						if err != nil {
 							return fmt.Errorf("写排除表 %s: %w", excludeFile, err)
 						}
-						fmt.Fprintf(out, "已追加 %d 个到 %s（备份 %s.bak），重跑 `mnemo bench verify --set %s` 复核\n",
+						fmt.Fprintf(out, "已追加 %d 个到 %s（备份 %s.bak-<日期-时分>），重跑 `mnemo bench verify --set %s` 复核\n",
 							len(added), excludeFile, excludeFile, setPath)
 						return nil
 					}

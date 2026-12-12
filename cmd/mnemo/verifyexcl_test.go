@@ -225,6 +225,28 @@ func TestGoldenFilesGitignored(t *testing.T) {
 	}
 }
 
+// TestWriteBackupNoOverwrite 同一分钟内两次备份不得互相覆盖（表不入库，备份就是唯一证据）。
+func TestWriteBackupNoOverwrite(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "exclude-sessions.txt")
+	a, err := writeBackup(p, []byte("first\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := writeBackup(p, []byte("second\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == b {
+		t.Fatalf("两次备份写了同一个名字（%s）：后一份会履掉前一份", a)
+	}
+	if got, _ := os.ReadFile(a); string(got) != "first\n" {
+		t.Fatalf("第一份备份被覆掉了：%q", got)
+	}
+	if got, _ := os.ReadFile(b); string(got) != "second\n" {
+		t.Fatalf("第二份备份内容不对：%q", got)
+	}
+}
+
 func repoRoot(t *testing.T) string {
 	t.Helper()
 	dir, err := os.Getwd()

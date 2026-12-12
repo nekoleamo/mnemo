@@ -170,6 +170,11 @@ func TestBenchAutoDryWarnsMissingExclude(t *testing.T) {
 	if !strings.Contains(out, "exclude") || !strings.Contains(out, "⚠") {
 		t.Fatalf("排除表读不到时必须打 ⚠：\n%s", out)
 	}
+	// 路径必须**已绝对化**：只断言 ⚠ 字样的话，删掉绝对化逻辑（换 cwd 就静默失效）仍能绿。
+	want := filepath.Join(dir, "exclude-sessions.txt")
+	if !strings.Contains(out, want) {
+		t.Fatalf("排除表应解析成绝对路径 %s（否则子 eval 换个 cwd 就静默失效）：\n%s", want, out)
+	}
 }
 
 // TestBenchEvalWarnsMissingExclude a1：eval 显式给了读不到的排除表 → ⚠ 且不失败；

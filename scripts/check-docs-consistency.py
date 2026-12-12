@@ -16,6 +16,8 @@
   6. doc-30 == 库     基线页里那组 hit@1/3/8 与 MRR == bench_results 里最新一条 kind='doc'
   7. 镜像 tag 对齐    Gitee 最新 release tag == GitHub 最新 tag（--offline 跳过）
   8. 四渠道命令串一致 curl / iwr / brew / scoop 四条命令在 README、教程、packaging、site 里逐字一致
+  9. 评测集不入库    bench/golden 下没有**被 git 跟踪**的 exclude-sessions* / *.jsonl（那些带着真实会话 id）
+ 10. CHANGELOG 版本段 CHANGELOG 里详细版本段 ≤ 3（更早的折进「历史版本一览」）
 
 用法：
   python3 scripts/check-docs-consistency.py                 # 全跑（有网就查 Gitee）
