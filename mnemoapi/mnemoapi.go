@@ -98,3 +98,15 @@ func SlimIndex(db *DB) error { return db.SlimIndex() }
 
 // HasTrgm 报告 events_trgm 是否还在(契约测试用:内嵌库必须为 false)。
 func HasTrgm(db *DB) bool { return db.HasTrgm() }
+
+// Bigrams 中文 bigram 预切(与引擎写入 notes/pages 时**同一份实现**)。
+//
+// 为什么必须走这里而不是宿主自己写一份:它是 notes_cjk/pages 的 external content 列,
+// 宿主自己切的形状与引擎不一致时,那条记录**永远搜不到**,而且不报错 —— 是那种
+// "功能看着在、就是查不出来"的静默失效。
+func Bigrams(s string) string { return store.Bigrams(s) }
+
+// NoteBigram 笔记的 bigram 列(引擎 AddNote 用的就是它:Normalize 之后再切 bigram)。
+//
+// 宿主写 notes 时必须用它,而不是裸 Bigrams:少了 Normalize 那一步,形状就对不上。
+func NoteBigram(s string) string { return store.NoteBigram(s) }
