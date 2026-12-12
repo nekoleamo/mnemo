@@ -24,6 +24,7 @@ func benchAutoCmd() *cobra.Command {
 	var dbPath, filesCSV, setPath string
 	var quiet bool
 	var exclFile, excludeSince string
+	var promoteLive bool
 	var tiersCSV, allDir string
 	var allSets, dry bool
 	c := &cobra.Command{
@@ -181,6 +182,14 @@ func benchAutoCmd() *cobra.Command {
 			}
 
 			// 3) 搬回活库：promote 保留原 created_at 与原始 provenance（不在活库上重写历史）
+			//    实验口径（--exclude-since）例外：那是「冻结语料」对照，成绩写回活库会顶掉地板行
+			//    （SaveBenchResults 先删同组再插，且与地板同 set/tier/mode，事后无法分辨哪行是实验值）。
+			if excludeSince != "" && !promoteLive {
+				fmt.Fprintf(out, "⚠ 冻结口径（--exclude-since %s）是对照实验：成绩留在快照里，**不搬回活库**（搬回去会顶掉地板行）\n", excludeSince)
+				fmt.Fprintf(out, "  快照：%s（要用这组数，加 --promote 再跑；或直接用该快照库看）\n", snap)
+				pruneBenchSnapshots(dir, 2, snap, dbPath)
+				return nil
+			}
 			live, err := store.Open(dbPath)
 			if err != nil {
 				return err
@@ -204,6 +213,7 @@ func benchAutoCmd() *cobra.Command {
 	f.StringVar(&tiersCSV, "tiers", "", "逗号分隔的档位（base,pro）：钉地板必须两档一起；不给则跟当前口径")
 	f.StringVar(&exclFile, "exclude-file", "", "排除表（默认 <清单目录>/exclude-sessions.txt，解析成绝对路径）")
 	f.StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（冻结口径对照；不落库、不进唯一出处表）")
+	f.BoolVar(&promoteLive, "promote", false, "即使用了 --exclude-since 也把成绩搬回活库（会顶掉地板行）")
 	f.BoolVar(&dry, "dry", false, "只打印会跑什么（集/档位/快照目录），不冻结不评测")
 	f.BoolVar(&quiet, "quiet", false, "只保留每集合计行 + ⚠/跳过/口径类警告，其余明细丢掉（非 quiet 原样输出）")
 	return c

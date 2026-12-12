@@ -104,9 +104,10 @@ func seedContam(t *testing.T, dbPath string) (setDir string, qs []string) {
 		}
 		_ = q
 	}
-	// 地板行：created_at 早于上面两个会话 → 窗口 = 这两个会话
-	if _, err := db.W().Exec(`INSERT INTO bench_results(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, sessions_at, created_at, mnemo_version, build_commit)
-		VALUES ('x.jsonl','合计',1,1,1,1,1,0,1,1,'base',1,1000,'v0.0.1','deadbeef')`); err != nil {
+	// 地板行：created_at 早于上面两个会话 → 窗口 = 这两个会话。
+	// db_snapshot 必须指向**快照**（≠ 活库）：只有 promote 搬进来的行是这个形状。
+	if _, err := db.W().Exec(`INSERT INTO bench_results(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, sessions_at, created_at, mnemo_version, build_commit, db_snapshot)
+		VALUES ('x.jsonl','合计',1,1,1,1,1,0,1,1,'base',1,1000,'v0.0.1','deadbeef','/tmp/mnemo-snap-seed.db')`); err != nil {
 		t.Fatal(err)
 	}
 	// 在册集：两套，题面就是上面那两句（≥8 字）
@@ -163,6 +164,25 @@ func TestExcludeContaminationCheck(t *testing.T) {
 		t.Fatalf("排除后不该再报：%v", warns)
 	}
 	os.Remove(path)
+
+	// 2b) 例行 --save（活库上的行：db_snapshot = 活库自己）不得把窗口推到当下。
+	// 以前窗口取全表 MAX(created_at)，于是 `bench sweep --save && mnemo doctor` 这条
+	// 官方建议的命令自己让体检空转（2026-12-12 审查）。
+	if w, werr := store.Open(dbPath); werr != nil {
+		t.Fatal(werr)
+	} else {
+		if _, err := w.W().Exec(`INSERT INTO bench_results(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, sessions_at, created_at, mnemo_version, build_commit, db_snapshot)
+			VALUES ('x.jsonl','合计',1,1,1,1,1,0,1,1,'base',1,?1,'v0.0.2','deadbeef',?2)`, store.NowMS(), dbPath); err != nil {
+			w.Close()
+			t.Fatal(err)
+		}
+		w.Close()
+	}
+	warns, oks = nil, nil
+	excludeContaminationCheck(warn, ok, db, setDir, nil)
+	if len(warns) != 1 || !strings.Contains(warns[0], "含 ≥2 条在册题面") {
+		t.Fatalf("活库上的 --save 不应动窗口（仍应报污染）：warns=%v oks=%v", warns, oks)
+	}
 
 	// 3) 库里没有带版本印记的地板行 → 显式报「无参照」，不是静默绿
 	if w, werr := store.Open(dbPath); werr != nil {

@@ -147,7 +147,7 @@ func TestLabelIssueCount(t *testing.T) {
 	if err := os.WriteFile(setPath, []byte(buf.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bad, total := labelIssueCount(db, setPath)
+	bad, total := labelIssueCount(db, setPath, "")
 	if total == 0 {
 		t.Fatalf("应能读出这套集（格式参考 needles 生成器）：%d", total)
 	}

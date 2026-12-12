@@ -171,7 +171,13 @@ func TestCalibrateApplyWritesDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	msg, err := runCLI(t, "bench", "calibrate", "--db", dbPath, "--set", set, "--rounds", "1", "--apply")
+	// 排除表显式给（且为空）：缺表时 --apply 现在拒写（没有排除口径的权重不写库），
+	// 而测试的 cwd 是包目录，默认相对路径本来就读不到。
+	excl := filepath.Join(dir, "exclude.txt")
+	if err := os.WriteFile(excl, []byte("# 空表\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := runCLI(t, "bench", "calibrate", "--db", dbPath, "--set", set, "--exclude-file", excl, "--rounds", "1", "--apply")
 	if err != nil {
 		t.Fatalf("calibrate --apply: %v\n%s", err, msg)
 	}
@@ -393,9 +399,13 @@ func TestCalibrateVetoSetRefusesApply(t *testing.T) {
 	}
 	set := write("set.jsonl", 0)
 	veto := write("veto.jsonl", 8)
+	excl := filepath.Join(dir, "exclude.txt")
+	if err := os.WriteFile(excl, []byte("# 空表\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	out, err := runCLI(t, "bench", "calibrate", "--db", dbPath, "--set", set,
-		"--veto-set", veto, "--rounds", "1", "--apply")
+		"--veto-set", veto, "--exclude-file", excl, "--rounds", "1", "--apply")
 	if err != nil {
 		t.Fatalf("calibrate: %v\n%s", err, out)
 	}

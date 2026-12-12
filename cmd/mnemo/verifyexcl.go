@@ -247,11 +247,14 @@ func classifyExcludes(db *store.DB, ids []string) (live, soft, missing []string)
 // 默认 dry-run：只打印"将搬走 N 条 + id + 原注"，加 --apply 才写。
 // 写前备份（带时分）；归档行自带上下文 —— 表不入库，git log 追不到历史口径，
 // <id>  # 归档日期 · 原注=<原注> · 当期条目数=<N> 就是唯一线索。
-func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply bool) error {
+func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, force bool) error {
 	abs, err := filepath.Abs(excludeFile)
 	if err != nil {
 		return err
 	}
+	// 库路径必须打出来：用错 --db 时这张表**一条都匹配不到**，而下面的护栏与否决
+	// 全靠人能一眼看到“刚才验的是哪个库”。
+	fmt.Fprintf(out, "库：%s\n", db.Path())
 	arch := excludeArchivePath(abs)
 	if err := requireGitIgnored(arch); err != nil {
 		return fmt.Errorf("拒绝归档：%s 未被 .gitignore 覆盖（%v）—— 先把规则扩成 `bench/golden/exclude-sessions*.txt*`，否则归档文件会被 git 跟踪、把真实会话 id 提交进公开仓", filepath.Base(arch), err)
@@ -266,7 +269,13 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply bool
 		ids = append(ids, strings.ToLower(e.ID))
 		note[strings.ToLower(e.ID)] = e.Note
 	}
-	_, soft, missing := classifyExcludes(db, ids)
+	live, soft, missing := classifyExcludes(db, ids)
+	// 「表与本库无关」护栏：一条活/软删都匹配不到时，missing 全量是**指错库**的形状，
+	// 不是真僵尸。以前无护栏，对着空库 --apply 会把整张现役表搬空（只剩分节头）。
+	if len(live) == 0 && len(soft) == 0 && !force {
+		return fmt.Errorf("拒绝归档：%d 条排除条目在库 %s 里一条都匹配不到 —— 多半是 --db 指错了库；确认这张表与本库无关，加 --force 再跑",
+			len(ids), db.Path())
+	}
 	if len(soft) > 0 {
 		fmt.Fprintf(out, "· 软删（行还在、源文件可能被游标重写回）%d 条：只报不搬\n", len(soft))
 		for _, id := range soft {

@@ -123,6 +123,11 @@ func calibrateCmd() *cobra.Command {
 			// 不排除的话它们永远占住 rank1 —— 那不是"权重不好"，是分母被污染了（§40/§59.5）。
 			excludes, xerr := loadExcludes(excludeFile)
 			if xerr != nil {
+				// 读不到表就不写库：没有排除口径的分数是被污染的分母算出来的，拿它校出来的
+				// 权重会永久生效（所有进程按它召回）。--out 仍可照常生成（人工看得见）。
+				if applyDB {
+					return fmt.Errorf("排除表 %s 读不到（%v）：不写库 —— 没有排除口径的分数是被污染的（--out 仍可生成）", excludeFile, xerr)
+				}
 				warnExcludeMissing(cmd.ErrOrStderr(), excludeFile, xerr)
 			}
 

@@ -221,12 +221,15 @@ func benchNeedlesCmd() *cobra.Command {
 // labelIssueCount 这套集里有多少条"真值不唯一"（sweep 用：只警告不改数据）。
 //
 // 读不出集/查不了库都返回 0：sweep 的主职是跑评测，不该因为体检失败而整体失败。
-func labelIssueCount(db *store.DB, setPath string) (bad, total int) {
+func labelIssueCount(db *store.DB, setPath, excludeFile string) (bad, total int) {
 	cases, err := readNeedles(setPath)
 	if err != nil || len(cases) == 0 {
 		return 0, 0
 	}
-	res, err := VerifySet(db, cases, evalExcludes("bench/golden/exclude-sessions.txt"))
+	if excludeFile == "" {
+		excludeFile = "bench/golden/exclude-sessions.txt" // 只在调用方没给表时回落（sweep 会传自己的 --exclude-file）
+	}
+	res, err := VerifySet(db, cases, evalExcludes(excludeFile))
 	if err != nil {
 		return 0, 0
 	}
@@ -240,7 +243,7 @@ func labelIssueCount(db *store.DB, setPath string) (bad, total int) {
 
 func benchVerifyCmd() *cobra.Command {
 	var dbPath, setPath string
-	var asJSON, mark, appendExcl, archiveExcl, applyArch bool
+	var asJSON, mark, appendExcl, archiveExcl, applyArch, forceArch bool
 	var excludeFile, expectDir string
 	c := &cobra.Command{
 		Use:   "verify",
@@ -256,7 +259,7 @@ func benchVerifyCmd() *cobra.Command {
 			}
 			defer db.Close()
 			if archiveExcl {
-				return archiveExcludes(cmd.OutOrStdout(), db, excludeFile, applyArch)
+				return archiveExcludes(cmd.OutOrStdout(), db, excludeFile, applyArch, forceArch)
 			}
 			excl, xerr := loadExcludes(excludeFile)
 			if xerr != nil {
@@ -305,6 +308,14 @@ func benchVerifyCmd() *cobra.Command {
 				// 自己的 Expect，于是 multi-pages 题 1/题 2 的 4 条真值被追进排除表，
 				// 整套 R@8 上限被锁在 0.955（那 4 条永远拿不到分）。
 				truth := expectSessionPrefixes(expectDir)
+				if len(truth) == 0 {
+					// 读不到真值时必须说话：零保护下的「真值拦截」是假的，下面追加的候选里就可能含
+					// 其它题的真值。（2026-12-12 审查：脱离仓库根跑时 --expect-dir 落到不存在的
+					// 相对路径，blocked 恒 0，全程无提示。）
+					fmt.Fprintf(out, "\n⚠ 按 %s 核到 **0 个真值前缀** —— 本轮没有真值保护，下面追加的候选可能含其它题的真值（把 --expect-dir 指对目录再跑）\n", expectDir)
+				} else {
+					fmt.Fprintf(out, "\n· 真值保护：按 %s 核到 %d 个真值前缀\n", expectDir, len(truth))
+				}
 				blocked := 0
 				for _, r := range res {
 					if r.OK {
@@ -340,6 +351,11 @@ func benchVerifyCmd() *cobra.Command {
 				}
 			}
 			if bad > 0 && mark {
+				// 没有排除口径就不写回：排除表读不到时「真值不唯一」八成是污染（出题/分析会话
+				// 占住 rank1），标成 label_issue 等于把污染从分母里洗掉。
+				if xerr != nil {
+					return fmt.Errorf("排除表 %s 读不到（%v）：不写回 label_issue —— 没有排除口径时「真值不唯一」不是标注问题", excludeFile, xerr)
+				}
 				// 写回 label_issue：这些查询的真值本身不唯一（同一个路径被上百个会话提到），
 				// 留着只会把"合法命中"算成漏召回 —— 先把它们从分母里摘掉，才能看清真实水平。
 				// 先备份：golden 集是唯一的真值来源，写坏了没法恢复。
@@ -405,6 +421,7 @@ func benchVerifyCmd() *cobra.Command {
 	c.Flags().BoolVar(&archiveExcl, "archive-excludes", false,
 		"把「查无此会话」的僵尸排除条目搬进 exclude-sessions.archive.txt（默认 dry-run，加 --apply 才写）")
 	c.Flags().BoolVar(&applyArch, "apply", false, "配合 --archive-excludes：真的写盘（先备份）")
+	c.Flags().BoolVar(&forceArch, "force", false, "配合 --archive-excludes：一条都匹配不到也照搬（确认这张表与本库无关）")
 	return c
 }
 
@@ -1105,7 +1122,7 @@ func benchSweepCmd() *cobra.Command {
 				}
 				// labelIssueCount 只适合会话集（它拿 expect_session 去核对污染）；文档集没有这一列。
 				if vdb != nil && kind == benchSetSession {
-					if bad, total := labelIssueCount(vdb, f); bad > 0 {
+					if bad, total := labelIssueCount(vdb, f, excludeFile); bad > 0 {
 						fmt.Fprintf(out, "%-24s ⚠ %d/%d 条真值不唯一（hit@k 不可信；mnemo bench verify --set %s --mark）\n",
 							filepath.Base(f), bad, total, f)
 					}

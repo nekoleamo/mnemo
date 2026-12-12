@@ -202,9 +202,14 @@ func benchExcludeDoctorChecks(warn func(string, ...any), ok func(string, ...any)
 // 判据接现成的 `bench contaminate`（≥2 条不同题面；跳过已在排除表的会话），但**不**走
 // 「每会话 × 每题一次 instr」那条路 —— 实测窗口上 0.97 ms/条会把 2.4 s 的体检拖成 3.7 s（+51%）。
 // 这里改成「一次取窗口 events.text，Go 侧内存匹配」（0.53 MB × 1205 条题面 ≈ 几十 ms）。
-// 时间窗 = 最近一次带版本印记的地板行（bench_results.created_at 最大值）：那是"上一次重钉
+// 时间窗 = 最近一次**搬进活库的地板行**（bench_results.created_at 最大值）：那是"上一次重钉
 // 到现在"之间新增的会话，也就是最可能含本轮题面的那批。库里没有地板行 → 显式报「无参照」
 // （CI / 新库必然如此），不许静默绿。
+//
+// 为什么不能只看 mnemo_version <> ”：每次 --save 都写非空版本（benchProvenance 兜底 "unknown"），
+// 于是例行 `bench sweep --save` / `bench doc --save` 会把窗口推到 now，这条体检就在"0 个新会话"
+// 上判绿，实际一个会话都没扫（2026-12-12 审查）。现在只认 promote 搬入的行：那些行的
+// db_snapshot 指向**快照**，而活库上的 --save 写的是活库自己。
 func excludeContaminationCheck(warn, ok func(string, ...any), db *store.DB, dir string, tried []string) {
 	if dir == "" {
 		// 不是 git checkout / 不在仓库里跑 doctor 是常态：这不是健康问题，但要显式说明跳过了什么。
@@ -213,13 +218,15 @@ func excludeContaminationCheck(warn, ok func(string, ...any), db *store.DB, dir 
 	}
 	var since int64
 	if err := db.R().QueryRow(`SELECT COALESCE(MAX(created_at),0) FROM bench_results
-		WHERE COALESCE(mnemo_version,'') <> ''`).Scan(&since); err != nil {
-		warn("排除表体检：读不到最近一次带版本印记的评测地板（%v）→ 跳过「新会话含题面」判断", err)
+		WHERE COALESCE(mnemo_version,'') <> ''
+		  AND COALESCE(db_snapshot,'') <> ''
+		  AND db_snapshot <> ?1`, db.Path()).Scan(&since); err != nil {
+		warn("排除表体检：读不到最近一次搬进活库的评测地板（%v）→ 跳过「新会话含题面」判断", err)
 		return
 	}
 	if since == 0 {
 		// 显式「无参照」而不是静默绿：新库 / CI 必然走到这里，但读者要知道这条没判。
-		ok("排除表体检：库里没有带版本印记的地板行（无参照）→ 跳过「新会话含题面」判断（先跑一次 bench auto 钉地板）")
+		ok("排除表体检：库里没有搬进活库的地板行（无参照）→ 跳过「新会话含题面」判断（先跑一次 bench auto 钉地板）")
 		return
 	}
 	// 题面：在册集（eval-sets.txt）里 ≥8 字的，去重；label_issue / 无真值的不当判据（contaminate 同口径）

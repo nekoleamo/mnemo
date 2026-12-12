@@ -99,7 +99,7 @@ func TestArchiveExcludes(t *testing.T) {
 
 	// 1) 不在 git 仓库里（等价于 .gitignore 没覆盖）→ 直接拒绝，且不写任何文件
 	var buf bytes.Buffer
-	if err := archiveExcludes(&buf, db, path, true); err == nil || !strings.Contains(err.Error(), ".gitignore") {
+	if err := archiveExcludes(&buf, db, path, true, false); err == nil || !strings.Contains(err.Error(), ".gitignore") {
 		t.Fatalf("未覆盖时应拒绝：%v", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != body {
@@ -124,7 +124,7 @@ func TestArchiveExcludes(t *testing.T) {
 
 	// 3) dry-run：只报不写
 	buf.Reset()
-	if err := archiveExcludes(&buf, db, path, false); err != nil {
+	if err := archiveExcludes(&buf, db, path, false, false); err != nil {
 		t.Fatalf("dry-run: %v", err)
 	}
 	if !strings.Contains(buf.String(), "01gone00") || !strings.Contains(buf.String(), "--apply") {
@@ -139,7 +139,7 @@ func TestArchiveExcludes(t *testing.T) {
 
 	// 4) --apply：搬走僵尸、留下活条目，归档行自带上下文
 	buf.Reset()
-	if err := archiveExcludes(&buf, db, path, true); err != nil {
+	if err := archiveExcludes(&buf, db, path, true, false); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	got, _ := os.ReadFile(path)
@@ -163,18 +163,44 @@ func TestArchiveExcludes(t *testing.T) {
 	// 5) 幂等：再跑一次没有僵尸可搬，表与归档都不再变
 	archBefore, _ := os.ReadFile(excludeArchivePath(path))
 	buf.Reset()
-	if err := archiveExcludes(&buf, db, path, true); err != nil {
+	if err := archiveExcludes(&buf, db, path, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if archAfter, _ := os.ReadFile(excludeArchivePath(path)); string(archAfter) != string(archBefore) {
 		t.Fatal("没有僵尸时归档文件不该变")
 	}
+
+	// 6) 「表与本库无关」护栏：一条活/软删都匹配不到 → 拒绝（--force 才放行），
+	//    以前对着空库 --apply 会把整张现役表搬空（只剩分节头）。
+	path2 := filepath.Join(dir, "exclude-sessions-2.txt")
+	if err := os.WriteFile(path2, []byte("01gone00\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := archiveExcludes(&buf, db, path2, true, false); err == nil || !strings.Contains(err.Error(), "一条都匹配不到") {
+		t.Fatalf("全不匹配时应拒绝：%v", err)
+	}
+	if got, _ := os.ReadFile(path2); string(got) != "01gone00\n" {
+		t.Fatalf("拒绝时不得改表：%s", got)
+	}
+	if !strings.Contains(buf.String(), "库：") {
+		t.Fatalf("输出里要打实际使用的库路径：\n%s", buf.String())
+	}
+	if err := archiveExcludes(&buf, db, path2, true, true); err != nil {
+		t.Fatalf("--force 应放行：%v", err)
+	}
 }
 
 // TestGoldenFilesGitignored 新建归档文件后 git 不得看见它（.gitignore 通配规则的回归闸）。
+//
+// 必须用**唯一探针名**：以前这里直接写真的 exclude-sessions.archive.txt 再删掉，
+// 而那是唯一的历史口径记录（gitignore'd、不入库、没有别的备份）—— 跑一次 go test
+// 就先覆盖再删除，删了找不回来（2026-12-12 审查）。
 func TestGoldenFilesGitignored(t *testing.T) {
 	root := repoRoot(t)
-	path := filepath.Join(root, "bench", "golden", "exclude-sessions.archive.txt")
+	probe := "exclude-sessions.probe-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10) + ".txt"
+	dir := filepath.Join(root, "bench", "golden")
+	path := filepath.Join(dir, probe)
 	if err := os.WriteFile(path, []byte("01zzz000\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -183,8 +209,12 @@ func TestGoldenFilesGitignored(t *testing.T) {
 	if err != nil {
 		t.Skipf("不是 git 仓库或 git 不可用：%v", err)
 	}
-	if strings.Contains(string(out), "exclude-sessions.archive.txt") {
-		t.Fatalf("归档文件被 git 看见了（.gitignore 规则没覆盖）：\n%s", out)
+	if strings.Contains(string(out), probe) {
+		t.Fatalf("探针 %s 被 git 看见了（.gitignore 规则没覆盖）：\n%s", probe, out)
+	}
+	// 通配规则必须同时覆盖真实归档名：只忽略探针不算过
+	if err := exec.Command("git", "-C", root, "check-ignore", "-q", filepath.Join(dir, "exclude-sessions.archive.txt")).Run(); err != nil {
+		t.Fatalf("真归档名 exclude-sessions.archive.txt 未被忽略：%v", err)
 	}
 }
 
