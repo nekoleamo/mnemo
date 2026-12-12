@@ -144,6 +144,39 @@ func TestSlimIndexSkipsWhenAlreadySlim(t *testing.T) {
 	}
 }
 
+// TestSlimIndexRepairRestoresSlimTriggers 瘦身库丢了一条触发器后：
+// ① RepairSchema 必须补成**瘦身版**（原版会写 events_trgm → `no such table`）；
+// ② 重开时 SlimIndex 不能短路（短路条件要包括“三条触发器都在且无 trgm”）。
+func TestSlimIndexRepairRestoresSlimTriggers(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "slim.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SlimIndex(); err != nil {
+		t.Fatalf("SlimIndex: %v", err)
+	}
+	for _, drop := range []string{"events_ai", "events_au"} {
+		if _, err := db.W().Exec("DROP TRIGGER " + drop); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.RepairSchema(); err != nil {
+			t.Fatalf("RepairSchema(%s): %v", drop, err)
+		}
+		// 写入必须照常：补回来的是瘦身版，不碰 events_trgm
+		if err := db.UpsertSource(Source{ID: "t", Kind: "harness", Root: t.TempDir()}); err != nil {
+			t.Fatalf("%s 修复后 UpsertSource: %v", drop, err)
+		}
+		if err := db.UpsertSession(SessionRow{ID: "s-" + drop, SourceID: "t", StartedAt: NowMS()}); err != nil {
+			t.Fatalf("%s 修复后 UpsertSession: %v", drop, err)
+		}
+		n, err := db.InsertEvents([]EventRow{{SessionID: "s-" + drop, TS: NowMS(), Text: "沙箱校验为什么不生效"}})
+		if err != nil || n == 0 {
+			t.Fatalf("%s 修复后写入失败（触发器被装回写 trgm 的原版？）: n=%d err=%v", drop, n, err)
+		}
+	}
+}
+
 // TestHasTrgmTablePropagatesError 探不到与没表必须区分：吞错归为 false 会让回填静默
 // 跳过 events_trgm 的重灌，还把 meta.text_norm_version 推进到新值 —— 子串索引停在旧口径、
 // 永不重试也不报错（2026-12-12 审查）。

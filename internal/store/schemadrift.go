@@ -117,10 +117,17 @@ func missingObjectsRaw(q interface {
 	var miss []SchemaObject
 	slim := hasMetaRaw(q, slimMarkerKey)
 	for _, o := range all {
-		// 瘦身库（index_slim=1）：events_trgm 是**故意**没有的，不是缺——补回来只会得到一张
-		// 永远不再被喂的空表（HasTrgm 翻 true、体积收益消失且不报错）。
-		if slim && o.Name == "events_trgm" {
-			continue
+		if slim {
+			// 瘦身库（index_slim=1）：events_trgm 是**故意**没有的，不是缺——补回来只会得到一张
+			// 永远不再被喂的空表（HasTrgm 翻 true、体积收益消失且不报错）。
+			if o.Name == "events_trgm" {
+				continue
+			}
+			// 三条事件触发器要用**瘦身版**补：原版 SQL 里有 `INSERT INTO events_trgm`，
+			// 装回去之后每次事件写入都报 `no such table: events_trgm`（2026-12-12 审查）。
+			if ddl, ok := slimTriggersByName[o.Name]; ok && o.Type == "trigger" {
+				o.SQL = ddl
+			}
 		}
 		if !have[o.Type+"|"+o.Name] {
 			miss = append(miss, o)

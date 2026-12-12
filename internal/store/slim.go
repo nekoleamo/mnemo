@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // slimDDL 把 events_trgm 那一套(虚拟表 + 三条触发器里的 trgm 语句)换成只维护 events_fts 的版本。
@@ -35,6 +36,21 @@ CREATE TRIGGER events_au AFTER UPDATE OF text, text_norm ON events BEGIN
 END;
 `
 
+// slimTriggersByName 把 slimTriggers 按触发器名拆开：repair 在瘦身库要把缺的触发器
+// 补成**瘦身版**（装回原版 = 写入时 `no such table: events_trgm`，2026-12-12 审查）。
+var slimTriggersByName = func() map[string]string {
+	out := map[string]string{}
+	for _, blk := range strings.Split(slimTriggers, "CREATE TRIGGER ") {
+		blk = strings.TrimSpace(blk)
+		if blk == "" {
+			continue
+		}
+		name := blk[:strings.IndexAny(blk, " \n")]
+		out[name] = "CREATE TRIGGER " + blk
+	}
+	return out
+}()
+
 // SlimIndex 删掉 events_trgm 与它的触发器,只留 events_fts + events_cjk(幂等)。
 //
 // **建库那一次调即可**,不必每次 Open 都调:成功后写了 meta 标记(index_slim=1),
@@ -58,8 +74,10 @@ func (d *DB) SlimIndex() error {
 		return fmt.Errorf("SlimIndex: 需要读写连接")
 	}
 	// 已瘦身就什么都不做（见上面的注释：这是 Open 路径上的常见调用）。
+	// “已瘦身”包括三条触发器都在且都是无 trgm 版：只判表的话，丢了一条触发器之后
+	// 这里会一直短路，而写入会持续失败（repair 装回的是写 trgm 的原版）。
 	if mark, merr := d.MetaGet(slimMarkerKey); merr == nil && mark == "1" {
-		if has, herr := hasTrgmTable(d.w); herr == nil && !has {
+		if intact, ierr := slimShapeIntact(d.w); ierr == nil && intact {
 			return nil
 		}
 	}
@@ -120,4 +138,22 @@ func hasTrgmTable(db *sql.DB) (bool, error) {
 		return false, fmt.Errorf("查 events_trgm 是否存在: %w", err)
 	}
 	return n > 0, nil
+}
+
+// slimShapeIntact 瘦身形状完整吗：events_trgm 不在，且三条 events_* 触发器都是**无 trgm 版**。
+//
+// 触发器要查 SQL 而不是只看名字：repair 会把缺的那条装回**写 trgm 的原版** ——
+// 名字一样，但之后每次写入都报 `no such table: events_trgm`（2026-12-12 审查）。
+func slimShapeIntact(db *sql.DB) (bool, error) {
+	has, err := hasTrgmTable(db)
+	if err != nil || has {
+		return false, err
+	}
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master
+		WHERE type='trigger' AND name IN ('events_ai','events_ad','events_au')
+		  AND sql NOT LIKE '%events_trgm%'`).Scan(&n); err != nil {
+		return false, fmt.Errorf("查瘦身触发器: %w", err)
+	}
+	return n == 3, nil
 }
