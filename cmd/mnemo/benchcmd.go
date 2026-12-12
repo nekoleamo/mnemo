@@ -339,6 +339,11 @@ func benchVerifyCmd() *cobra.Command {
 						fmt.Fprintln(out, "  "+line)
 					}
 					if appendExcl {
+						// 表读不到时追加 = 重建一张“看起来空”的表：宁可不写，否则刚离线跑出来的
+						// 污染结论会把整张表换掉（2026-12-12 审查）。
+						if xerr != nil {
+							return fmt.Errorf("排除表 %s 读不到（%v）：不追加 —— 先确认表存在（追加会重建整张表）", excludeFile, xerr)
+						}
 						added, err := appendExcludeFile(excludeFile, cands)
 						if err != nil {
 							return fmt.Errorf("写排除表 %s: %w", excludeFile, err)
@@ -485,6 +490,11 @@ func benchEvalCmd() *cobra.Command {
 			since, err := parseSince(excludeSince)
 			if err != nil {
 				return err
+			}
+			// 冻结口径是对照实验：mode='' 落库会先删同组再插，把真实地板行顶掉（2026-12-12 审查）。
+			// 要落库就必须显式给一组可区分的 mode。
+			if save && excludeSince != "" && mode == "" {
+				return fmt.Errorf("--save 不能配 --exclude-since 落 mode=''（会顶掉同组地板行）：去掉 --save，或用 --mode since-<日期> 写成可区分的一组")
 			}
 			// 出题/分析会话自己会把评测查询原样写进正文（写报告、贴清单都会），
 			// 于是"哪个会话提到这句查询"的第一名永远是它们。排除表与 verify 同一份口径。
@@ -852,7 +862,7 @@ func benchEvalCmd() *cobra.Command {
 	}
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().StringVar(&setPath, "set", "/tmp/mnemo-needles.jsonl", "评测集")
-	c.Flags().StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话")
+	c.Flags().StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（对照实验；与 --save 同用时必须配 --mode 区分）")
 	c.Flags().StringVar(&evalExclFile, "exclude-file", "bench/golden/exclude-sessions.txt",
 		"要排除的出题会话（一行一个 id；与 bench verify 同一份口径）")
 	c.Flags().IntVar(&showMiss, "show-miss", 10, "打印多少条漏召回样例")
@@ -1145,6 +1155,12 @@ func benchSweepCmd() *cobra.Command {
 					}
 					if excludeSince != "" {
 						args = append(args, "--exclude-since", excludeSince)
+						// 落库时给一组可区分的 mode：否则 eval 先删同组再插，实验值会把地板行顶掉。
+						if save {
+							if ms, perr := parseSince(excludeSince); perr == nil && ms > 0 {
+								args = append(args, "--mode", "since-"+time.UnixMilli(ms).Format("20060102"))
+							}
+						}
 					}
 				}
 				var buf strings.Builder
@@ -1183,7 +1199,7 @@ func benchSweepCmd() *cobra.Command {
 	f.StringVar(&dir, "dir", "", "评测集目录（绝对或相对当前目录）")
 	f.StringVar(&filesCSV, "files", "", "只跑这几套（逗号分隔的完整路径；maintain 补跑过期集用）")
 	f.StringVar(&excludeFile, "exclude-file", "", "排除的出题会话表（不传则用子 eval 的相对默认值）")
-	f.StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（冻结口径对照；不落库）")
+	f.StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（冻结口径对照；落库时自动记成 mode=since-<日期>）")
 	f.BoolVar(&save, "save", false, "把每套结果落库（doctor 与 /trend 用它）")
 	f.BoolVar(&quiet, "quiet", false, "只报错，不逐集打印合计")
 	return c

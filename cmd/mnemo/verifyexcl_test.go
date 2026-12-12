@@ -138,6 +138,10 @@ func TestArchiveExcludes(t *testing.T) {
 	}
 
 	// 4) --apply：搬走僵尸、留下活条目，归档行自带上下文
+	//    先预置一行「分节头之前的手写行」：重建归档时不得搞丢（审查 low）。
+	if err := os.WriteFile(excludeArchivePath(path), []byte("# 手写：旧机器上的僵尸见备份\n01old000  # 老条目\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	buf.Reset()
 	if err := archiveExcludes(&buf, db, path, true, false); err != nil {
 		t.Fatalf("apply: %v", err)
@@ -158,6 +162,9 @@ func TestArchiveExcludes(t *testing.T) {
 	}
 	if !strings.Contains(string(arch), "# --- "+strconv.Itoa(time.Now().Year())+" ---") {
 		t.Fatalf("归档应按年份分节：\n%s", arch)
+	}
+	if !strings.Contains(string(arch), "01old000") || !strings.Contains(string(arch), "# 手写：") {
+		t.Fatalf("分节头之前的手写行不得被重建吞掉：\n%s", arch)
 	}
 
 	// 5) 幂等：再跑一次没有僵尸可搬，表与归档都不再变

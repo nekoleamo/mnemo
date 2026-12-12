@@ -310,6 +310,11 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 	if err := os.WriteFile(abs+".bak-"+time.Now().Format("20060102-1504"), raw, 0o644); err != nil {
 		return err
 	}
+	// 先写归档、再动现役表：反过来的话，归档写失败时那些条目在本表里已没了，
+	// 只剩 .bak 能救（2026-12-12 审查）。
+	if err := appendArchive(arch, entries, missing, len(ids)-len(missing)); err != nil {
+		return fmt.Errorf("写归档失败，现役表未改（数据原样）：%w", err)
+	}
 	var kept []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		t := strings.TrimSpace(line)
@@ -323,10 +328,6 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 		kept = append(kept, line)
 	}
 	if err := os.WriteFile(abs, []byte(strings.TrimRight(strings.Join(kept, "\n"), "\n")+"\n"), 0o644); err != nil {
-		return err
-	}
-	// 追加进归档表（年份分节由本命令自动写且幂等：节头存在就不再写）
-	if err := appendArchive(arch, entries, missing, len(ids)-len(missing)); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "已搬走 %d 条 → %s（现役 %d 条；现役表备份 %s.bak-%s）\n",
@@ -353,6 +354,7 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 		"# 一行一条，行尾自带归档上下文；分节按**归档年份**。此文件不入库。",
 	}
 	sections := map[string][]string{}
+	var head []string // 首个分节头之前的手写行：重建时必须原样保留（审查 low）
 	cur := ""
 	for _, ln := range strings.Split(string(old), "\n") {
 		t := strings.TrimSpace(ln)
@@ -363,8 +365,14 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 			}
 			continue
 		}
-		if cur == "" || t == "" {
-			continue // 前言与空行都不搬（前言由上面重建）
+		if cur == "" {
+			if t != "" && t != pre[0] && t != pre[1] {
+				head = append(head, ln)
+			}
+			continue
+		}
+		if t == "" {
+			continue // 空行不搬
 		}
 		sections[cur] = append(sections[cur], ln)
 	}
@@ -383,6 +391,9 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 	sort.Strings(years) // "# --- 2025 ---" < "# --- 2026 ---"：零填充年份的字典序即时间序
 	var b strings.Builder
 	b.WriteString(strings.Join(pre, "\n") + "\n")
+	for _, ln := range head {
+		b.WriteString(ln + "\n")
+	}
 	for _, y := range years {
 		b.WriteString("\n" + y + "\n")
 		for _, ln := range sections[y] {

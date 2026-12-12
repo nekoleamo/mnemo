@@ -199,7 +199,9 @@ func TestBenchEvalWarnsMissingExclude(t *testing.T) {
 	}
 }
 
-// TestBenchSweepExcludeSince a2：--exclude-since 能透传到子 eval（出数），且不落 mode 行。
+// TestBenchSweepExcludeSince a2：--exclude-since 能透传到子 eval（出数），
+// 而**落库时写成可区分的 mode=since-<日期>**（2026-12-12 审查：以前固定 mode=”，
+// SaveBenchResults 先删同组再插，实验值会直接把真实地板行顶掉）。
 func TestBenchSweepExcludeSince(t *testing.T) {
 	t.Setenv("MNEMO_PREFLIGHT", "0")
 	dbPath, _ := fixtureDB(t)
@@ -207,6 +209,16 @@ func TestBenchSweepExcludeSince(t *testing.T) {
 	set := filepath.Join(dir, "a.jsonl")
 	if err := os.WriteFile(set, []byte(`{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000-aaaa-bbbb-cccc-dddddddddddd"}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	// 预置一行地板（mode=''、created_at 一个旧时间戳）：实验跑完这行必须原样在
+	if db, err := store.Open(dbPath); err != nil {
+		t.Fatal(err)
+	} else {
+		if _, err := db.W().Exec(`INSERT INTO bench_results(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, sessions_at, created_at, mnemo_version, build_commit)
+			VALUES (?1,'合计',9,9,9,9,1,0,1,1,'base',1,1000,'v9','floorcafe')`, set); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
 	}
 	// 未来时间窗 → 一条都召回不到，但命令必须出数（不是报错）
 	out, err := runCLI(t, "bench", "sweep", "--db", dbPath, "--files", set, "--save", "--exclude-since", "2999-01-01", "--quiet")
@@ -218,14 +230,34 @@ func TestBenchSweepExcludeSince(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var n, modes int
-	if err := db.R().QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE COALESCE(mode,'') <> '') FROM bench_results`).Scan(&n, &modes); err != nil {
+	var sinceRows, floorRows int
+	if err := db.R().QueryRow(`SELECT
+		COUNT(*) FILTER (WHERE mode LIKE 'since-%'),
+		COUNT(*) FILTER (WHERE COALESCE(mode,'') = '' AND build_commit = 'floorcafe')
+		FROM bench_results`).
+		Scan(&sinceRows, &floorRows); err != nil {
 		t.Fatal(err)
 	}
-	if n == 0 {
-		t.Fatal("sweep --save 应落库（冻结口径只是不额外加 mode 行）")
+	if sinceRows == 0 {
+		t.Fatal("冻结口径的成绩应落库，且记成 mode=since-<日期>（否则没法与地板区分）")
 	}
-	if modes != 0 {
-		t.Fatalf("--exclude-since 不该新增 mode 非空的行：%d 行", modes)
+	if floorRows != 1 {
+		t.Fatalf("地板行被实验值顶掉了（剩 %d 行）：mode='' 那组不该被删", floorRows)
+	}
+}
+
+// TestBenchEvalSaveRejectsSinceWithoutMode 冻结口径 + --save 又不给 mode → 直接拒绝：
+// 否则就是“先删同组再插”，静悄悄覆盖地板。
+func TestBenchEvalSaveRejectsSinceWithoutMode(t *testing.T) {
+	t.Setenv("MNEMO_PREFLIGHT", "0")
+	dbPath, _ := fixtureDB(t)
+	dir := t.TempDir()
+	set := filepath.Join(dir, "a.jsonl")
+	if err := os.WriteFile(set, []byte(`{"q":"沙箱里跑构建脚本","kind":"path","expect_session":"01cli0000-aaaa-bbbb-cccc-dddddddddddd"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "bench", "eval", "--db", dbPath, "--set", set, "--save", "--exclude-since", "2999-01-01", "--show-miss", "0")
+	if err == nil || !strings.Contains(err.Error(), "--mode") {
+		t.Fatalf("应拒绝并提示 --mode：err=%v\n%s", err, out)
 	}
 }
