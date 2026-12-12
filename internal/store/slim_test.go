@@ -177,6 +177,117 @@ func TestSlimIndexRepairRestoresSlimTriggers(t *testing.T) {
 	}
 }
 
+// TestSlimIndexRepairsMissingTriggerOnRerun 触发器丢了而没人跑 RepairSchema 时，SlimIndex 自己
+// 也不能短路：短路条件只看“表在不在”的话，丢了一条触发器之后每次 Open 都 return nil，
+// 写入持续失败却没有任何地方会修（2026-12-12 审查）。观察点用 PRAGMA schema_version：
+// 真干活会重跑 DDL 并 bump 它。
+func TestSlimIndexRepairsMissingTriggerOnRerun(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "slim.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SlimIndex(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`DROP TRIGGER events_ai`); err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	if err := db.R().QueryRow(`PRAGMA schema_version`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SlimIndex(); err != nil {
+		t.Fatalf("触发器缺失时 SlimIndex: %v", err)
+	}
+	var after int
+	if err := db.R().QueryRow(`PRAGMA schema_version`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after == before {
+		t.Fatalf("触发器缺失时 SlimIndex 仍短路了（schema_version %d 未变）：写入会一直失败", before)
+	}
+	var n int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sqlite_master
+		WHERE type='trigger' AND name='events_ai' AND sql NOT LIKE '%events_trgm%'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("events_ai 应被重建为瘦身版（不写 trgm），实际匹配 %d 条", n)
+	}
+	// 写完必须照常（补回来的是瘦身版）。
+	if err := db.UpsertSource(Source{ID: "t", Kind: "harness", Root: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertSession(SessionRow{ID: "s1", SourceID: "t", StartedAt: NowMS()}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.InsertEvents([]EventRow{{SessionID: "s1", TS: NowMS(), Text: "沙箱校验为什么不生效"}}); err != nil || n == 0 {
+		t.Fatalf("修回触发器后写入失败: n=%d err=%v", n, err)
+	}
+}
+
+// TestSlimIndexRollback 钉住 SlimIndex 注释里写的回滚四步：删标记 → 删瘦身触发器 →
+// db repair 补回原版表/触发器 → rebuild 重灌三元组。手写文档不锁行为，改了 schema 或
+// 触发器形状后这段恢复步骤会静默失效（2026-12-12 审查）。
+func TestSlimIndexRollback(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "slim.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.SlimIndex(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertSource(Source{ID: "t", Kind: "harness", Root: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertSession(SessionRow{ID: "s1", SourceID: "t", StartedAt: NowMS()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]EventRow{{SessionID: "s1", TS: NowMS(), Text: "沙箱校验为什么不生效"}}); err != nil {
+		t.Fatal(err)
+	}
+	// ① 删标记（顺序无所谓，但要和注释一致）
+	if _, err := db.W().Exec(`DELETE FROM meta WHERE key = 'index_slim'`); err != nil {
+		t.Fatal(err)
+	}
+	// ② 删瘦身触发器：db repair 只补缺、不改形状，留着它们三元组永远不进料
+	for _, name := range []string{"events_ai", "events_ad", "events_au"} {
+		if _, err := db.W().Exec("DROP TRIGGER " + name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// ③ 补回 events_trgm + 原版触发器
+	if _, err := db.RepairSchema(); err != nil {
+		t.Fatalf("RepairSchema: %v", err)
+	}
+	if has, err := db.HasTrgm(); err != nil || !has {
+		t.Fatalf("回滚后 events_trgm 应回来: has=%v err=%v", has, err)
+	}
+	// ④ 从 events 重灌三元组索引
+	if _, err := db.W().Exec(`INSERT INTO events_trgm(events_trgm) VALUES('rebuild')`); err != nil {
+		t.Fatalf("rebuild events_trgm: %v", err)
+	}
+	var n int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM events_trgm`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("rebuild 后 events_trgm 仍为空：回滚步骤跑不通")
+	}
+	// 原版触发器在岗：新写入也要进三元组
+	if _, err := db.InsertEvents([]EventRow{{SessionID: "s1", TS: NowMS(), Text: "回滚之后再写一条"}}); err != nil {
+		t.Fatalf("回滚后写入失败（触发器没补回原版？）: %v", err)
+	}
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM events_trgm`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n == 1 {
+		t.Fatal("新写入没进 events_trgm（触发器仍是瘦身版）")
+	}
+}
+
 // TestHasTrgmTablePropagatesError 探不到与没表必须区分：吞错归为 false 会让回填静默
 // 跳过 events_trgm 的重灌，还把 meta.text_norm_version 推进到新值 —— 子串索引停在旧口径、
 // 永不重试也不报错（2026-12-12 审查）。

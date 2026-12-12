@@ -69,6 +69,16 @@ var slimTriggersByName = func() map[string]string {
 //
 // 另外:DROP 表不会让文件变小,SQLite 只把页标记为可复用。要真把 234 MiB 吐回磁盘,
 // 宿主得自己跑一次 `VACUUM`(代价:整库重写+需要两倍盘)。
+//
+// **回滚**(把 trgm 请回来;index_slim 是单向标记,没有 un-slim 子命令,照下面四步做):
+//
+//	DELETE FROM meta WHERE key='index_slim';
+//	DROP TRIGGER events_ai; DROP TRIGGER events_ad; DROP TRIGGER events_au;
+//	mnemo db repair                                          -- 按 schema.sql 补回 events_trgm + 原版触发器
+//	INSERT INTO events_trgm(events_trgm) VALUES('rebuild');  -- 从 events 重灌三元组索引
+//
+// 三条触发器**必须先删**:db repair 只补缺、不改已有对象的形状,留着瘦身版触发器的话
+// events_trgm 建回来也永远不进料(子串路恒空且不报错)。反序执行就会得到这个假象。
 func (d *DB) SlimIndex() error {
 	if d.ro || d.w == nil {
 		return fmt.Errorf("SlimIndex: 需要读写连接")
