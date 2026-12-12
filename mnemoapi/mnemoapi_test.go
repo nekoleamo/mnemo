@@ -69,3 +69,44 @@ func TestOpenReadOnly(t *testing.T) {
 		t.Fatal("只读打开不该拿到写通道")
 	}
 }
+
+// TestNoteBigramContract 门面给的 bigram 必须就是 notes_cjk 里那份形状。
+//
+// 门面没有 AddNote：宿主写笔记只能自己 INSERT，text_bigram 得自己填。填错了**不报错** ——
+// 那条记录在中文检索里永远查不到（功能看着在、就是命不中）。所以两头都钉：
+// 用 NoteBigram 写、用 NoteBigram 查 → 必须命中；把正文直接当预切列填 → 必须查不到。
+func TestNoteBigramContract(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "m.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	insert := func(text, bigram string) {
+		t.Helper()
+		if _, err := db.W().Exec(`INSERT INTO notes(project, scope, kind, state, text, text_bigram, created_at, updated_at)
+			VALUES ('gah', 'repo', 'gotcha', 'accepted', ?1, ?2, ?3, ?3)`, text, bigram, NowMS()); err != nil {
+			t.Fatalf("插入笔记: %v", err)
+		}
+	}
+
+	// 查询侧与写入侧必须同一套切法：这条硬编码值变了就说明切词被改过，
+	// 存量 text_bigram 会一次性失效（要整库重建），不能悄悄变。
+	q := NoteBigram("沙箱校验")
+	if q != "沙箱 箱校 校验" {
+		t.Fatalf("NoteBigram 切法变了（%q）", q)
+	}
+	const match = `SELECT COUNT(*) FROM notes_cjk WHERE notes_cjk MATCH ?1`
+
+	insert("沙箱校验不生效时要先看宿主有没有装配 sandbox", NoteBigram("沙箱校验不生效时要先看宿主有没有装配 sandbox"))
+	var hit int
+	if err := db.R().QueryRow(match, "\""+q+"\"").Scan(&hit); err != nil || hit != 1 {
+		t.Fatalf("按 NoteBigram 写、按同一套切法查却查不到（hit=%d err=%v）", hit, err)
+	}
+
+	// 反证：正文当预切列填 = 宿主自己漏了这一步，静默查不到才是真实失效模式。
+	insert("沙箱校验不生效的另一条", "沙箱校验不生效的另一条")
+	if err := db.R().QueryRow(match, "\""+NoteBigram("另一条")+"\"").Scan(&hit); err != nil || hit != 0 {
+		t.Fatalf("裸文本当 bigram 竟然命中（hit=%d err=%v）：这条反证失效了", hit, err)
+	}
+}
