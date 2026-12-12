@@ -184,6 +184,24 @@ func TestExcludeContaminationCheck(t *testing.T) {
 		t.Fatalf("活库上的 --save 不应动窗口（仍应报污染）：warns=%v oks=%v", warns, oks)
 	}
 
+	// 2c) 句柄用**相对路径**打开、行里的 db_snapshot 是绝对路径 —— 仍是同一个库，不得动窗口。
+	// 以前直接拿 db.Path() 拼字面比较（写入侧存的是 Abs），`--db ./mnemo.db` 时
+	// 比不上 → 窗口又推到当下 → 体检空转（2026-12-12 审查）。
+	if cwd, cerr := os.Getwd(); cerr == nil {
+		if rel, rerr := filepath.Rel(cwd, dbPath); rerr == nil {
+			roRel, oerr := store.OpenRead(rel)
+			if oerr != nil {
+				t.Fatalf("相对路径打开：%v", oerr)
+			}
+			warns, oks = nil, nil
+			excludeContaminationCheck(warn, ok, roRel, setDir, nil)
+			roRel.Close()
+			if len(warns) != 1 {
+				t.Fatalf("相对路径打开的同一份库不该动窗口（db.Path()=%q）：warns=%v oks=%v", rel, warns, oks)
+			}
+		}
+	}
+
 	// 3) 库里没有带版本印记的地板行 → 显式报「无参照」，不是静默绿
 	if w, werr := store.Open(dbPath); werr != nil {
 		t.Fatal(werr)

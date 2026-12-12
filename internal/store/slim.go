@@ -36,8 +36,13 @@ END;
 
 // SlimIndex 删掉 events_trgm 与它的触发器,只留 events_fts + events_cjk(幂等)。
 //
-// 调用方必须在**每次**打开这个库之后调(或在建库那一次调),否则 schemas 会随版本修复
-// 被 repairSchemaRaw 补回来 —— gah 侧在 memostore.Open 里统一调。
+// 调用方必须在**每次**打开这个库之后调(或在建库那一次调)。成功时会写一个 meta
+// 标记(index_slim=1):schema 版本跳变时的 repairSchemaRaw 见到它就不再补建 events_trgm
+// ——只看"对象否在"的语料修复会把一张永远不再被喂的空表补回来,HasTrgm 翻 true,
+// 体积收益变成错觉且不报错(2026-12-12 审查)。
+//
+// 另外:DROP 表不会让文件变小,SQLite 只把页标记为可复用。要真把 234 MiB 吐回磁盘,
+// 宿主得自己跑一次 `VACUUM`(代价:整库重写+需要两倍盘)。
 func (d *DB) SlimIndex() error {
 	if d.ro || d.w == nil {
 		return fmt.Errorf("SlimIndex: 需要读写连接")
@@ -52,18 +57,27 @@ func (d *DB) SlimIndex() error {
 	if _, err := d.w.Exec("INSERT INTO events_fts(events_fts) VALUES('integrity-check')"); err != nil {
 		return fmt.Errorf("SlimIndex 后 integrity-check: %w", err)
 	}
+	if err := d.MetaSet(slimMarkerKey, "1"); err != nil {
+		return fmt.Errorf("SlimIndex 写标记: %w", err)
+	}
 	return nil
 }
 
+// slimMarkerKey 标记"这个库是故意瘦身的"(见 SlimIndex / missingObjectsRaw)。
+const slimMarkerKey = "index_slim"
+
 // HasTrgm 报告 events_trgm 是否还在(测试与 doctor 用)。
-func (d *DB) HasTrgm() bool {
-	var n int
+//
+// 返回 error 而不是把错归 false:这个函数是内嵌方的**契约断言**(必须为 false),
+// 句柄坏了也返回 false 的话断言就成了空转(2026-12-12 审查)。
+func (d *DB) HasTrgm() (bool, error) {
 	q := d.R()
 	if q == nil {
-		return false
+		return false, fmt.Errorf("HasTrgm: 库句柄未打开(只读连接也没拿到)")
 	}
+	var n int
 	if err := q.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='events_trgm'").Scan(&n); err != nil {
-		return false
+		return false, fmt.Errorf("HasTrgm: %w", err)
 	}
-	return n > 0
+	return n > 0, nil
 }

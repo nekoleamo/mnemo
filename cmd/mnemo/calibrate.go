@@ -126,7 +126,7 @@ func calibrateCmd() *cobra.Command {
 				// 读不到表就不写库：没有排除口径的分数是被污染的分母算出来的，拿它校出来的
 				// 权重会永久生效（所有进程按它召回）。--out 仍可照常生成（人工看得见）。
 				if applyDB {
-					return fmt.Errorf("排除表 %s 读不到（%v）：不写库 —— 没有排除口径的分数是被污染的（--out 仍可生成）", excludeFile, xerr)
+					return fmt.Errorf("排除表 %s 读不到（%v）：不写库 —— 没有排除口径的分数是被污染的；确需空口径就 --exclude-file 指一张（可为空的）表", excludeFile, xerr)
 				}
 				warnExcludeMissing(cmd.ErrOrStderr(), excludeFile, xerr)
 			}

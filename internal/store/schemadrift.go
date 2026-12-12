@@ -115,12 +115,37 @@ func missingObjectsRaw(q interface {
 		return nil, err
 	}
 	var miss []SchemaObject
+	slim := hasMetaRaw(q, slimMarkerKey)
 	for _, o := range all {
+		// 瘦身库（index_slim=1）：events_trgm 是**故意**没有的，不是缺——补回来只会得到一张
+		// 永远不再被喂的空表（HasTrgm 翻 true、体积收益消失且不报错）。
+		if slim && o.Name == "events_trgm" {
+			continue
+		}
 		if !have[o.Type+"|"+o.Name] {
 			miss = append(miss, o)
 		}
 	}
 	return miss, nil
+}
+
+// hasMetaRaw 读一个 meta 开关（库还没建表/查询失败一律当"没开"）。
+func hasMetaRaw(q interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, key string) bool {
+	rows, err := q.Query(`SELECT value FROM meta WHERE key = ?1`, key)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return false
+	}
+	var v string
+	if rows.Scan(&v) != nil {
+		return false
+	}
+	return v == "1"
 }
 
 // RepairSchema 把 schema.sql 里声明、但目标库缺失的对象补建出来，返回补了哪些。

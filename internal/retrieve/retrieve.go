@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -192,7 +193,32 @@ func New(db *store.DB) *Recaller {
 	// 先验权重：库里的校准产物（meta.weights_json）在这里读一次，
 	// 之后所有 envFloat 调用点都能看到它（环境变量仍可临时覆盖）。
 	LoadWeights(db)
+	probeTrgmTable(db)
 	return &Recaller{db: db}
+}
+
+// trgmTableState events_trgm 的存在性（0=未知 / 1=在 / 2=缺）。
+//
+// 为什么要探一次：SlimIndex 把 events_trgm 删了之后，子串路仍然会按 env+字数
+// 发 2~6 条必败查询（主路/OR 兜底/PRF），错误在 alive>0 时被丢弃，不报不提示。
+// 这里缓存一次，缺表时直接把 lane.ok 置 false（2026-12-12 审查）。
+var trgmTableState atomic.Int32
+
+func probeTrgmTable(db *store.DB) {
+	if db == nil || db.R() == nil {
+		trgmTableState.Store(0)
+		return
+	}
+	var n int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='events_trgm'`).Scan(&n); err != nil {
+		trgmTableState.Store(0) // 探不了就不改判据（保持旧行为）
+		return
+	}
+	if n > 0 {
+		trgmTableState.Store(1)
+	} else {
+		trgmTableState.Store(2)
+	}
 }
 
 // Recall 两段式召回，返回会话级结果。
@@ -1275,7 +1301,11 @@ func buildLanes(norm, bigram string, or bool, excludeSince int64) []lane {
 func laneCountMode() int { return envInt("MNEMO_LANE_COUNT", 1) }
 
 // trgmOnFor 子串路开关（MNEMO_LANE_TRGM=0 只用于消融；短查询走不了 trigram）。
+// 库被瘦身（没有 events_trgm）时这路直接关掉：发出去也是必败查询。
 func trgmOnFor(norm string) bool {
+	if trgmTableState.Load() == 2 {
+		return false
+	}
 	return envInt("MNEMO_LANE_TRGM", 1) == 1 && utf8.RuneCountInString(norm) >= 3
 }
 

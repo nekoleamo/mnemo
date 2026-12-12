@@ -1,7 +1,10 @@
 package store
 
 import (
+	"fmt"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -15,14 +18,14 @@ func TestSlimIndex(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	defer db.Close()
-	if !db.HasTrgm() {
-		t.Fatal("默认 schema 应带 events_trgm(否则这条用例测不到东西)")
+	if has, err := db.HasTrgm(); err != nil || !has {
+		t.Fatalf("默认 schema 应带 events_trgm(否则这条用例测不到东西): has=%v err=%v", has, err)
 	}
 	if err := db.SlimIndex(); err != nil {
 		t.Fatalf("SlimIndex: %v", err)
 	}
-	if db.HasTrgm() {
-		t.Fatal("瘦身后不该再有 events_trgm")
+	if has, err := db.HasTrgm(); err != nil || has {
+		t.Fatalf("瘦身后不该再有 events_trgm: has=%v err=%v", has, err)
 	}
 	// 写入路径必须照常(触发器已按无 trgm 版本重建)
 	if err := db.UpsertSource(Source{ID: "t", Kind: "harness", Root: t.TempDir()}); err != nil {
@@ -58,6 +61,83 @@ func TestSlimIndex(t *testing.T) {
 	if err := ro.SlimIndex(); err == nil {
 		t.Fatal("只读句柄应拒绝 SlimIndex")
 	}
+}
+
+// TestSlimIndexSurvivesSchemaRepair 版本号跳变（ensureSchema 会跑 repairSchemaRaw）不得把
+// events_trgm 补回来：只按“对象在不在”补缺的话，瘦身库会被塞一张永远不再被喂的空表，
+// HasTrgm 翻 true、体积收益变成错觉且全程不报错（2026-12-12 审查）。
+func TestSlimIndexSurvivesSchemaRepair(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "slim.db")
+	db, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SlimIndex(); err != nil {
+		t.Fatalf("SlimIndex: %v", err)
+	}
+	// 把版本号退回一版：下一次 Open 会走 ensureSchema 的 v < SchemaVersion 分支
+	if _, err := db.W().Exec(`UPDATE meta SET value = '0' WHERE key = 'schema_version'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(fmt.Sprintf(`PRAGMA user_version = %d`, SchemaVersion-1)); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	db2, err := Open(p)
+	if err != nil {
+		t.Fatalf("重开（版本跳变）: %v", err)
+	}
+	defer db2.Close()
+	if has, err := db2.HasTrgm(); err != nil || has {
+		t.Fatalf("版本跳变后 events_trgm 被补回来了（index_slim 标记没生效）: has=%v err=%v", has, err)
+	}
+	// 写入仍要能走（触发器还是瘦身版）
+	if _, err := db2.InsertEvents([]EventRow{{SessionID: "none", TS: NowMS(), Text: "x"}}); err == nil {
+		t.Log("插入没有会话边不算错")
+	}
+}
+
+// TestSlimTriggersMatchSchema 钉住 slimTriggers 与 schema.sql 的三条触发器：
+// 去掉 events_trgm 的 INSERT 后必须逐句一致。手抄副本没别的约束，改 events_fts 的
+// 写入形状（加列、加过滤）时漂了会静默拆开索引与 events。
+func TestSlimTriggersMatchSchema(t *testing.T) {
+	want := canonTriggers(t, regexp.MustCompile(`(?s)CREATE TRIGGER events_a[idu]\b.*?\bEND;`).FindAllString(schemaSQL, -1))
+	got := canonTriggers(t, regexp.MustCompile(`(?s)CREATE TRIGGER events_a[idu]\b.*?\bEND;`).FindAllString(slimTriggers, -1))
+	if n := len(regexp.MustCompile(`(?s)CREATE TRIGGER events_a[idu]\b.*?\bEND;`).FindAllString(slimTriggers, -1)); n != 3 {
+		t.Fatalf("slimTriggers 应有 3 条触发器，实际 %d", n)
+	}
+	if got != want {
+		t.Fatalf("slimTriggers 与 schema.sql 去 trgm 后的版本不一致（手抄副本漂了）\n--- slim\n%s\n--- schema - trgm\n%s", got, want)
+	}
+}
+
+// canonTriggers 把触发器块规范化：去注释、去 events_trgm 语句、空白收成单空格。
+func canonTriggers(t *testing.T, blocks []string) string {
+	t.Helper()
+	var out []string
+	for _, blk := range blocks {
+		var cur string
+		var stmts []string
+		for _, line := range strings.Split(blk, "\n") {
+			t := strings.TrimSpace(line)
+			if t == "" || strings.HasPrefix(t, "--") {
+				continue
+			}
+			cur += " " + t
+			if strings.HasSuffix(t, ";") {
+				stmts = append(stmts, cur)
+				cur = ""
+			}
+		}
+		for _, st := range stmts {
+			if strings.Contains(st, "events_trgm") {
+				continue // 瘦身版就是把它拿掉
+			}
+			out = append(out, strings.Join(strings.Fields(st), " "))
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func count(t *testing.T, db *DB, table string) int {

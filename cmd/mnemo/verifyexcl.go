@@ -149,11 +149,17 @@ func appendExcludeFile(path string, ids []string) ([]string, error) {
 	if len(added) == 0 {
 		return nil, nil
 	}
+	// 表是人工编辑的：末尾没换行时直接追加会粘到最后一行上，两条一起失效
+	// （前缀匹配依旧"看着正常"）。先补换行再追加。
+	sep := ""
+	if len(old) > 0 && old[len(old)-1] != '\n' {
+		sep = "\n"
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := f.WriteString(buf.String()); err != nil {
+	if _, err := f.WriteString(sep + buf.String()); err != nil {
 		f.Close()
 		return nil, err
 	}

@@ -186,8 +186,9 @@ func benchAutoCmd() *cobra.Command {
 			//    （SaveBenchResults 先删同组再插，且与地板同 set/tier/mode，事后无法分辨哪行是实验值）。
 			if excludeSince != "" && !promoteLive {
 				fmt.Fprintf(out, "⚠ 冻结口径（--exclude-since %s）是对照实验：成绩留在快照里，**不搬回活库**（搬回去会顶掉地板行）\n", excludeSince)
-				fmt.Fprintf(out, "  快照：%s（要用这组数，加 --promote 再跑；或直接用该快照库看）\n", snap)
-				pruneBenchSnapshots(dir, 2, snap, dbPath)
+				// 不搬回就没有 bench_results 引用，下一轮普通 bench auto 会把这份快照当第 3 份清掉。
+				// 所以这条分支不动清理，并把宿命写出来。
+				fmt.Fprintf(out, "  快照：%s（要留数就先 --promote 或自己备份：没进活库的快照会在后续评测里被清掉）\n", snap)
 				return nil
 			}
 			live, err := store.Open(dbPath)

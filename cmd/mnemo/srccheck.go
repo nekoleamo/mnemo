@@ -217,13 +217,33 @@ func excludeContaminationCheck(warn, ok func(string, ...any), db *store.DB, dir 
 		return
 	}
 	var since int64
-	if err := db.R().QueryRow(`SELECT COALESCE(MAX(created_at),0) FROM bench_results
-		WHERE COALESCE(mnemo_version,'') <> ''
-		  AND COALESCE(db_snapshot,'') <> ''
-		  AND db_snapshot <> ?1`, db.Path()).Scan(&since); err != nil {
-		warn("排除表体检：读不到最近一次搬进活库的评测地板（%v）→ 跳过「新会话含题面」判断", err)
+	// 写入侧存的是 filepath.Abs(dbPath)（benchProvenance），而 db.Path() 原样返回打开时的路径：
+	// `--db ./mnemo.db` 时两边字面不等，窗口又会被推到当下、体检空转（2026-12-12 审查）。
+	// SQLite 没有 path 归一函数，所以按快照路径分组取回，在 Go 侧比较。
+	rows, qerr := db.R().Query(`SELECT db_snapshot, MAX(created_at) FROM bench_results
+		WHERE COALESCE(mnemo_version,'') <> '' AND COALESCE(db_snapshot,'') <> ''
+		GROUP BY db_snapshot`)
+	if qerr != nil {
+		warn("排除表体检：读不到最近一次搬进活库的评测地板（%v）→ 跳过「新会话含题面」判断", qerr)
 		return
 	}
+	livePath := cleanAbs(db.Path())
+	for rows.Next() {
+		var snap string
+		var at int64
+		if serr := rows.Scan(&snap, &at); serr != nil {
+			rows.Close()
+			warn("排除表体检：读地板行失败（%v）→ 跳过「新会话含题面」判断", serr)
+			return
+		}
+		if cleanAbs(snap) == livePath {
+			continue // 活库上的例行 --save 不是地板来源
+		}
+		if at > since {
+			since = at
+		}
+	}
+	rows.Close()
 	if since == 0 {
 		// 显式「无参照」而不是静默绿：新库 / CI 必然走到这里，但读者要知道这条没判。
 		ok("排除表体检：库里没有搬进活库的地板行（无参照）→ 跳过「新会话含题面」判断（先跑一次 bench auto 钉地板）")
@@ -408,4 +428,12 @@ func shortIDList(ids []string, n int) string {
 		out[i] = shortSession(ids[i])
 	}
 	return strings.Join(out, "、") + fmt.Sprintf(" 等 %d 条", len(ids))
+}
+
+// cleanAbs 路径归一（比较"是不是同一份库"用）：能 Abs 就 Abs，再做 Clean。
+func cleanAbs(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return filepath.Clean(p)
 }

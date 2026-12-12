@@ -80,6 +80,26 @@ func TestAppendExcludeFile(t *testing.T) {
 	}
 }
 
+// TestAppendExcludeFileNoTrailingNewline 人工编辑的表末尾没换行时，追加不得粘到最后一行上
+// （两条一起失效，而前缀匹配依旧"看着正常"）。
+func TestAppendExcludeFileNoTrailingNewline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "exclude-sessions.txt")
+	if err := os.WriteFile(path, []byte("01a00005  # 老条目无结尾换行"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appendExcludeFile(path, []string{"01a000c1-aaaa-bbbb-cccc-dddd000000c1"}); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := os.ReadFile(path)
+	lines := strings.Split(strings.TrimRight(string(body), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("应变成两行（少了换行就粘成一行）：\n%q", body)
+	}
+	if !strings.HasPrefix(lines[0], "01a00005") || !strings.HasPrefix(lines[1], "01a000c1") {
+		t.Fatalf("原条目与新条目都要各自成行：\n%q", body)
+	}
+}
+
 // TestArchiveExcludes a7：归档的三道闸（.gitignore 未覆盖就拒绝 / dry-run 不落盘 / --apply 才搬）。
 //
 // 表不入库，搬错一次就只剩 .bak 能救，所以三件事都必须有用例盯着。

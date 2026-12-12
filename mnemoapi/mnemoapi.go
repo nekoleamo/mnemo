@@ -94,10 +94,17 @@ func Recall(ctx context.Context, r *Recaller, query string, opt Options) ([]Hit,
 //
 // 内嵌方(gah)用它把索引裁到"中文 bigram + 英文词法"两套:实测全库里 events_trgm
 // 占 234 MiB / 19.2%,而 gah 的检索目标(找会话)由 cjk 覆盖。用户自己的库不走这条。
+//
+// 两件宿主需要知道的事:
+//   - 不用再设 MNEMO_LANE_TRGM=0：retrieve.New 探一次表，缺 events_trgm 时子串路自动关
+//     （以前会每次召回发 2~6 条必败查询，错在 alive>0 时被丢弃）；
+//   - DROP 不会让文件变小，要真吐回磁盘得自己跑一次 VACUUM（整库重写 + 两倍盘）。
 func SlimIndex(db *DB) error { return db.SlimIndex() }
 
 // HasTrgm 报告 events_trgm 是否还在(契约测试用:内嵌库必须为 false)。
-func HasTrgm(db *DB) bool { return db.HasTrgm() }
+//
+// 带 error:句柄坏了也返回 false 的话,「必须为 false」就成了空转的断言。
+func HasTrgm(db *DB) (bool, error) { return db.HasTrgm() }
 
 // Bigrams 中文 bigram 预切(与引擎写入 notes/pages 时**同一份实现**)。
 //
