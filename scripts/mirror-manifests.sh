@@ -18,6 +18,8 @@
 #
 # 环境：
 #   GITEE_TOKEN  Gitee 令牌（勾 projects）；缺了直接报错退出，不静默跳过。
+#                **只用于 Gitee**：--github 分支绝不注入它（用 gh auth setup-git / osxkeychain），
+#                否则等于把 Gitee 令牌发给 GitHub，且 URL 内嵌凭据会让 clone 直接 128。
 #   GITEE_USER   默认 null_593_5354。
 #   GH_TOKEN     只在没给 --dir 时用来下载 release 资产（gh CLI 自己认）。
 #
@@ -89,7 +91,12 @@ publish() {
   # 公开读、令牌写：dry 模式（没有令牌）也要能 clone 下来判断"是不是已经是这一版"。
   url="${mirror_base}/${user}/${repo}.git"
   push_url="$url"
-  if [ -n "${GITEE_TOKEN:-}" ] && [[ "$mirror_base" == https://* ]]; then
+  # 令牌**只能**给 Gitee：--github 分支用当前 git 凭据（gh auth setup-git / osxkeychain）。
+  # 2026-12-13 审查 high：旧条件只判「有令牌且是 https」，不判 host 也不判镜像地址，
+  # 于是 `GITEE_TOKEN=… scripts/mirror-manifests.sh v… --github` 会把 Gitee 令牌拼成
+  # https://user:<TOKEN>@github.com/...（A 家令牌发给 B 家）；而 URL 内嵌凭据被拒后 git
+  # 不再咨询 credential helper，--github 在 clone 步必败（本地 401 mock 实测退出 128）。
+  if [ -n "${GITEE_TOKEN:-}" ] && [ "$host" = "gitee" ] && [[ "$mirror_base" == https://*gitee* ]]; then
     push_url="${mirror_base/https:\/\//https://${user}:${GITEE_TOKEN}@}/$user/${repo}.git"
     url="$push_url"
   fi
