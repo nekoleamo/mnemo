@@ -104,59 +104,6 @@
 - **清单渲染先出 GitHub 版再出 Gitee 版**：`--mirror gitee` 只写 `packaging-gitee/`，v0.5.9 那轮后面那条
   `diff` 对不存在的 `packaging/mnemo.rb` 报错，整步失败 → tap/bucket 停在上一版（已手工补齐）。
 
-## v0.5.9 · 2026-12-10
-
-这一版修的是「评测口径会静默失效」与「排除表没有维护机制」，顺带把 v0.5.8 发货时实测出的
-三处发布链缺陷正式发出来（它们在 main 上修好过，但从未跑过真 tag）。**召回行为与库结构都没动**
-（schema 仍 v23，`recall` / `inject` 的 SQL 与输出逐字不变）。
-
-- **排除表不再静默失效**（评测口径，用户可见）：`bench` 家族的排除表默认值是**相对路径**，
-  换个 cwd 就是 19 条排除全部静默生效不了，分数被"逐字抢答"压低却看不出原因。现在
-  `bench auto` 把排除表解析成**绝对路径**（优先用 `eval-sets.txt` 所在目录）并沿 `sweep` → `eval`
-  透传；显式给了路径却读不到时打一行 ⚠ 并标明"本轮不可归因"，**退出码仍是 0**
-  （后台评测不能因为体检失败而整体失败）。`recall` / `inject` 不带该旗标时保持安静。
-  `bench calibrate` 吃同一个坑（权重会建在污染分母上），一并告警。
-- **`bench auto` / `bench sweep` 支持 `--exclude-since`**（评测口径，对照实验用）：把"语料冻结到
-  某一时刻"的口径往下透传。**不落库**：落库行不新增 mode，也不动 schema —— 它只服务
-  "冻结语料 vs 现行语料"的一次性对照。
-- **排除表追加有了真值拦截**（`bench verify --append-excludes`）：以前只跳过**该条查询自己**的
-  真值，A 题的脏候选完全可以是 B 题的真值 —— 2026-12-10 实测 4 条真值被追进排除表，
-  multi-pages 整套 R@8 上限被锁在 0.955。现在按 `--expect-dir` 读全部在册集，命中任何一套真值的
-  候选一律不追加，并打出一共拦了几条；备份从滚动覆写的单个 `.bak` 改成 `.bak-YYYYmmdd-HHMM`。
-- **`mnemo doctor` 新增两条排除表体检**（都是**只报不写**）：
-  ① 「含题面但未排除」—— 时间窗 = 最近一次带版本印记的地板行之后的新会话（实测 7 个会话 /
-  0.53 MB），判据沿用 `bench contaminate`（同一会话逐字含 ≥2 条题面），实现改成"一次取窗口正文 +
-  内存比对"（实测 77 ms 级，不把 2.4 s 的体检拖成 3.7 s），库无地板行 / 窗口过大都显式说明；
-  ② 「僵尸排除条目」—— 按前缀在当前库**查无此会话**的条目，三态分开报（活 / 软删 / 查无此会话），
-  **软删一律只报不搬**（行还在、源文件可能被游标重写回）。
-- **排除表归档**（`bench verify --archive-excludes`，默认 dry-run，加 `--apply` 才写）：只搬
-  "查无此会话"的僵尸条目进 `exclude-sessions.archive.txt`，归档行自带
-  `<id>  # 归档日期 · 原注=… · 当期条目数=N`（表不入库，这是唯一能追到当时口径的线索）。
-  写前备份带时分；**硬前置**是归档文件已被 `.gitignore` 覆盖，未覆盖直接拒绝运行。
-- **仓库卫生 / 防泄露**：`.gitignore` 原来只忽略精确名 `bench/golden/exclude-sessions.txt`，
-  `git check-ignore bench/golden/exclude-sessions.archive.txt` 实测返回 1 —— 归档文件一建就会被
-  git 跟踪，把真实会话 id 提交进公开仓（2026-11-28 清洗移出的正是它）。规则已扩成
-  `bench/golden/exclude-sessions*.txt*`，并把 `git ls-files bench/golden/` 断言接进
-  `scripts/check-docs-consistency.py`（第 9 项）。现役表同时按年份加注释分节（解析器只跳 `#` 行）。
-- **评测口径的一次对照实验（未合入）**：把「排除在融合之后才剔」改成在通道层剔的两个变体
-  （A = 剔除提前、深度仍 200；B = 只把候选深度提到 200+len(Exclude)）在 8 套会话集 × 2 档上各跑一遍
-  （全程 `--save` 关着）：B 的 16/16 格与基线逐格相同，A 有 10/16 格变动且 paraphrase-60 / notes-20
-  两档都掉 @1 → 按「任何一套掉分即回滚」处理，**本轮不进版本**。这是评测口径的实验记录，
-  线上 `recall` / `inject` 的 SQL 与行为逐字不变；数据与判据见 `docs/方法-评测与调参.md`。
-- **发布链三处真缺陷**（用户可见的部分只有一个：官网版本号）：
-
-- **Gitee 附件镜像实际上传不上去**：新建 Release 时那句提示写进了 stdout，被
-  `id="$(release_id)"` 一并捕获 → 后续请求的 URL 里掺了整句中文，curl 报
-  `Malformed input to a URL function`；而前几步都是 `|| true`，于是日志看上去像
-  "清理旧版本成功、上传全失败"。现在提示走 stderr，id 只认纯数字。
-- **主仓 refs 镜像会删掉 Gitee 的 main**：tag 触发的 checkout 是 detached HEAD，本地没有
-  `refs/heads/main`，`--prune` 把远端 main 当成"本地已删"，Gitee 直接拒（`refusing to delete
-  the current branch`）。现在 push 前先把远端 heads 抓成本地同名 ref。
-- **`release: published` 触发不了 Pages**：用 `GITHUB_TOKEN` 建的 release 不会再派发新的
-  workflow run（防递归），站点版本号会一直停在上一个 tag —— v0.5.7 里那条"发版重建"其实是假修。
-  现在 release job 末尾显式 `gh workflow run pages.yml`（补 `actions: write`），
-  pages.yml 也补上 `workflow_dispatch`。
-
 ## 差账：别拿错数当基线
 
 - **LoCoMo `@1 323→482` 是假的**。v0.4.4 记的那笔外部集收益来自**覆盖率跨查询串味 bug**
@@ -169,6 +116,7 @@
 
 | 版本 | 日期 | 一句话 |
 |---|---|---|
+| v0.5.9 | 2026-12-10 | 排除表不再静默失效（绝对路径透传、真值拦截、一键归档僵尸）+ `--exclude-since` 对照口径 + 发布链三处真缺陷 |
 | v0.5.8 | 2026-12-09 | 修「提示与门禁会说谎」：过期成绩按集种类重跑、doc 集不再按会话数判过期、Scoop 真装、Gitee 走 HTTPS 令牌 |
 | v0.5.7 | 2026-12-09 | 文档层不再被 `.pi/`/`.backups/`/`site/` 抢答（升级需重建 doc 索引）；`doc-30` 入册；官网 + Pages；国内四渠道镜像 |
 | v0.5.6 | 2026-12-09 | `doctor` 不再为已回滚的 Doc2Query 覆盖率报警；`install.sh` 装完不再假报「找不到安装位」 |
