@@ -208,8 +208,8 @@ func probeTrgmTable(db *store.DB) bool {
 	if db == nil || db.R() == nil {
 		return true // 探不了就保持旧行为（宁可多发查询，也不要静默关功能）
 	}
-	// 走 store.HasTrgm（2026-12-12 审查）：谓词只留一份，否则这里的 SQL 与那个
-	// 契约断言会漂（同一个库两份判定说不同的话）。错误仍然归 true（探不了宁可多发）。
+	// 复用 store.HasTrgm（2026-12-13 审查）：retrieve 不在这里写 SQL，判定只留 store
+	// 那一份（同一库两份谓词会各说各话）。错误归 true：探不了宁可多发查询。
 	has, err := db.HasTrgm()
 	if err != nil {
 		return true

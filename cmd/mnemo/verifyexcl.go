@@ -306,10 +306,6 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 		fmt.Fprintf(out, "\n（dry-run：没写任何文件。确认后加 --apply 搬到 %s）\n", filepath.Base(arch))
 		return nil
 	}
-	move := make(map[string]bool, len(missing))
-	for _, id := range missing {
-		move[id] = true
-	}
 	// 从现役表里逐行删（保留分节头与其余注释原样，不重建文件）
 	raw, err := os.ReadFile(abs)
 	if err != nil {
@@ -321,9 +317,20 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 	}
 	// 先写归档、再动现役表：反过来的话，归档写失败时那些条目在本表里已没了，
 	// 只剩 .bak 能救（2026-12-12 审查）。
-	if err := appendArchive(arch, entries, missing, len(ids)-len(missing)); err != nil {
+	//
+	// 裁剪集合必须用 appendArchive **实际写入**的 id（2026-12-13 审查）：归档里已经有的
+	// 条目这次不重写，但若照 missing 全量裁现役表，那些 id 就只剩归档里那一份；一旦
+	// 去重判定误命中（例如分节里手写的说明行首 token 恰好是某 id 的前缀），条目就会
+	// 两边都不在 —— 永久丢。
+	written, err := appendArchive(arch, entries, missing, len(ids))
+	if err != nil {
 		return fmt.Errorf("写归档失败，现役表未改（数据原样）：%w", err)
 	}
+	move := make(map[string]bool, len(written))
+	for _, id := range written {
+		move[id] = true
+	}
+	// 从现役表里逐行删（保留分节头与其余注释原样，不重建文件）
 	var kept []string
 	for _, line := range strings.Split(string(raw), "\n") {
 		t := strings.TrimSpace(line)
@@ -342,7 +349,7 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 	// 打印**实际写入的备份名**（writeBackup 重名时会加 -2/-3，重算时间字符串会指向
 	// 一份别人刚才覆盖过的文件）。
 	fmt.Fprintf(out, "已搬走 %d 条 → %s（现役 %d 条；现役表备份 %s）\n",
-		len(missing), filepath.Base(arch), len(ids)-len(missing), filepath.Base(bakName))
+		len(written), filepath.Base(arch), len(ids)-len(written), filepath.Base(bakName))
 	return nil
 }
 
@@ -375,7 +382,7 @@ func writeBackup(path string, data []byte) (string, error) {
 //
 // 重建成"前言 + 各年分节"的规范形态（而不是就地插行）：文件很短，宁可重写也不要
 // 在插入点附近打洞 —— 那份逻辑写错一次就会把历史条目吞掉。
-func appendArchive(arch string, entries []excludeEntry, missing []string, remain int) error {
+func appendArchive(arch string, entries []excludeEntry, missing []string, total int) ([]string, error) {
 	note := make(map[string]string, len(entries))
 	for _, e := range entries {
 		note[strings.ToLower(e.ID)] = e.Note
@@ -383,7 +390,7 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 	year := fmt.Sprintf("# --- %d ---", time.Now().Year())
 	old, err := os.ReadFile(arch)
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		return nil, err
 	}
 	pre := []string{
 		"# 排除表归档：只收「当前库查无此会话」的僵尸条目（软删不算）。",
@@ -415,18 +422,23 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 	day := time.Now().Format("2006-01-02")
 	// 去重（2026-12-12 审查）：归档行首是 shortSession(id)。重跑/重试会把同一批 id
 	// 再写一遍，历史表就开始长重复行。按前缀认（归档里存的就是短 id）。
+	//
+	// 只收 **id 形状** 的行首（2026-12-13 审查）：以前任何行首 token 都收，分节里夹一句
+	// 手写说明（`01gone00 说明：…` 尚可，但 `01gone00xx`）就可能把同前缀的真条目误判成
+	// 已归档，调用方旧代码又把它从现役表删掉 —— 两边都不在。
 	archived := make(map[string]struct{}, len(sections))
 	for _, ls := range sections {
 		for _, ln := range ls {
-			if f := strings.Fields(ln); len(f) > 0 {
+			if f := strings.Fields(ln); len(f) > 0 && isShortSessionID(f[0]) {
 				archived[strings.ToLower(f[0])] = struct{}{}
 			}
 		}
 	}
+	var written []string
 	for _, id := range missing {
 		dup := false
 		for pre := range archived {
-			if pre != "" && strings.HasPrefix(strings.ToLower(id), pre) {
+			if strings.HasPrefix(strings.ToLower(id), pre) {
 				dup = true
 				break
 			}
@@ -434,6 +446,10 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 		if dup {
 			continue
 		}
+		written = append(written, id)
+	}
+	remain := total - len(written)
+	for _, id := range written {
 		ctx := "归档 " + day + " · 当期条目数=" + strconv.Itoa(remain)
 		if n := note[id]; n != "" {
 			ctx = "归档 " + day + " · 原注=" + n + " · 当期条目数=" + strconv.Itoa(remain)
@@ -456,20 +472,51 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 			b.WriteString(ln + "\n")
 		}
 	}
-	// 归档表是唯一的历史记录（不入库）：重写前先留备份，再 tmp+rename 原子替换 ——
-	// 直接 os.WriteFile 中途被打断会留下半截表，历史条目就永久丢了（2026-12-12 审查）。
+	// 归档表是唯一的历史记录（不入库）：重写前先留备份，再 tmp+fsync+rename ——
+	// 直接 os.WriteFile 中途被打断会留下半截表；只 rename 不 fsync 时掉电可能让
+	// rename 先生效、内容还没落盘，历史条目就永久丢了（2026-12-13 审查）。
 	if len(old) > 0 {
 		if _, berr := writeBackup(arch, old); berr != nil {
-			return berr
+			return nil, berr
 		}
 	}
-	tmp := arch + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
-		return err
+	// tmp 名带 pid：两个进程同时归档时不互踩（重名会让一方把另一方的半成品 rename 走）。
+	tmp := arch + ".tmp-" + strconv.Itoa(os.Getpid())
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.WriteString(b.String()); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return nil, err
 	}
 	if err := os.Rename(tmp, arch); err != nil {
 		_ = os.Remove(tmp)
-		return err
+		return nil, err
 	}
-	return nil
+	return written, nil
+}
+
+// isShortSessionID 归档表行首 token 像不像 shortSession(id)：只认 `[0-9a-f-]` 且至少 8 位。
+// 判据窄一点没关系 —— 认不出的行只是不参与去重，宁可多写一行也不误删现役条目。
+func isShortSessionID(tok string) bool {
+	if len(tok) < 8 {
+		return false
+	}
+	for _, r := range strings.ToLower(tok) {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r == '-') {
+			return false
+		}
+	}
+	return true
 }

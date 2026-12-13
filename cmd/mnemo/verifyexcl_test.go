@@ -116,7 +116,7 @@ func TestArchiveExcludes(t *testing.T) {
 	defer db.Close()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "exclude-sessions.txt")
-	body := "# --- 2026 ---\n01cli000  # 活会话\n01gone00  # 早就 forget 掉的\n"
+	body := "# --- 2026 ---\n01cli000  # 活会话\n01de0000  # 早就 forget 掉的\n"
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestArchiveExcludes(t *testing.T) {
 	if err := archiveExcludes(&buf, db, path, false, false); err != nil {
 		t.Fatalf("dry-run: %v", err)
 	}
-	if !strings.Contains(buf.String(), "01gone00") || !strings.Contains(buf.String(), "--apply") {
+	if !strings.Contains(buf.String(), "01de0000") || !strings.Contains(buf.String(), "--apply") {
 		t.Fatalf("dry-run 应列出将搬的条目并提示 --apply：\n%s", buf.String())
 	}
 	if got, _ := os.ReadFile(path); string(got) != body {
@@ -171,7 +171,7 @@ func TestArchiveExcludes(t *testing.T) {
 		t.Fatalf("apply: %v", err)
 	}
 	got, _ := os.ReadFile(path)
-	if strings.Contains(string(got), "01gone00") || !strings.Contains(string(got), "01cli000") {
+	if strings.Contains(string(got), "01de0000") || !strings.Contains(string(got), "01cli000") {
 		t.Fatalf("搬走后应只剩活条目：\n%s", got)
 	}
 	if n := len(evalExcludes(path)); n != 1 {
@@ -181,7 +181,7 @@ func TestArchiveExcludes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("归档文件没写出来：%v", err)
 	}
-	if !strings.Contains(string(arch), "01gone00") || !strings.Contains(string(arch), "原注=早就 forget 掉的") {
+	if !strings.Contains(string(arch), "01de0000") || !strings.Contains(string(arch), "原注=早就 forget 掉的") {
 		t.Fatalf("归档行必须自带上下文：\n%s", arch)
 	}
 	// 打印的备份名必须是 writeBackup 实际写的那个（重名时它会加 -2/-3）。
@@ -189,12 +189,28 @@ func TestArchiveExcludes(t *testing.T) {
 	if len(baks) != 1 || !strings.Contains(buf.String(), filepath.Base(baks[0])) {
 		t.Fatalf("输出里的备份名应与实际文件一致（实际 %v）：\n%s", baks, buf.String())
 	}
-	// 归档去重：同一批 id 再归档一次不得重复写行（重试/重跑是常态）。
-	if err := appendArchive(excludeArchivePath(path), nil, []string{"01gone00-aaaa-bbbb-cccc-dddd00000000"}, 0); err != nil {
+	// 归档去重：同一批 id 再归档一次不得重复写行（重试/重跑是常态），
+	// 且必须报告「实际写入 0 条」—— 调用方靠它决定从现役表裁哪些（2026-12-13 审查）。
+	done, err := appendArchive(excludeArchivePath(path), nil, []string{"01de0000-aaaa-bbbb-cccc-dddd00000000"}, 1)
+	if err != nil {
 		t.Fatalf("appendArchive 重复归档: %v", err)
 	}
-	if arch2, _ := os.ReadFile(excludeArchivePath(path)); strings.Count(string(arch2), "01gone00") != 1 {
+	if len(done) != 0 {
+		t.Fatalf("已归档的 id 不该再算写入：%v", done)
+	}
+	if arch2, _ := os.ReadFile(excludeArchivePath(path)); strings.Count(string(arch2), "01de0000") != 1 {
 		t.Fatalf("归档重复写入了同一批 id：\n%s", arch2)
+	}
+	// 分节里的手写说明行（行首不是 id 形状）不得把同前缀的真条目误判成「已归档」。
+	if err := os.WriteFile(excludeArchivePath(path), []byte("# --- 2025 ---\n2026-11 批次：手动补的\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done, err = appendArchive(excludeArchivePath(path), nil, []string{"2026-11-aaaa-bbbb-cccc-dddd00000000"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(done) != 1 {
+		t.Fatalf("说明行不是 id，不该阻止归档：写入 %v", done)
 	}
 	if !strings.Contains(string(arch), "# --- "+strconv.Itoa(time.Now().Year())+" ---") {
 		t.Fatalf("归档应按年份分节：\n%s", arch)
@@ -216,14 +232,14 @@ func TestArchiveExcludes(t *testing.T) {
 	// 6) 「表与本库无关」护栏：一条活/软删都匹配不到 → 拒绝（--force 才放行），
 	//    以前对着空库 --apply 会把整张现役表搬空（只剩分节头）。
 	path2 := filepath.Join(dir, "exclude-sessions-2.txt")
-	if err := os.WriteFile(path2, []byte("01gone00\n"), 0o644); err != nil {
+	if err := os.WriteFile(path2, []byte("01de0000\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	buf.Reset()
 	if err := archiveExcludes(&buf, db, path2, true, false); err == nil || !strings.Contains(err.Error(), "一条都匹配不到") {
 		t.Fatalf("全不匹配时应拒绝：%v", err)
 	}
-	if got, _ := os.ReadFile(path2); string(got) != "01gone00\n" {
+	if got, _ := os.ReadFile(path2); string(got) != "01de0000\n" {
 		t.Fatalf("拒绝时不得改表：%s", got)
 	}
 	if !strings.Contains(buf.String(), "库：") {

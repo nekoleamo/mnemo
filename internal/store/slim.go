@@ -3,7 +3,6 @@ package store
 import (
 	"database/sql"
 	"fmt"
-	"strings"
 )
 
 // slimDDL 把 events_trgm 那一套(虚拟表 + 三条触发器里的 trgm 语句)换成只维护 events_fts 的版本。
@@ -22,34 +21,41 @@ DROP TRIGGER IF EXISTS events_au;
 DROP TABLE IF EXISTS events_trgm;
 `
 
-// slimTriggers 与 schema.sql 里的三条触发器逐句对应,只是去掉 trgm 的 INSERT。
-const slimTriggers = `
+// slimTriggerAI / AD / AU 与 schema.sql 里的三条触发器逐句对应,只是去掉 trgm 的 INSERT。
+//
+// 写成三个常量而不是一段长文本再“按名字拆”（2026-12-13 审查 low）：拆分靠
+// `blk[:IndexAny(blk, " \n")]`，块里没有空白时下标 -1 直接 panic —— 而这是包初始化期、
+// 无 recover，整个二进制起不来；且以后往长文本里插一行含 “CREATE TRIGGER” 的注释就会被
+// 切成假触发器，RepairSchema 会把它当真 DDL 装进用户的库。名字与 DDL 现在同一处登记。
+const slimTriggerAI = `
 CREATE TRIGGER events_ai AFTER INSERT ON events BEGIN
   INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
 END;
+`
+
+const slimTriggerAD = `
 CREATE TRIGGER events_ad AFTER DELETE ON events BEGIN
   INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
 END;
+`
+
+const slimTriggerAU = `
 CREATE TRIGGER events_au AFTER UPDATE OF text, text_norm ON events BEGIN
   INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
   INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
 END;
 `
 
-// slimTriggersByName 把 slimTriggers 按触发器名拆开：repair 在瘦身库要把缺的触发器
-// 补成**瘦身版**（装回原版 = 写入时 `no such table: events_trgm`，2026-12-12 审查）。
-var slimTriggersByName = func() map[string]string {
-	out := map[string]string{}
-	for _, blk := range strings.Split(slimTriggers, "CREATE TRIGGER ") {
-		blk = strings.TrimSpace(blk)
-		if blk == "" {
-			continue
-		}
-		name := blk[:strings.IndexAny(blk, " \n")]
-		out[name] = "CREATE TRIGGER " + blk
-	}
-	return out
-}()
+// slimTriggers 三条按 schema.sql 的顺序拼接（一次性建出全部触发器）。
+const slimTriggers = slimTriggerAI + slimTriggerAD + slimTriggerAU
+
+// slimTriggersByName 按触发器名给 repair 用：瘦身库缺哪条就补**瘦身版**
+// （装回原版 = 写入时 `no such table: events_trgm`，2026-12-12 审查）。
+var slimTriggersByName = map[string]string{
+	"events_ai": slimTriggerAI,
+	"events_ad": slimTriggerAD,
+	"events_au": slimTriggerAU,
+}
 
 // SlimIndex 删掉 events_trgm 与它的触发器,只留 events_fts + events_cjk(幂等)。
 //
@@ -131,14 +137,13 @@ func (d *DB) HasTrgm() (bool, error) {
 	if q == nil {
 		return false, fmt.Errorf("HasTrgm: 库句柄未打开(只读连接也没拿到)")
 	}
-	var n int
-	if err := q.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE name='events_trgm'").Scan(&n); err != nil {
-		return false, fmt.Errorf("HasTrgm: %w", err)
-	}
-	return n > 0, nil
+	return hasTrgmTable(q)
 }
 
 // hasTrgmTable 库里还有 events_trgm 吗（ensureSchema 阶段只有 *sql.DB，所以不走 HasTrgm）。
+//
+// 谓词只此一份（2026-12-13 审查）：HasTrgm 以前不带 type，这里带 type='table'，同一个库
+// 两份判定可以各说各话。fts5 虚表下两者等价，但不该靠“当前恰好等价”维持。
 //
 // 错误必须如实返回：“查不了”≠“没表”—— 拒回 false 会让调用方静默跳过本该做的回填，
 // 还把版本印记推进到新值，下次也不再重试（2026-12-12 审查）。

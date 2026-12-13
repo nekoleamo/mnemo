@@ -7,6 +7,36 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## 未发布（目标 v0.5.12）
+
+发布说明：`docs/releases/v0.5.12.md`（待发）。检索算法与库结构没动（schema 仍 v23）——
+这一版是评测口径与排除表的安全护栏，其中一条是**破坏性**的。
+
+**用户可见**
+
+- **`bench eval --save` 配 `--exclude-since` 时 `--mode` 必须以 `since-` 开头**（破坏性）：
+  以前只挡 `mode=''`，非空同名组（例如 `--mode fix`）仍会被先删后插、把真实成绩顶掉。
+  `bench sweep` 自动生成的组名从 `since-<日期>` 改成 `since-<日期-时分>`，同一天两次不同
+  时间窗的对照不再互相覆盖。
+- **体检 / 趋势 / 文档表只认默认 mode**：`doctor`、`/trend`、`--write-doc` 不再把实验口径
+  （`mode=since-…`、`--mode fix --save`）当成现值。若你以前用 `--promote` 把 since 行搬进
+  活库，它们会从“当前成绩”里消失（数据仍在，`bench baseline` 里按 mode 单列）。
+- **新增 `bench verify --append-excludes --allow-no-truth`**：真值前缀读到 0 个时默认拒绝
+  写盘（零保护下追加的候选可能含其它题的真值，等于删掉它们的上限），要写必须显式承认代价。
+- **`bench verify --archive-excludes`**：排除表为空 / 只剩注释时不再误报「指错库」而拒绝；
+  归档表重写改成「先备份 → tmp+fsync+rename」，同一批 id 不重复写，且只把**实际写入**归档的
+  条目从现役表搬走（以前两边集合可以不一致）。
+- **内嵌方（`mnemoapi`）**：`SlimIndex()` 的短路判据现在包含三条触发器形态 —— 瘦身库丢了
+  触发器会自己修回来；注释里补了完整回滚步骤（删 `meta.index_slim` → 删瘦身触发器 →
+  `mnemo db repair` → `INSERT INTO events_trgm(events_trgm) VALUES('rebuild')`）。
+- **`doctor` 的排除表体检**：地板行身份改用 `sameFile`（软链 / 相对路径不再漏判），扫表出错
+  不再当成「没有地板行」。
+
+**地板**：这一版**未重钉**。库里现有地板行都带 `mnemo_version=v0.5.11`，而 `bench baseline`
+按当前二进制取同版本行 —— 在 v0.5.12 下会报「没有当前版本的成绩」。要出新地板：
+`mnemo bench auto --all --tiers base,pro` 再 `--promote`，随后 `--write-doc` 回写
+`docs/实测与基线.md`（一次跑完 9 套 × 2 档，别手抄）。
+
 ## v0.5.11 · 2026-12-12
 
 发布说明：`docs/releases/v0.5.11.md`。检索算法与库结构没动（schema 仍 v23）：给内嵌方开了
