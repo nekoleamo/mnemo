@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 把 Homebrew / Scoop 清单渲染好并提交到 Gitee 的 tap / bucket（可单独重跑）。
+# 把 Homebrew / Scoop 清单渲染好并提交到 tap / bucket（Gitee 默认，`--github` 推 GitHub；可单独重跑）。
 #
 # 为什么单独成脚本（2026-12-11 审查 medium）：这段逻辑原来只活在 release.yml 的 job 里，
 # 而 v0.5.9 实测那一轮它在「渲染清单」这步挂了（`--mirror gitee` 只写 packaging-gitee/，
@@ -7,9 +7,14 @@
 # 想补就得重跑整个 workflow run，而 `gh run rerun --job` 在 run 未结束时直接拒绝。
 # 有了它，错过的清单一条命令补：
 #
-#   GITEE_TOKEN=… scripts/mirror-manifests.sh v0.5.9              # 现下资产 → 渲染 → 提交
+#   GITEE_TOKEN=… scripts/mirror-manifests.sh v0.5.9              # 现下资产 → 渲染 → 提交 Gitee
 #   GITEE_TOKEN=… scripts/mirror-manifests.sh v0.5.9 --dir /tmp/a # 用已下载的资产
-#   scripts/mirror-manifests.sh v0.5.9 --dir /tmp/a --dry         # 只渲染 + 打印，不推
+#   scripts/mirror-manifests.sh v0.5.9 --github                   # 提交 GitHub 的 tap / bucket
+#   scripts/mirror-manifests.sh v0.5.9 --dir /tmp/a --github --dry # 只渲染 + 打印，不推
+#
+# 为什么两条渠道都要：**渠道不一起更新 = 一半用户装到旧版**（2026-12-13 实测：
+# v0.5.12 发完 GitHub 的 tap/bucket 还停在 0.5.11，CI 只镜像 Gitee 那两份）。
+# GitHub 侧用当前 git 凭据（`gh auth setup-git` 或 osxkeychain）推，不接收令牌参数。
 #
 # 环境：
 #   GITEE_TOKEN  Gitee 令牌（勾 projects）；缺了直接报错退出，不静默跳过。
@@ -24,6 +29,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+host="gitee"
 tag="${1:-}"
 case "$tag" in
   v[0-9]*) ;;
@@ -36,6 +42,7 @@ dry=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) dir="${2:?--dir 需要值}"; shift 2 ;;
+    --github) host="github"; shift ;;
     --dry) dry=1; shift ;;
     *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
@@ -45,6 +52,10 @@ user="${GITEE_USER:-null_593_5354}"
 # 镜像基址可覆盖（默认 Gitee）：本地用 file:// 裸仓跑一遍非 dry 路径，才能验到 commit+push
 # 真的发生了 —— `--dry` 不经过那段，2026-12-11 审查的「漏 git add」正是这样漏过去的。
 mirror_base="${MIRROR_BASE:-https://gitee.com}"
+if [ "$host" = "github" ]; then
+  user="${GH_USER:-nekoleamo}"
+  mirror_base="${MIRROR_BASE:-https://github.com}"
+fi
 
 if [ -z "$dir" ]; then
   dir="$(mktemp -d)"
@@ -102,25 +113,26 @@ publish() {
   # 自检根本发现不了。抽脚本时就是漏了这行。
   git -C "$tmp/repo" add "$dst"
   git -C "$tmp/repo" -c user.name="mnemo release bot" -c user.email="noreply@localhost" \
-    commit -q -m "清单: ${tag}（Gitee 版，由 gen-packaging.sh --mirror gitee 渲染）"
+    commit -q -m "清单: ${tag}（$( [ "$host" = github ] && echo "哈希取自 release 的 SHA256SUMS" || echo "Gitee 版，由 gen-packaging.sh --mirror gitee 渲染" )）"
   git -C "$tmp/repo" push -q "$push_url" HEAD
   echo "· ${repo}: 已更新 $dst"
 }
 
-if [ "$dry" = 0 ] && [ -z "${GITEE_TOKEN:-}" ] && [[ "$mirror_base" == *gitee.com* ]]; then
+if [ "$dry" = 0 ] && [ "$host" = "gitee" ] && [ -z "${GITEE_TOKEN:-}" ] && [[ "$mirror_base" == *gitee.com* ]]; then
   echo "缺 GITEE_TOKEN（Gitee → 设置 → 私人令牌，勾 projects）。dry 模式不需要令牌。" >&2
   exit 1
 fi
-[ "$dry" = 1 ] && [ -z "${GITEE_TOKEN:-}" ] && echo "⚠ 没有 GITEE_TOKEN：dry 模式仍能把「该不该推」判出来"
+[ "$host" = "gitee" ] && [ "$dry" = 1 ] && [ -z "${GITEE_TOKEN:-}" ] && echo "⚠ 没有 GITEE_TOKEN：dry 模式仍能把「该不该推」判出来"
 
-publish homebrew-mnemo Formula/mnemo.rb "$dir/packaging-gitee/mnemo.rb"
-publish scoop-mnemo bucket/mnemo.json "$dir/packaging-gitee/mnemo.json"
+if [ "$host" = "github" ]; then
+  publish homebrew-mnemo Formula/mnemo.rb "$dir/packaging/mnemo.rb"
+  publish scoop-mnemo bucket/mnemo.json "$dir/packaging/mnemo.json"
+else
+  publish homebrew-mnemo Formula/mnemo.rb "$dir/packaging-gitee/mnemo.rb"
+  publish scoop-mnemo bucket/mnemo.json "$dir/packaging-gitee/mnemo.json"
+  cat <<'NOTE'
 
-cat <<'NOTE'
-
-GitHub 侧的两份清单不在本脚本里（要另一个仓库的写权限，CI 的 GITHUB_TOKEN 只覆盖本仓）：
-  cp <资产目录>/mnemo.rb   homebrew-mnemo/Formula/mnemo.rb
-  cp <资产目录>/mnemo.json scoop-mnemo/bucket/mnemo.json
-  git -C homebrew-mnemo commit -am "清单: <tag>" && git -C homebrew-mnemo push
-  git -C scoop-mnemo    commit -am "清单: <tag>" && git -C scoop-mnemo    push
+GitHub 侧的两份清单用另一条命令（同一脚本、另一套仓库坐标）：
+  scripts/mirror-manifests.sh <tag> --github     # 需要 github.com/nekoleamo/{homebrew-mnemo,scoop-mnemo} 的写权限
 NOTE
+fi
