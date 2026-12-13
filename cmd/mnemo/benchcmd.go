@@ -498,10 +498,11 @@ func benchEvalCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// 冻结口径是对照实验：mode='' 落库会先删同组再插，把真实地板行顶掉（2026-12-12 审查）。
-			// 要落库就必须显式给一组可区分的 mode。
-			if save && excludeSince != "" && mode == "" {
-				return fmt.Errorf("--save 不能配 --exclude-since 落 mode=''（会顶掉同组地板行）：去掉 --save，或用 --mode since-<日期> 写成可区分的一组")
+			// 冻结口径是对照实验：落库必须用 mode=since-<…> 这一组（2026-12-12 审查）。
+			// 只挡 mode='' 不够：给个非空 mode 仍可能与库里已有的真实组同名（例如 --mode fix），
+			// 那样先删同组再插，实验值照样把真实成绩顶掉。
+			if save && excludeSince != "" && !strings.HasPrefix(mode, "since-") {
+				return fmt.Errorf("--save 配 --exclude-since 时 mode 必须是 since-<…> 开头（否则与真实组同名会被先删后插顶掉）：去掉 --save，或把 --mode 改成 since-<日期>")
 			}
 			// 出题/分析会话自己会把评测查询原样写进正文（写报告、贴清单都会），
 			// 于是"哪个会话提到这句查询"的第一名永远是它们。排除表与 verify 同一份口径。
@@ -1155,7 +1156,7 @@ func benchSweepCmd() *cobra.Command {
 				}
 				// 排除表与时间窗往下透传：bench auto 把排除表解析成绝对路径后交给这里，
 				// 否则子 eval 用相对默认值 —— 换个 cwd 就是 19 条排除全静默失效（a1）。
-				// 冻结口径（--exclude-since）同理：只作对照实验用，不落库（a2）。
+				// 冻结口径（--exclude-since）同理：只作对照实验用，成绩留快照，默认不搬回活库。
 				if kind != benchSetDoc {
 					if excludeFile != "" {
 						args = append(args, "--exclude-file", excludeFile)
@@ -1163,9 +1164,10 @@ func benchSweepCmd() *cobra.Command {
 					if excludeSince != "" {
 						args = append(args, "--exclude-since", excludeSince)
 						// 落库时给一组可区分的 mode：否则 eval 先删同组再插，实验值会把地板行顶掉。
+						// 粒度到分钟：只到日期时，同一天两次不同时间窗的对照会互相覆盖。
 						if save {
 							if ms, perr := parseSince(excludeSince); perr == nil && ms > 0 {
-								args = append(args, "--mode", "since-"+time.UnixMilli(ms).Format("20060102"))
+								args = append(args, "--mode", "since-"+time.UnixMilli(ms).Format("20060102-1504"))
 							}
 						}
 					}
@@ -1206,7 +1208,7 @@ func benchSweepCmd() *cobra.Command {
 	f.StringVar(&dir, "dir", "", "评测集目录（绝对或相对当前目录）")
 	f.StringVar(&filesCSV, "files", "", "只跑这几套（逗号分隔的完整路径；maintain 补跑过期集用）")
 	f.StringVar(&excludeFile, "exclude-file", "", "排除的出题会话表（不传则用子 eval 的相对默认值）")
-	f.StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（冻结口径对照；落库时自动记成 mode=since-<日期>）")
+	f.StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（冻结口径对照；落库时自动记成 mode=since-<日期-时分>）")
 	f.BoolVar(&save, "save", false, "把每套结果落库（doctor 与 /trend 用它）")
 	f.BoolVar(&quiet, "quiet", false, "只报错，不逐集打印合计")
 	return c

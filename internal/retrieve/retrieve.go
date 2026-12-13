@@ -208,11 +208,13 @@ func probeTrgmTable(db *store.DB) bool {
 	if db == nil || db.R() == nil {
 		return true // 探不了就保持旧行为（宁可多发查询，也不要静默关功能）
 	}
-	var n int
-	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='events_trgm'`).Scan(&n); err != nil {
+	// 走 store.HasTrgm（2026-12-12 审查）：谓词只留一份，否则这里的 SQL 与那个
+	// 契约断言会漂（同一个库两份判定说不同的话）。错误仍然归 true（探不了宁可多发）。
+	has, err := db.HasTrgm()
+	if err != nil {
 		return true
 	}
-	return n > 0
+	return has
 }
 
 // Recall 两段式召回，返回会话级结果。

@@ -265,4 +265,10 @@ func TestBenchEvalSaveRejectsSinceWithoutMode(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--mode") {
 		t.Fatalf("应拒绝并提示 --mode：err=%v\n%s", err, out)
 	}
+	// 非空 mode 但不以 since- 开头同样拒：它会和库里已有的真实组同名，先删后插照样顶掉成绩
+	// （2026-12-12 审查）。
+	out, err = runCLI(t, "bench", "eval", "--db", dbPath, "--set", set, "--save", "--exclude-since", "2999-01-01", "--mode", "fix", "--show-miss", "0")
+	if err == nil || !strings.Contains(err.Error(), "since-") {
+		t.Fatalf("非 since- 前缀的 mode 也应拒绝：err=%v\n%s", err, out)
+	}
 }

@@ -78,6 +78,10 @@ func TestAppendExcludeFile(t *testing.T) {
 	if err != nil || len(again) != 0 {
 		t.Fatalf("重复追加应为空操作：%v %v", again, err)
 	}
+	// 无改动就不该落备份（2026-12-12 审查）：以前备份在去重之前，空转调用也会攒出 .bak。
+	if baks2, _ := filepath.Glob(path + ".bak-*"); len(baks2) != 1 {
+		t.Fatalf("空转调用不得新增备份：%v", baks2)
+	}
 }
 
 // TestAppendExcludeFileNoTrailingNewline 人工编辑的表末尾没换行时，追加不得粘到最后一行上
@@ -179,6 +183,18 @@ func TestArchiveExcludes(t *testing.T) {
 	}
 	if !strings.Contains(string(arch), "01gone00") || !strings.Contains(string(arch), "原注=早就 forget 掉的") {
 		t.Fatalf("归档行必须自带上下文：\n%s", arch)
+	}
+	// 打印的备份名必须是 writeBackup 实际写的那个（重名时它会加 -2/-3）。
+	baks, _ := filepath.Glob(path + ".bak-*")
+	if len(baks) != 1 || !strings.Contains(buf.String(), filepath.Base(baks[0])) {
+		t.Fatalf("输出里的备份名应与实际文件一致（实际 %v）：\n%s", baks, buf.String())
+	}
+	// 归档去重：同一批 id 再归档一次不得重复写行（重试/重跑是常态）。
+	if err := appendArchive(excludeArchivePath(path), nil, []string{"01gone00-aaaa-bbbb-cccc-dddd00000000"}, 0); err != nil {
+		t.Fatalf("appendArchive 重复归档: %v", err)
+	}
+	if arch2, _ := os.ReadFile(excludeArchivePath(path)); strings.Count(string(arch2), "01gone00") != 1 {
+		t.Fatalf("归档重复写入了同一批 id：\n%s", arch2)
 	}
 	if !strings.Contains(string(arch), "# --- "+strconv.Itoa(time.Now().Year())+" ---") {
 		t.Fatalf("归档应按年份分节：\n%s", arch)

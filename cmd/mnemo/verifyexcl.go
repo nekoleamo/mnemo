@@ -131,12 +131,6 @@ func appendExcludeFile(path string, ids []string) ([]string, error) {
 		return false
 	}
 	old, _ := os.ReadFile(path)
-	if len(old) > 0 {
-		// 备份带时分：滚动覆写的单个 .bak 会在一天内补两次时把上一次的证据冲掉。
-		if _, err := writeBackup(path, old); err != nil {
-			return nil, err
-		}
-	}
 	var buf strings.Builder
 	var added []string
 	for _, sid := range ids {
@@ -148,6 +142,14 @@ func appendExcludeFile(path string, ids []string) ([]string, error) {
 	}
 	if len(added) == 0 {
 		return nil, nil
+	}
+	// 备份只在**确实要写**时做（2026-12-12 审查）：以前它在去重之前，一条也不追加
+	// 的调用也会落一份 .bak-时分，白占最多历史证据的命名空间。
+	if len(old) > 0 {
+		// 备份带时分：滚动覆写的单个 .bak 会在一天内补两次时把上一次的证据冲掉。
+		if _, err := writeBackup(path, old); err != nil {
+			return nil, err
+		}
 	}
 	// 表是人工编辑的：末尾没换行时直接追加会粘到最后一行上，两条一起失效
 	// （前缀匹配依旧"看着正常"）。先补换行再追加。
@@ -313,7 +315,8 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 	if err != nil {
 		return err
 	}
-	if _, err := writeBackup(abs, raw); err != nil {
+	bakName, err := writeBackup(abs, raw)
+	if err != nil {
 		return err
 	}
 	// 先写归档、再动现役表：反过来的话，归档写失败时那些条目在本表里已没了，
@@ -336,8 +339,10 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 	if err := os.WriteFile(abs, []byte(strings.TrimRight(strings.Join(kept, "\n"), "\n")+"\n"), 0o644); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "已搬走 %d 条 → %s（现役 %d 条；现役表备份 %s.bak-%s）\n",
-		len(missing), filepath.Base(arch), len(ids)-len(missing), filepath.Base(abs), time.Now().Format("20060102-1504"))
+	// 打印**实际写入的备份名**（writeBackup 重名时会加 -2/-3，重算时间字符串会指向
+	// 一份别人刚才覆盖过的文件）。
+	fmt.Fprintf(out, "已搬走 %d 条 → %s（现役 %d 条；现役表备份 %s）\n",
+		len(missing), filepath.Base(arch), len(ids)-len(missing), filepath.Base(bakName))
 	return nil
 }
 
@@ -408,7 +413,27 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 		sections[cur] = append(sections[cur], ln)
 	}
 	day := time.Now().Format("2006-01-02")
+	// 去重（2026-12-12 审查）：归档行首是 shortSession(id)。重跑/重试会把同一批 id
+	// 再写一遍，历史表就开始长重复行。按前缀认（归档里存的就是短 id）。
+	archived := make(map[string]struct{}, len(sections))
+	for _, ls := range sections {
+		for _, ln := range ls {
+			if f := strings.Fields(ln); len(f) > 0 {
+				archived[strings.ToLower(f[0])] = struct{}{}
+			}
+		}
+	}
 	for _, id := range missing {
+		dup := false
+		for pre := range archived {
+			if pre != "" && strings.HasPrefix(strings.ToLower(id), pre) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
 		ctx := "归档 " + day + " · 当期条目数=" + strconv.Itoa(remain)
 		if n := note[id]; n != "" {
 			ctx = "归档 " + day + " · 原注=" + n + " · 当期条目数=" + strconv.Itoa(remain)
