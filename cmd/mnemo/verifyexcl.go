@@ -278,7 +278,7 @@ func archiveExcludes(out io.Writer, db *store.DB, excludeFile string, apply, for
 	live, soft, missing := classifyExcludes(db, ids)
 	// 「表与本库无关」护栏：一条活/软删都匹配不到时，missing 全量是**指错库**的形状，
 	// 不是真僵尸。以前无护栏，对着空库 --apply 会把整张现役表搬空（只剩分节头）。
-	if len(live) == 0 && len(soft) == 0 && !force {
+	if len(ids) > 0 && len(live) == 0 && len(soft) == 0 && !force {
 		return fmt.Errorf("拒绝归档：%d 条排除条目在库 %s 里一条都匹配不到 —— 多半是 --db 指错了库；确认这张表与本库无关，加 --force 再跑",
 			len(ids), db.Path())
 	}
@@ -431,5 +431,20 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, remain
 			b.WriteString(ln + "\n")
 		}
 	}
-	return os.WriteFile(arch, []byte(b.String()), 0o644)
+	// 归档表是唯一的历史记录（不入库）：重写前先留备份，再 tmp+rename 原子替换 ——
+	// 直接 os.WriteFile 中途被打断会留下半截表，历史条目就永久丢了（2026-12-12 审查）。
+	if len(old) > 0 {
+		if _, berr := writeBackup(arch, old); berr != nil {
+			return berr
+		}
+	}
+	tmp := arch + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, arch); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

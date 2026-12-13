@@ -1202,3 +1202,60 @@ func TestBenchBaselineWriteDocDirtyVersion(t *testing.T) {
 		t.Fatalf("命令输出要写明用的是哪个版本：%s", out)
 	}
 }
+
+// TestVerifyAppendExcludesRefusesWithoutTruth 真值保护为空时 --append-excludes 必须拒绝写盘。
+//
+// 为什么钉（2026-12-12 审查）：只警告就继续追加，等于在零保护下把「其它题的真值」当脏会话
+// 写进排除表 —— 那些题之后的命中会被永久拦掉，且全程没有提示。确需零保护要显式
+// --allow-no-truth，把代价写进命令行。
+func TestVerifyAppendExcludesRefusesWithoutTruth(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := "01cli0000-aaaa-bbbb-cccc-dddddddddddd"
+	var srcID string
+	if err := db.R().QueryRow(`SELECT id FROM sources LIMIT 1`).Scan(&srcID); err != nil {
+		t.Fatal(err)
+	}
+	// 第二条会话带同一句题面 → n=2 →「真值不唯一」，从而走到 append 分支
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, facts_at)
+		VALUES('s-other', ?1, 'pi', 'p', 1, 0)`, srcID); err != nil {
+		t.Fatal(err)
+	}
+	text := "沙箱里跑构建脚本总失败"
+	if _, err := db.W().Exec(`INSERT INTO events(session_id, turn_idx, ts, role, kind, text, hash, text_norm)
+		VALUES('s-other', 0, 1, 'user', 'turn', ?1, 'h-other', ?1)`, text); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	dir := t.TempDir()
+	setPath := filepath.Join(dir, "one.jsonl")
+	if err := os.WriteFile(setPath, []byte(`{"q":"`+text+`","kind":"freshness","expect_session":"`+live+`"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exclPath := filepath.Join(dir, "exclude-sessions.txt")
+	const orig = "# 没有条目\n"
+	if err := os.WriteFile(exclPath, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"bench", "verify", "--db", dbPath, "--set", setPath,
+		"--exclude-file", exclPath, "--expect-dir", filepath.Join(dir, "没有这个目录"), "--append-excludes"}
+	out, err := runCLI(t, args...)
+	if err == nil || !strings.Contains(err.Error(), "--allow-no-truth") {
+		t.Fatalf("零真值保护下追加排除会话应被拒绝（提示 --allow-no-truth）：err=%v\n%s", err, out)
+	}
+	if raw, rerr := os.ReadFile(exclPath); rerr != nil || string(raw) != orig {
+		t.Fatalf("被拒绝时不得改排除表：%q err=%v", raw, rerr)
+	}
+	out, err = runCLI(t, append(args, "--allow-no-truth")...)
+	if err != nil {
+		t.Fatalf("显式 --allow-no-truth 时应照常追加：%v\n%s", err, out)
+	}
+	raw, _ := os.ReadFile(exclPath)
+	if !strings.Contains(string(raw), "s-other") {
+		t.Fatalf("显式允许后应把脏会话追加进排除表：\n%s", raw)
+	}
+}

@@ -185,6 +185,13 @@ func benchScores(db *store.DB) ([]benchScore, error) {
 	idx := map[string]int{}
 	var out []benchScore
 	for _, r := range res {
+		// 只认默认 mode（空串）：实验口径（`--exclude-since` 的 mode=since-<日期>、
+		// `bench eval --mode fix --save`）不是现值。不筛的话，一旦这类行被 --promote
+		// 搬进活库，它的「合计」行会按 set+tier 与地板行共用一组，体检把实验值报成现状
+		//（2026-12-12 审查 medium；文档表早就只认默认 mode，这里对齐）。
+		if r.Mode != "" {
+			continue
+		}
 		k := r.Set + "\x00" + r.Tier
 		i, seen := idx[k]
 		if !seen {

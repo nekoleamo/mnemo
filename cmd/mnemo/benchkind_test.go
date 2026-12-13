@@ -143,6 +143,40 @@ func TestBenchScoresIncludesDocSet(t *testing.T) {
 	}
 }
 
+// benchScores 只认默认 mode（空串）：实验口径（mode=since-<日期>）不是现值。
+//
+// 为什么钉：doctor / 趋势 / 基线表共用这个聚合，按 set+tier 归组。不筛 mode 的话，一旦
+// `bench auto --exclude-since --promote` 把实验行搬进活库，它的「合计」行会和地板行争
+// 同一个槽位 —— 体检把实验值报成现状（2026-12-12 审查）。
+func TestBenchScoresSkipsExperimentalMode(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	set := filepath.Join(t.TempDir(), "en-80.jsonl")
+	save := func(mode string, hit1 int) {
+		t.Helper()
+		if err := db.SaveBenchResults(set, "base", mode, []store.BenchResult{
+			{Kind: "合计", N: 80, Hit1: hit1, Hit3: hit1, Hit8: hit1},
+		}, 700, store.BenchProvenance{Version: version, Commit: commit}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("", 43)
+	save("since-20261201", 38)
+	scores, err := benchScores(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scores) != 1 {
+		t.Fatalf("实验口径不该单独成组也不该顶掉现值，应只聚合出 1 组：%+v", scores)
+	}
+	if scores[0].Tot.Hit1 != 43 {
+		t.Fatalf("体检把实验口径（mode=since-…）当成了现值：期望 43，拿到 %d", scores[0].Tot.Hit1)
+	}
+}
+
 // --write-doc 的文档表必须含 doc 集，并在表后写口径注（真值是文件不是会话）。
 //
 // 第四道拒写（"库里少了 N 套在册集的成绩"）会拿清单逐套核对 —— 而基线表只取合计行；

@@ -182,10 +182,12 @@ func benchAutoCmd() *cobra.Command {
 			}
 
 			// 3) 搬回活库：promote 保留原 created_at 与原始 provenance（不在活库上重写历史）
-			//    实验口径（--exclude-since）例外：那是「冻结语料」对照，成绩写回活库会顶掉地板行
-			//    （SaveBenchResults 先删同组再插，且与地板同 set/tier/mode，事后无法分辨哪行是实验值）。
+			//    实验口径（--exclude-since）的成绩落库时记成 mode=since-<日期>（bench eval --save
+			//    拒绝无 mode 的冻结口径），同组删除按 set+tier+mode，所以搬回去**不会顶掉地板行**；
+			//    真实后果是活库里多出一组实验行 —— 体检/文档表只认默认 mode（已按此对齐，
+			//    2026-12-12 审查），但默认仍不搬：没人会在“当前成绩”里找它。
 			if excludeSince != "" && !promoteLive {
-				fmt.Fprintf(out, "⚠ 冻结口径（--exclude-since %s）是对照实验：成绩留在快照里，**不搬回活库**（搬回去会顶掉地板行）\n", excludeSince)
+				fmt.Fprintf(out, "⚠ 冻结口径（--exclude-since %s）是对照实验：成绩留在快照里，不搬回活库（搬回去会在活库多出一组 mode=since-… 的实验行）\n", excludeSince)
 				// 不搬回就没有 bench_results 引用，下一轮普通 bench auto 会把这份快照当第 3 份清掉。
 				// 所以这条分支不动清理，并把宿命写出来。
 				fmt.Fprintf(out, "  快照：%s（要留数就先 --promote 或自己备份：没进活库的快照会在后续评测里被清掉）\n", snap)
@@ -214,7 +216,7 @@ func benchAutoCmd() *cobra.Command {
 	f.StringVar(&tiersCSV, "tiers", "", "逗号分隔的档位（base,pro）：钉地板必须两档一起；不给则跟当前口径")
 	f.StringVar(&exclFile, "exclude-file", "", "排除表（默认 <清单目录>/exclude-sessions.txt，解析成绝对路径）")
 	f.StringVar(&excludeSince, "exclude-since", "", "只召回早于该时间的会话（冻结口径对照；成绩记 mode=since-<日期>，默认不搬回活库）")
-	f.BoolVar(&promoteLive, "promote", false, "即使用了 --exclude-since 也把成绩搬回活库（会顶掉地板行）")
+	f.BoolVar(&promoteLive, "promote", false, "即使用了 --exclude-since 也把成绩搬回活库（记成 mode=since-<日期>，单独成组，不覆盖默认 mode 的地板行）")
 	f.BoolVar(&dry, "dry", false, "只打印会跑什么（集/档位/快照目录），不冻结不评测")
 	f.BoolVar(&quiet, "quiet", false, "只保留每集合计行 + ⚠/跳过/口径类警告，其余明细丢掉（非 quiet 原样输出）")
 	return c

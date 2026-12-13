@@ -243,7 +243,7 @@ func labelIssueCount(db *store.DB, setPath, excludeFile string) (bad, total int)
 
 func benchVerifyCmd() *cobra.Command {
 	var dbPath, setPath string
-	var asJSON, mark, appendExcl, archiveExcl, applyArch, forceArch bool
+	var asJSON, mark, appendExcl, archiveExcl, applyArch, forceArch, allowNoTruth bool
 	var excludeFile, expectDir string
 	c := &cobra.Command{
 		Use:   "verify",
@@ -344,6 +344,11 @@ func benchVerifyCmd() *cobra.Command {
 						if xerr != nil {
 							return fmt.Errorf("排除表 %s 读不到（%v）：不追加 —— 先确认表存在（追加会重建整张表）", excludeFile, xerr)
 						}
+						// 真值保护为空时不写盘（2026-12-12 审查）：零保护下追加的候选可能含其它题
+						// 的真值，等于亲手删掉它们的上限。要零保护追加必须显式承认代价。
+						if len(truth) == 0 && !allowNoTruth {
+							return fmt.Errorf("按 %s 核到 0 个真值前缀：没有真值保护时追加排除会话可能拦掉其它题的真值 —— 先让 --expect-dir 指对目录；确要零保护追加就加 --allow-no-truth", expectDir)
+						}
 						added, err := appendExcludeFile(excludeFile, cands)
 						if err != nil {
 							return fmt.Errorf("写排除表 %s: %w", excludeFile, err)
@@ -419,6 +424,8 @@ func benchVerifyCmd() *cobra.Command {
 	c.Flags().BoolVar(&mark, "mark", false, "把问题条目写回 label_issue（先备份 .bak）")
 	c.Flags().BoolVar(&appendExcl, "append-excludes", false,
 		"把「多出来的会话」追加进排除表（先备份 .bak-日期-时分；与 --mark 二选一：前者补口径，后者摘分母）")
+	c.Flags().BoolVar(&allowNoTruth, "allow-no-truth", false,
+		"配合 --append-excludes：真值读不到（0 个前缀）时也照常追加（零保护，可能拦掉其它题的真值）")
 	c.Flags().StringVar(&excludeFile, "exclude-file", "bench/golden/exclude-sessions.txt",
 		"排除的出题会话（一行一个 id；不算进污染计数）")
 	c.Flags().StringVar(&expectDir, "expect-dir", "bench/golden",

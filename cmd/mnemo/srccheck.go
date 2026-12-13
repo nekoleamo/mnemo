@@ -236,12 +236,21 @@ func excludeContaminationCheck(warn, ok func(string, ...any), db *store.DB, dir 
 			warn("排除表体检：读地板行失败（%v）→ 跳过「新会话含题面」判断", serr)
 			return
 		}
-		if cleanAbs(snap) == livePath {
+		// 身份比较而不是字面串：软链 / 大小写差异会让同一个库比不相等，于是例行 --save 的
+		// 快照行又被当成地板来源（2026-12-12 审查）。快照已被删时 sameFile 返回 false，
+		// 正好保留「快照行仍是地板」的语义。
+		if cleanAbs(snap) == livePath || sameFile(snap, db.Path()) {
 			continue // 活库上的例行 --save 不是地板来源
 		}
 		if at > since {
 			since = at
 		}
+	}
+	// 迭代错误 ≠「没有地板行」：前者是读坏了，后者是确实无参照（2026-12-12 审查）。
+	if rerr := rows.Err(); rerr != nil {
+		rows.Close()
+		warn("排除表体检：扫地板行失败（%v）→ 跳过「新会话含题面」判断", rerr)
+		return
 	}
 	rows.Close()
 	if since == 0 {
