@@ -122,6 +122,25 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           for f in scripts/*.sh; do bash -n "$f"; done
+          # 变量名紧跟全角标点会被 bash 吞进标识符（UTF-8 locale 下 bash 允许多字节进变量名）：
+          # `echo "$dst（…"` 在 `set -u` 下不是打印文案，而是 `dst▯: unbound variable` 直接挂掉
+          # —— 2026-12-15 本地跑 mirror-manifests.sh --dry 与无写权限分支都撞上了（四例已改花括号）。
+          # 静态工具（上面装的 shellcheck 与 bash -n）看不出来，所以按形状扫一遗。
+          # 注意：本步里的注释不要以 shellcheck 开头（会被当成指令，见上方第 72 行的约定）。
+          python3 - <<'PYGUARD'
+          import glob, re, sys
+          pat = re.compile(r"\$(?!\{)[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]")
+          bad = []
+          for f in sorted(glob.glob("scripts/*.sh")):
+              for i, line in enumerate(open(f, encoding="utf-8"), 1):
+                  if pat.search(line.rstrip("\n")):
+                      bad.append(f"{f}:{i}: {line.strip()[:90]}")
+          if bad:
+              print("::error::$name + 全角标点 → unbound variable，请改成 ${name}：")
+              print("\n".join(bad))
+              sys.exit(1)
+          print("✓ scripts/*.sh 里没有「变量名紧跟非 ASCII 字符」的写法")
+          PYGUARD
           # 静态检查（判断说明见步骤上方的 YAML 注释，别把以 # shellcheck 开头的注释写进 run 块）
           shellcheck --version
           shellcheck -S warning scripts/*.sh

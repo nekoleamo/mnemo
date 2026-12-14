@@ -215,7 +215,7 @@ prune_old_releases() {
       [ -n "$aid" ] || continue
       api_json -X DELETE "$API/releases/$rid/attach_files/$aid?access_token=${TOKEN}" >/dev/null 2>&1 || true
     done < <(api_json "$API/releases/$rid/attach_files?access_token=${TOKEN}" | jq -r '.[].id')
-    say "  已清理旧版本附件：$old_tag（$n 件，Release 页保留）"
+    say "  已清理旧版本附件：${old_tag}（$n 件，Release 页保留）"
   done < <(api_json "$API/releases?access_token=${TOKEN}&per_page=100" \
             | jq -r --arg t "${tag}" '.[] | select(.tag_name != $t)
                      | select(.tag_name | test("^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$"))

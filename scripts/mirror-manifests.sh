@@ -91,6 +91,10 @@ if [ -z "$dir" ]; then
   # 资产目录与临时仓统一交 cleanup() 回收。
   cleanups+=("$dir")
   repo="${GITHUB_REPOSITORY:-$(git remote get-url origin 2>/dev/null | sed -E 's#^.*[:/]([^/]+/[^/]+)(\.git)?$#\1#')}"
+  # `\.git` 在贪婪捕获组里不是后缀而是内容：`[^/]+` 能直接吃掉 `mnemo.git`，
+  # 于是不带 GITHUB_REPOSITORY 的本地跑永远拿 `owner/name.git` 去查 release（必 404，
+  # 2026-12-15 本地补跑 GitHub 清单时实测）。剥后缀要另外显式做。
+  repo="${repo%.git}"
   echo "下载 ${tag} 的 release 资产（${repo}）…"
   gh release download "$tag" --repo "$repo" --dir "$dir" --clobber
 fi
@@ -140,7 +144,7 @@ publish() {
   # 预检会把首个清单提交整个挡在门外（2026-12-15 审查 medium）：有提交才探测。
   if [ "$dry" = 0 ] && git -C "$tmp/repo" rev-parse -q --verify HEAD >/dev/null; then
     git -C "$tmp/repo" push -q --dry-run "$push_url" HEAD \
-      || { echo "✗ 无写权限或凭据不可用：$shown_url（GitHub 侧先跑 gh auth setup-git；Gitee 侧确认令牌勾了 projects）" >&2; exit 1; }
+      || { echo "✗ 无写权限或凭据不可用：${shown_url}（GitHub 侧先跑 gh auth setup-git；Gitee 侧确认令牌勾了 projects）" >&2; exit 1; }
   fi
   mkdir -p "$(dirname "$tmp/repo/$dst")"
   cp "$src" "$tmp/repo/$dst"
@@ -153,7 +157,7 @@ publish() {
     return 0
   fi
   if [ "$dry" = 1 ]; then
-    echo "[dry] ${repo}: 会更新 $dst（$(wc -l < "$src" | tr -d ' ') 行）"
+    echo "[dry] ${repo}: 会更新 ${dst}（$(wc -l < "$src" | tr -d ' ') 行）"
     return 0
   fi
   # 必须先 add（2026-12-11 审查 high）：`cp` 之后直接 commit，未暂存时 git 返回 1

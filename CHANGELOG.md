@@ -7,6 +7,25 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## 未发布
+
+发布链（维护者用，2026-12-15 补跑 v0.5.13 的四渠道时现场踩出来的）：
+
+- **CI 里两个镜像 job 不再抢跑**：`mirror-gitee` 现在依赖 `mirror-repos` —— 以前两个都只
+  `needs: release`，于是并行：附件 job 建 Gitee Release 时，Gitee 会把 tag 造在它当时的默认
+  分支头上，1 秒后 refs 镜像推同名 tag 被 `reference already exists` 拒掉（Gitee 不接受 force
+  覆盖已存在的 tag）→ 清单步不跑，而国内用户按 tag 取到的是上一版代码（v0.5.13 实发就是这样）。
+  refs 步还加了一道守卫：本地有同名 tag 而对象不同时先删再推（远端独有的 tag 不碰）。
+- **`$name` 紧跟全角标点在 `set -u` 下会直接挂掉**：UTF-8 locale 里 bash 允许多字节字节进标识符，
+  `echo "…：$shown_url（GitHub 侧…"` 不是打印文案而是 `dst▯: unbound variable` —— 错误分支自己先炸，
+  把要给人看的那句话吞掉。四例已改花括号（`mirror-manifests.sh` 的无写权限与 --dry 分支、
+  `gen-packaging.sh` 的 `--mirror` 报错、`mirror-gitee.sh` 的清理日志），并在 ci.yml 里按形状
+  扫一遗（shellcheck 与 `bash -n` 看不出来）。
+- **`mirror-manifests.sh` 不带 `--dir` 时拿不到 release**：从 `origin` 推导仓坐标的正则里
+  `\.git` 会被贪婪捕获组吃掉（`[^/]+` 能吃 `mnemo.git`），于是本地跑的是
+  `gh release download <tag> --repo owner/name.git` → `release not found`（CI 有 `GITHUB_REPOSITORY`
+  所以看不出来）。现在显式剥后缀。
+
 ## v0.5.13 · 2026-12-15
 
 发布说明：`docs/releases/v0.5.13.md`。**召回代码、库结构与产物形态和 v0.5.12 逐字相同**

@@ -166,8 +166,17 @@ jobs:
   # 但也不能静默跳过（镜像落后几个版本没人发现，与 doc-30 静默过期是同一类失效）。
   # 所以：缺 GITEE_TOKEN 时这一 job 明确失败并说清原因，且 consistency 脚本会比对
   # "Gitee 最新 tag == GitHub 最新 tag"，落后会被另一道闸抓出来。
+  #
+  # 为什么 needs 里还要等 mirror-repos（2026-12-15 实测的竞态）：以前两个 job 都只
+  # `needs: release` → 并行。附件 job 建 Gitee Release 时，Gitee 会顺手把 tag
+  # 造在它**当时**的默认分支头上（v0.5.13 那次造在上一版的 4621be9 上），1 秒后 refs 镜像
+  # 推同名 tag 被 "reference already exists" 拒掉（Gitee 不接受 force 覆盖已存在的 tag），
+  # 于是整步红、后面的清单步不跑 —— 国内四渠道停在旧版，而 Gitee 的 tag 指向错代码。
+  # 现在 refs 先落，Release 只会挂在已经正确的 tag 上。
+  # ⚠ 副作用要记着：**删 Gitee 的 tag 会连带删掉该 tag 的 Release 与全部附件**（同日实测），
+  #   所以补救顺序只能是「先修 refs → 再重跑附件 job」，反过来就是自己删自己的附件。
   mirror-gitee:
-    needs: release
+    needs: [release, mirror-repos]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -257,6 +266,19 @@ jobs:
           # current branch”。拉一次之后本地有 main，--prune 才只删真的多余分支。
           git fetch --no-tags origin "+refs/heads/*:refs/heads/*"
           remote="https://${user}:${GITEE_TOKEN}@gitee.com/${user}/mnemo.git"
+          # 与本地不一致的远端 tag 先删再推（2026-12-15）：Gitee 对已存在的 tag **不接受 force**
+          # （remote rejected: reference already exists），而它在建 Release 时会顺手造 tag，
+          # 上一版的红就是这条拒出来的。删的判据收紧到「本地有同名 tag 且对象不同」，
+          # 远端独有的 tag 不碰。⚠ 删 tag 会连带删掉那个 tag 的 Release/附件 ——
+          # 本步现在排在附件 job 之前，所以这里删掉的只会是「挂错提交的空壳 tag」。
+          while read -r rsha rref; do
+            case "$rref" in *'^{}') continue ;; esac
+            lsha="$(git rev-parse -q --verify "$rref" || true)"
+            if [ -n "$lsha" ] && [ "$lsha" != "$rsha" ]; then
+              echo "· 远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}）：先删"
+              git push -q "$remote" ":${rref}" || echo "::warning::删除远端 ${rref} 失败，下面的推送可能仍以 exists 失败"
+            fi
+          done < <(git ls-remote --tags "$remote" 'refs/tags/*')
           git push --force --prune "$remote" \
             "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
 

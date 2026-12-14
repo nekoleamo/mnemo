@@ -32,7 +32,7 @@ while [ $# -gt 0 ]; do
   *) echo "未知参数：$1" >&2; exit 2 ;;
   esac
 done
-case "$mirror" in github|gitee) ;; *) echo "--mirror 只认 github / gitee（拿到 $mirror）" >&2; exit 2 ;; esac
+case "$mirror" in github|gitee) ;; *) echo "--mirror 只认 github / gitee（拿到 ${mirror}）" >&2; exit 2 ;; esac
 
 sums="$dir/SHA256SUMS"
 [ -f "$sums" ] || { echo "✗ 找不到 ${sums}（先跑 scripts/package.sh ${ver}）" >&2; exit 1; }
