@@ -17,10 +17,17 @@
 # GitHub 侧用当前 git 凭据（`gh auth setup-git` 或 osxkeychain）推，不接收令牌参数。
 #
 # 环境：
-#   GITEE_TOKEN  Gitee 令牌（勾 projects）；缺了直接报错退出，不静默跳过。
+#   GITEE_TOKEN  Gitee 令牌（勾 projects）；Gitee 渠道非 dry 缺了直接报错退出，不静默跳过；
+#                --github、以及 host 不是 gitee.com 的自定义基址，既不用也不检查它。
 #                **只用于 Gitee**：--github 分支绝不注入它（用 gh auth setup-git / osxkeychain），
-#                否则等于把 Gitee 令牌发给 GitHub，且 URL 内嵌凭据会让 clone 直接 128。
+#                否则等于把 Gitee 令牌发给 GitHub，且 URL 内嵌凭据会让 clone 直接 128；
+#                --github 时若导出了它，会打一行「已忽略」提醒。
 #   GITEE_USER   默认 null_593_5354。
+#   GITEE_MIRROR_BASE / GH_MIRROR_BASE  镜像基址覆盖（默认 https://gitee.com / https://github.com），
+#                只为本地自检存在：用 file:// 裸仓跑一遍非 dry 路径才能验到 commit+push。
+#                早先的单变量 MIRROR_BASE 已取消（2026-12-14 审查）：它同时作用于两个渠道，
+#                --github 会静默推到 Gitee 基址并打印「已更新」。
+#   GH_USER      默认 nekoleamo。
 #   GH_TOKEN     只在没给 --dir 时用来下载 release 资产（gh CLI 自己认）。
 #
 # 校验（每一步失败就停，别把错清单推上去）：
@@ -51,12 +58,23 @@ while [ $# -gt 0 ]; do
 done
 
 user="${GITEE_USER:-null_593_5354}"
-# 镜像基址可覆盖（默认 Gitee）：本地用 file:// 裸仓跑一遍非 dry 路径，才能验到 commit+push
+# 镜像基址按渠道分开（默认 Gitee）：本地用 file:// 裸仓跑一遍非 dry 路径，才能验到 commit+push
 # 真的发生了 —— `--dry` 不经过那段，2026-12-11 审查的「漏 git add」正是这样漏过去的。
-mirror_base="${MIRROR_BASE:-https://gitee.com}"
+# 2026-12-14 审查 medium：原来两渠道共用一个 MIRROR_BASE，--github 会静默推到 Gitee 基址。
+mirror_base="${GITEE_MIRROR_BASE:-https://gitee.com}"
 if [ "$host" = "github" ]; then
   user="${GH_USER:-nekoleamo}"
-  mirror_base="${MIRROR_BASE:-https://github.com}"
+  mirror_base="${GH_MIRROR_BASE:-https://github.com}"
+fi
+
+# 令牌只给 gitee.com 本身：只判「含 gitee 子串」的话，https://gitee.example.com 也会被认成 Gitee
+# 而把令牌发出去（2026-12-14 审查 medium）。取 authority 的 host 精确比，注入与「缺令牌」两处
+# 共用 is_gitee，免得口径分叉。
+mirror_host="${mirror_base#*://}"; mirror_host="${mirror_host%%/*}"; mirror_host="${mirror_host##*@}"
+is_gitee=0
+[ "$host" = "gitee" ] && [ "$mirror_host" = "gitee.com" ] && is_gitee=1
+if [ "$host" = "github" ] && [ -n "${GITEE_TOKEN:-}" ]; then
+  echo "· 已忽略 GITEE_TOKEN（GitHub 侧用当前 git 凭据：gh auth setup-git / osxkeychain）"
 fi
 
 if [ -z "$dir" ]; then
@@ -96,11 +114,19 @@ publish() {
   # 于是 `GITEE_TOKEN=… scripts/mirror-manifests.sh v… --github` 会把 Gitee 令牌拼成
   # https://user:<TOKEN>@github.com/...（A 家令牌发给 B 家）；而 URL 内嵌凭据被拒后 git
   # 不再咨询 credential helper，--github 在 clone 步必败（本地 401 mock 实测退出 128）。
-  if [ -n "${GITEE_TOKEN:-}" ] && [ "$host" = "gitee" ] && [[ "$mirror_base" == https://*gitee* ]]; then
+  # 判据是 is_gitee（host=gitee 且基址 host 精确等于 gitee.com），不是「含 gitee 子串」。
+  if [ "$is_gitee" = 1 ] && [ -n "${GITEE_TOKEN:-}" ]; then
     push_url="${mirror_base/https:\/\//https://${user}:${GITEE_TOKEN}@}/$user/${repo}.git"
     url="$push_url"
   fi
   git clone -q "$url" "$tmp/repo"
+  # 写权限前置探测（2026-12-14 审查 low）：以前非 dry 要 clone、commit 之后才在 push 报
+  # 「Authentication failed」，分不清是凭据缺失还是没写权限。`push --dry-run` 只做鉴权与权限
+  # 协商、不动远端，失败立刻停。
+  if [ "$dry" = 0 ]; then
+    git -C "$tmp/repo" push -q --dry-run "$push_url" HEAD \
+      || { echo "✗ 无写权限或凭据不可用：$push_url（GitHub 侧先跑 gh auth setup-git；Gitee 侧确认令牌勾了 projects）" >&2; exit 1; }
+  fi
   mkdir -p "$(dirname "$tmp/repo/$dst")"
   cp "$src" "$tmp/repo/$dst"
   # 用 git status 判，不用 `git diff --quiet`：目标文件在清单仓里尚不存在时（新建 tap/bucket
@@ -125,12 +151,13 @@ publish() {
   echo "· ${repo}: 已更新 $dst"
 }
 
-if [ "$dry" = 0 ] && [ "$host" = "gitee" ] && [ -z "${GITEE_TOKEN:-}" ] && [[ "$mirror_base" == *gitee.com* ]]; then
+if [ "$dry" = 0 ] && [ "$is_gitee" = 1 ] && [ -z "${GITEE_TOKEN:-}" ]; then
   echo "缺 GITEE_TOKEN（Gitee → 设置 → 私人令牌，勾 projects）。dry 模式不需要令牌。" >&2
   exit 1
 fi
 [ "$host" = "gitee" ] && [ "$dry" = 1 ] && [ -z "${GITEE_TOKEN:-}" ] && echo "⚠ 没有 GITEE_TOKEN：dry 模式仍能把「该不该推」判出来"
 
+# --github 的写权限探测在 publish 内（clone 后立刻 push --dry-run），失败点不再后移到 push。
 if [ "$host" = "github" ]; then
   publish homebrew-mnemo Formula/mnemo.rb "$dir/packaging/mnemo.rb"
   publish scoop-mnemo bucket/mnemo.json "$dir/packaging/mnemo.json"
