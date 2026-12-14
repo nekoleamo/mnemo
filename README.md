@@ -49,7 +49,7 @@ mnemo setup      # 探测 harness → 登记源 → 首索引 → 写 MCP 配置
 mnemo doctor     # 全绿 exit 0；--json 给 agent 读
 ```
 
-`setup` 会探测 `~/.pi/agent/sessions`、`~/.claude/projects`、`$CODEX_HOME/sessions`，再把 `mnemo` 幂等地写进已装 harness 的配置（pi / Claude Code / Gemini CLI 的 JSON、Codex CLI 的 TOML，改前备份），核心就是一段 `{ "mcpServers": { "mnemo": { "command": "~/.local/bin/mnemo", "args": ["mcp"] } } }`。
+`setup` 会探测 `~/.pi/agent/sessions`、`~/.claude/projects`、`$CODEX_HOME/sessions`，再把 `mnemo` 幂等地写进已装 harness 的配置（pi / Claude Code / Gemini CLI 的 JSON、Codex CLI 的 TOML，改前备份），核心就是一段 `{ "mcpServers": { "mnemo": { "command": "/Users/you/.local/bin/mnemo", "args": ["mcp"] } } }`（`setup` 写的是展开后的绝对路径：harness 起进程不经过 shell，`~` 会被当成普通字符，照抄 `~/.local/bin/mnemo` 会找不到可执行文件）。
 
 要 agent 自己配：把 [docs/agent-自动配置.md](docs/agent-自动配置.md) 丢给它（决策树、幂等命令序列、
 `--json` 出口、故障表、禁区）。

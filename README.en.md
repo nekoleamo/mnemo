@@ -31,8 +31,9 @@ mnemo setup && mnemo doctor     # detect harnesses → register sources → firs
 ```
 
 `setup` detects `~/.pi/agent/sessions`, `~/.claude/projects`, `$CODEX_HOME/sessions` and writes
-`{ "mcpServers": { "mnemo": { "command": "<path>/mnemo", "args": ["mcp"] } } }` idempotently into every
-harness config it finds (JSON for pi / Claude Code / Gemini CLI, TOML for Codex CLI).
+`{ "mcpServers": { "mnemo": { "command": "/Users/you/.local/bin/mnemo", "args": ["mcp"] } } }` idempotently into every
+harness config it finds (JSON for pi / Claude Code / Gemini CLI, TOML for Codex CLI). `setup` writes the
+**expanded** absolute path: harnesses spawn MCP servers without a shell, so a literal `~` will not resolve.
 
 ## Docs
 
