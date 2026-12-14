@@ -3,8 +3,7 @@
 [![ci](https://github.com/nekoleamo/mnemo/actions/workflows/ci.yml/badge.svg)](https://github.com/nekoleamo/mnemo/actions/workflows/ci.yml)
 
 **本地优先的 agent 记忆层。** 把 pi / Claude Code / Codex / 任何 NDJSON harness 的会话记录索引进一个
-SQLite 文件，之后只用**一个 MCP 工具**，就能把「我以前是不是问过这个」「当初为什么这么定」
-「这行代码是谁改的」找回来 —— 不联网、不常驻，库就是一个文件，能删也能备份。
+SQLite 文件，之后只用**一个 MCP 工具**，就能把「我以前是不是问过这个」「当初为什么这么定」「这行代码是谁改的」找回来 —— 不联网不常驻，库就是一个文件，能删也能备份。
 官网与特性演示：[nekoleamo.github.io/mnemo](https://nekoleamo.github.io/mnemo/)（站点由 `site/` 生成，纯静态、零外部资源）· English: [README.en.md](README.en.md)
 
 三条红线，所有取舍都在这三条之内：
@@ -17,11 +16,9 @@ SQLite 文件，之后只用**一个 MCP 工具**，就能把「我以前是不�
 
 ## 三个数字
 
-- **632 B** —— 整个 MCP `tools/list` 的 `result` 载荷（compact JSON）：八个 `mode` 加一个 `deep` 开关都在里面，
-  不占 agent 的上下文预算。写回也只有一条路（`mode=remember`，落成 `pending` 笔记，人 `accept` 后才进召回）。
+- **632 B** —— MCP `tools/list` 的 `result` 载荷（compact JSON，八个 `mode` + 一个 `deep` 开关），不占 agent 上下文预算；写回只有 `mode=remember` 一条路，落成 `pending` 笔记，人 `accept` 后才进召回。
 - **17.8 / 19.2 MiB** —— darwin arm64 / amd64 的发布二进制（`-trimpath -ldflags="-s -w"`，纯 Go、无 cgo，直接依赖 6 个）。
-- **101 / 118 ms** —— 召回 p95（base / pro），同一份快照、同一批 688 条 needle；p50 是 30 / 33 ms。
-  延迟只跟「同负载下跑的」比：负载口径与每次读数见 [docs/实测与基线.md](docs/实测与基线.md)。
+- **101 / 118 ms** —— 召回 p95（base / pro），同一份快照、同一批 688 条 needle，p50 30 / 33 ms；负载口径与每次读数见 [docs/实测与基线.md](docs/实测与基线.md)。
 
 ## 安装
 
@@ -34,8 +31,7 @@ SQLite 文件，之后只用**一个 MCP 工具**，就能把「我以前是不�
 | 手动（离线） | 下 `mnemo_<版本>_<os>_<arch>.tar.gz` → `shasum -a 256 -c SHA256SUMS` → 取里面的二进制 |
 | 源码 | `go build -trimpath -tags nofips -ldflags="-s -w" -o ./bin/mnemo ./cmd/mnemo` |
 
-两个脚本干的是同一件事：认平台 → 下产物 → **校验 SHA256** → 装进 PATH。可选 `--version vX.Y.Z` /
-`--prefix <目录>`。逐项细节（含装不进 `/usr/local/bin` 的退化路径）见 [docs/教程.md](docs/教程.md) §0。
+两个脚本干的是同一件事：认平台 → 下产物 → **校验 SHA256** → 装进 PATH。可选 `--version vX.Y.Z` / `--prefix <目录>`；逐项细节（含装不进 `/usr/local/bin` 的退化路径）见 [docs/教程.md](docs/教程.md) §0。
 
 **国内下载慢就用镜像**（GitHub 仍是事实源，Gitee 是同字节的另一份，哈希两边通用）：
 
@@ -53,12 +49,7 @@ mnemo setup      # 探测 harness → 登记源 → 首索引 → 写 MCP 配置
 mnemo doctor     # 全绿 exit 0；--json 给 agent 读
 ```
 
-`setup` 会探测 `~/.pi/agent/sessions`、`~/.claude/projects`、`$CODEX_HOME/sessions`，再把 `mnemo`
-幂等地写进已装 harness 的配置（pi / Claude Code / Gemini CLI 的 JSON、Codex CLI 的 TOML，改前备份）：
-
-```json
-{ "mcpServers": { "mnemo": { "command": "/Users/you/.local/bin/mnemo", "args": ["mcp"] } } }
-```
+`setup` 会探测 `~/.pi/agent/sessions`、`~/.claude/projects`、`$CODEX_HOME/sessions`，再把 `mnemo` 幂等地写进已装 harness 的配置（pi / Claude Code / Gemini CLI 的 JSON、Codex CLI 的 TOML，改前备份），核心就是一段 `{ "mcpServers": { "mnemo": { "command": "~/.local/bin/mnemo", "args": ["mcp"] } } }`。
 
 要 agent 自己配：把 [docs/agent-自动配置.md](docs/agent-自动配置.md) 丢给它（决策树、幂等命令序列、
 `--json` 出口、故障表、禁区）。
@@ -90,5 +81,4 @@ bash scripts/package.sh v0.2.0       # 五平台 tar.gz + Windows zip + SHA256SU
 - 提交前的三条命令、目录约定、不分发哪三样：见 [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License
-
 Apache-2.0
