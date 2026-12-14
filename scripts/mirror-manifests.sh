@@ -27,7 +27,7 @@
 #                只为本地自检存在：用 file:// 裸仓跑一遍非 dry 路径才能验到 commit+push。
 #                早先的单变量 MIRROR_BASE 已取消（2026-12-14 审查）：它同时作用于两个渠道，
 #                --github 会静默推到 Gitee 基址并打印「已更新」。
-#   GH_USER      默认 nekoleamo。
+#   GH_USER      GitHub 账号；默认 nekoleamo/homebrew-mnemo 里的 nekoleamo。
 #   GH_TOKEN     只在没给 --dir 时用来下载 release 资产（gh CLI 自己认）。
 #
 # 校验（每一步失败就停，别把错清单推上去）：
@@ -63,7 +63,7 @@ user="${GITEE_USER:-null_593_5354}"
 # 2026-12-14 审查 medium：原来两渠道共用一个 MIRROR_BASE，--github 会静默推到 Gitee 基址。
 mirror_base="${GITEE_MIRROR_BASE:-https://gitee.com}"
 if [ "$host" = "github" ]; then
-  user="${GH_USER:-nekoleamo}"
+  user="${GH_USER:-nekoleamo}"    # nekoleamo/homebrew-mnemo 的 owner
   mirror_base="${GH_MIRROR_BASE:-https://github.com}"
 fi
 
