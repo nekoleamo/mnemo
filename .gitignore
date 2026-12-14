@@ -45,3 +45,6 @@ __pycache__/
 
 # wf 工作流产物（报告不进库）
 .pi/wf/out/
+
+# codegraph 本地索引（本地知识图谱，10MB SQLite，不随库分发；新机器 `codegraph init` 重建）
+.codegraph/
