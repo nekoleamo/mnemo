@@ -7,6 +7,40 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## v0.5.13 · 2026-12-15
+
+发布说明：`docs/releases/v0.5.13.md`。**召回代码、库结构与产物形态和 v0.5.12 逐字相同**
+（无 Go 代码改动，schema 仍 v23）—— 这一版发的是文档修正与发布链安全修复。
+
+**用户可见**
+
+- **README / 英文页的 MCP 配置示例改成展开后的绝对路径**：`setup` 写进 harness 配置的本来就是
+  展开后的绝对路径，而 harness 起 MCP 进程不经过 shell —— 照抄旧示例里的 `~/.local/bin/mnemo`
+  会把 `~` 当成目录名，报找不到可执行文件。中英文两版同步，并各补一句原因。
+
+**发布链 / 仓库卫生（对使用者不可见）**
+
+- **`scripts/mirror-manifests.sh` 五处修复**（上一轮审查的 1 high + 2 medium + 2 low 全在这个脚本）：
+  Gitee 令牌不再拼进 GitHub 的 clone/push URL（A 家令牌发给 B 家；且 URL 内嵌凭据被拒后 git 不再
+  咨询 credential helper，`--github` 在 clone 步必败）；单一 `MIRROR_BASE` 拆成 `GITEE_MIRROR_BASE` /
+  `GH_MIRROR_BASE`（以前 `--github` 会静默推到 Gitee 基址、还打印「已更新」）；令牌判据从「含 gitee
+  子串」改成 authority 精确等于 `gitee.com`（`https://gitee.example.com` 不再拿到令牌）；写权限失败
+  的提示改打**不含凭据**的 URL（本地跑会把令牌留在终端与日志里）；含令牌的临时仓清理统一到一个
+  EXIT trap（以前第二个 trap 会顶掉第一个，默认路径下临时仓不清）；空仓库跳过 `push --dry-run`
+  预检，首个清单提交不再被「源引用不存在」挡在门外。
+- **GitHub 侧 tap/bucket 有了补跑入口**：CI 只镜像 Gitee 那两份，GitHub 的两份现在用
+  `scripts/mirror-manifests.sh <tag> --github` 补（同一套渲染、读 release 资产的 `SHA256SUMS`）；
+  `docs/发版检查.md` 第 2 步随之改成四渠道矩阵 —— 发版清单要求六渠道同版本。
+- **`precheck-public.py` 的 3b 归零**：`GH_USER` 默认值那行把裸用户名写进了代码，公开门禁恒红 →
+  发版前置门永远过不了；按门禁自己的形状白名单改成带公开仓坐标的写法（事实不藏，痕迹去掉）。
+- **README 压到 84 行**（验收线 ≤85）：`三个数字` 段与上面的红线表逐字重复的体积/延迟读数压成单行，
+  细节推给 `docs/实测与基线.md`；不动任何事实。
+- `.gitignore` 忽略 `.codegraph/`（10 MB 级本地图谱索引，不该随库分发）。
+
+**地板**：本版无召回代码改动，未重钉 —— `docs/实测与基线.md` 的表头仍是 v0.5.12 / `4621be9` 的产物身份。
+新构建的地板身份（版本 + commit）已变，`doctor` 会报「本版本没有成绩」；下次发版按
+`docs/发版检查.md` 第 3 节跑 `mnemo bench auto --all --tiers base,pro` 再 `bench baseline --write-doc`。
+
 ## v0.5.12 · 2026-12-13
 
 发布说明：`docs/releases/v0.5.12.md`。检索算法与库结构没动（schema 仍 v23）——
@@ -66,44 +100,6 @@
 - `check-docs-consistency.py` 的检查项清单补齐第 9、10 项；`bench/golden/README.md` 不再钉死
   排除表条目数；测试不再覆写/删除真实的 `exclude-sessions.archive.txt`。
 
-## v0.5.10 · 2026-12-11
-
-发布说明：`docs/releases/v0.5.10.md`。站点与文档的数字对齐、发版链补上可重跑入口；
-**召回行为与库结构不变**（schema 仍 v23）。
-
-**用户可见**
-
-- **站点与英文页的产物体积跟到 17.8 / 19.2 MiB**：数字条与 `site/en/index.html` 还写着 17.7，
-  `docs/en/README.md` 那句也写着 17.7 / 19.1（它自己承诺「与中文页逐字同串」，被自己违反了）。
-  门禁侧同时改掉「硬编码 17.7」：`check-site.py` 的体积格现在**从 README 现读**，
-  `check-docs-consistency.py` 的 FACE 表补上 `docs/en/README.md` —— 下一版漏改会直接红。
-- **`docs/实测与基线.md` 两处读数**：doc-30 pro 的 p50/p95 改成落库值 **65/86 ms**（原写 77/79 是
-  v0.5.8 那批，属误标），并说明 `释义` 分类行 p95 318 ms 的来源；`0.955` 的括号改成宏观算式
-  （`1−(3/8+1/6)/12`）—— 原来写的「54 条里最多覆盖 52 条」算不出来。
-- **`docs/环境变量.md` 的 `MNEMO_LLM_CMD` 第二处口径**补上 `recall --deep` / MCP `deep:true`。
-- **多轮审查遗留项清账**（TODO backlog 92 条核对，见 `.pi/wf`）：其中唯一真开着的就是上面那条文档口径。
-
-**发布链 / 仓库卫生（对使用者不可见）**
-
-- **`release.yml` 现在能手工重跑**：加 `workflow_dispatch`（输入 tag），各步统一读 `TAG = inputs.tag || ref_name`，
-  checkout 也真的检出那个 tag —— 以前只能"再打一个 tag"或重跑整个 run（`gh run rerun --job` 在 run 未结束时被拒）。
-- **清单镜像抽成 `scripts/mirror-manifests.sh`**：Gitee tap/bucket 的渲染 + 哈希对账 + 提交以前是内联 bash，
-  job 挂掉后补不了；现在 `GITEE_TOKEN=… scripts/mirror-manifests.sh v0.5.9 --dry` 就能判断"要不要补"。
-- **`publish.sh` 在 tag 前多两条硬拦**：发布说明标题里的「（未发布）」与 CHANGELOG 的「## 未发布」段
-  会原样进 release 正文 / 让两个版本并列 —— 现在打 tag 前直接拒绝（判据只有一处：
-  `check-docs-consistency.py --release-ready <tag>`）。**`mirror-repos` 自己下载 release 资产**
-  （job 之间不共享工作区，以前它必然以「缺 SHA256SUMS」退出 1）。
-- **CI 加 `shellcheck -S warning scripts/*.sh`**（版本钉 `v0.12.0`，与 `actionlint@v1.7.12` /
-  `staticcheck@2026.2.2` 同一约定 —— 镜像自带的版本升级会在没人改代码时把 main 判红）：
-  且**排在 actionlint 之前**（actionlint 会用 PATH 上的 shellcheck 判 run 块，装晚了等于没钉），
-  下载包按两个架构的 sha256 字面量校验（shellcheck 的 release 没有 checksums 资产）。
-  `bash -n` 只验语法，看不出 `set -euo pipefail`
-  下 `cmd | grep -q` 的 SIGPIPE 竞态（SC2337，会让一条发布硬拦静默失效）与 `rm -rf "$x/$y"` 的
-  空展开（SC2115）。三个既有告警一并修掉（`mirror-gitee.sh` 的 tag 保留判断、`package.sh` 的清理、
-  `run-eval-ext.sh` 的死变量）。
-- **清单渲染先出 GitHub 版再出 Gitee 版**：`--mirror gitee` 只写 `packaging-gitee/`，v0.5.9 那轮后面那条
-  `diff` 对不存在的 `packaging/mnemo.rb` 报错，整步失败 → tap/bucket 停在上一版（已手工补齐）。
-
 ## 差账：别拿错数当基线
 
 - **LoCoMo `@1 323→482` 是假的**。v0.4.4 记的那笔外部集收益来自**覆盖率跨查询串味 bug**
@@ -112,10 +108,11 @@
 - 同一批里 LME raw `27→30` 同样被证伪（v0.5.0 已就地标注）。两笔都在 v0.5.0 的「把 v0.4.4 的
   两笔外部集收益证伪并写回去」里结清。
 
-## 历史版本一览（v0.5.8 及更早）
+## 历史版本一览（v0.5.10 及更早）
 
 | 版本 | 日期 | 一句话 |
 |---|---|---|
+| v0.5.10 | 2026-12-11 | 站点与英文页体积跟到 17.8 / 19.2 MiB、体积门禁改成从 README 现读；`release.yml` 支持手工重跑（输入 tag）；清单镜像抽成 `scripts/mirror-manifests.sh`；CI 钉版本 shellcheck |
 | v0.5.9 | 2026-12-10 | 排除表不再静默失效（绝对路径透传、真值拦截、一键归档僵尸）+ `--exclude-since` 对照口径 + 发布链三处真缺陷 |
 | v0.5.8 | 2026-12-09 | 修「提示与门禁会说谎」：过期成绩按集种类重跑、doc 集不再按会话数判过期、Scoop 真装、Gitee 走 HTTPS 令牌 |
 | v0.5.7 | 2026-12-09 | 文档层不再被 `.pi/`/`.backups/`/`site/` 抢答（升级需重建 doc 索引）；`doc-30` 入册；官网 + Pages；国内四渠道镜像 |
