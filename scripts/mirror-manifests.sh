@@ -38,6 +38,13 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# 含令牌的临时仓必须在**任何**退出路径上都删掉（2026-12-15 审查 medium）：
+# bash 的 `trap ... RETURN` 只在函数正常 return 时触发，exit 1 与 set -e 中断都不触发，
+# 于是 .git/config 里的明文令牌留在 /tmp —— 与「失败也要清」的注释意图相反。
+cleanups=()
+cleanup() { local d; for d in "${cleanups[@]:-}"; do if [ -n "$d" ]; then rm -rf "$d"; fi; done; }
+trap cleanup EXIT
+
 host="gitee"
 tag="${1:-}"
 case "$tag" in
@@ -79,7 +86,10 @@ fi
 
 if [ -z "$dir" ]; then
   dir="$(mktemp -d)"
-  trap 'rm -rf "$dir"' EXIT
+  # 不再单独挂一个 EXIT trap：EXIT 只有一个槽位，第二次 trap 会把上面的 cleanup() 顶掉，
+  # 于是 publish() 登记进 cleanups 的含令牌临时仓在默认路径下就不清了（2026-12-15 审查 medium）。
+  # 资产目录与临时仓统一交 cleanup() 回收。
+  cleanups+=("$dir")
   repo="${GITHUB_REPOSITORY:-$(git remote get-url origin 2>/dev/null | sed -E 's#^.*[:/]([^/]+/[^/]+)(\.git)?$#\1#')}"
   echo "下载 ${tag} 的 release 资产（${repo}）…"
   gh release download "$tag" --repo "$repo" --dir "$dir" --clobber
@@ -102,13 +112,16 @@ echo "✓ 哈希两版一致（$(grep -cE '[0-9a-f]{64}' "$dir/packaging-gitee/m
 
 # publish <仓库> <目标路径> <源文件>
 publish() {
-  local repo="$1" dst="$2" src="$3" tmp url push_url
+  local repo="$1" dst="$2" src="$3" tmp url push_url shown_url
   tmp="$(mktemp -d)"
-  # 失败也要清临时目录：.git/config 里存着明文令牌（2026-12-09 审查 low）。
-  trap 'rm -rf "$tmp"' RETURN
+  # 失败也要清临时目录：.git/config 里存着明文令牌（2026-12-09 审查 low）；
+  # 登记给主脚本的 EXIT trap（RETURN 不覆盖 exit/err 路径，2026-12-15 审查 medium）。
+  cleanups+=("$tmp")
   # 公开读、令牌写：dry 模式（没有令牌）也要能 clone 下来判断"是不是已经是这一版"。
   url="${mirror_base}/${user}/${repo}.git"
   push_url="$url"
+  # 打印用，**永不含凭据**：下面的 error 分支会把 URL 原样写进日志（2026-12-15 审查 high）。
+  shown_url="$url"
   # 令牌**只能**给 Gitee：--github 分支用当前 git 凭据（gh auth setup-git / osxkeychain）。
   # 2026-12-13 审查 high：旧条件只判「有令牌且是 https」，不判 host 也不判镜像地址，
   # 于是 `GITEE_TOKEN=… scripts/mirror-manifests.sh v… --github` 会把 Gitee 令牌拼成
@@ -123,9 +136,11 @@ publish() {
   # 写权限前置探测（2026-12-14 审查 low）：以前非 dry 要 clone、commit 之后才在 push 报
   # 「Authentication failed」，分不清是凭据缺失还是没写权限。`push --dry-run` 只做鉴权与权限
   # 协商、不动远端，失败立刻停。
-  if [ "$dry" = 0 ]; then
+  # 空仓库（新建的 tap/bucket）还没有 HEAD，`push --dry-run ... HEAD` 会因源引用不存在失败，
+  # 预检会把首个清单提交整个挡在门外（2026-12-15 审查 medium）：有提交才探测。
+  if [ "$dry" = 0 ] && git -C "$tmp/repo" rev-parse -q --verify HEAD >/dev/null; then
     git -C "$tmp/repo" push -q --dry-run "$push_url" HEAD \
-      || { echo "✗ 无写权限或凭据不可用：$push_url（GitHub 侧先跑 gh auth setup-git；Gitee 侧确认令牌勾了 projects）" >&2; exit 1; }
+      || { echo "✗ 无写权限或凭据不可用：$shown_url（GitHub 侧先跑 gh auth setup-git；Gitee 侧确认令牌勾了 projects）" >&2; exit 1; }
   fi
   mkdir -p "$(dirname "$tmp/repo/$dst")"
   cp "$src" "$tmp/repo/$dst"
