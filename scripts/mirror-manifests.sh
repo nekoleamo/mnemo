@@ -119,12 +119,12 @@ echo "✓ 哈希两版一致（$(grep -cE '[0-9a-f]{64}' "$dir/packaging-gitee/m
 # （凭据落进临时仓 .git/config 与报错回显），换成 `git -c` 后令牌又曝在 ps / procfs 里。
 # 现在经 GIT_CONFIG_* 环境变量只对 gitee.com 下发 Authorization: Basic（需 git ≥ 2.31，
 # 本机 2.54 实测带头），不写任何配置文件。GitHub 分支 basic 为空、走原样 git。
-basic=""
-if [ "$is_gitee" = 1 ] && [ -n "${GITEE_TOKEN:-}" ]; then
-  basic="$(printf '%s:%s' "$user" "$GITEE_TOKEN" | base64 | tr -d '\n')"
-fi
+# Basic 串不再存全局变量（2026-12-15 审查 low）：gitee_git 会被调用多次，没法一上来就
+# `unset`，改在函数里用 local 现算，函数返回即丢。
 gitee_git() {
-  if [ -n "$basic" ]; then
+  if [ "$is_gitee" = 1 ] && [ -n "${GITEE_TOKEN:-}" ]; then
+    local basic
+    basic="$(printf '%s:%s' "$user" "$GITEE_TOKEN" | base64 | tr -d '\n')"
     GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='http.https://gitee.com/.extraheader' \
       GIT_CONFIG_VALUE_0="Authorization: Basic ${basic}" git "$@"
   else

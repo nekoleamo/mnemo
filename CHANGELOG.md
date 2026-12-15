@@ -28,10 +28,16 @@
 - **refs 镜像不再剪远端独有的 tag**（真 git 2.54 本地裸仓实测）：上面那句「远端独有的 tag 不碰」
   在一条 push 同时带 heads+tags 两个 refspec 加 `--prune` 时并不成立 —— `--prune` 按 refspec 的
   **目标**匹配，于是远端独有的 tag 被静默 `[deleted]`；在 Gitee 上这等于连带删掉它的 Release
-  与全部附件，而且整条路径绕过「API 非 404 就拒绝删」的守卫。现在分两条 push，`--prune`
+  与全部附件，而且整条路径绕过「API 确认没挂 Release 才允许删」的守卫。现在分两条 push，`--prune`
   只跟 heads（分支照旧对齐）。代价：Gitee 上退休的 tag 不再自动清理，要删得手工
-  `git push <gitee-remote> :refs/tags/<t>`。顺手补一个 fail-open：404 也可能是令牌失效被
-  伪装成「不存在」，所以首次要删之前先 GET `/user` 确认令牌可用（常规路径不产生额外调用）。
+  `git push <gitee-remote> :refs/tags/<t>`。顺手补两个口径：① 鉴权失败也可能被伪装成「没有
+  Release」，所以首次要删之前先 GET `/user` 确认令牌可用（常规路径不产生额外调用）；② 真令牌
+  实测 Gitee 对没有 Release 的 tag 返回的是 **200 + body `null`**（不是 404），判据改成「200 且
+  `null` 或 404」才视为无 Release，其余（401/5xx/000/200 带对象）一律拒删。
+- **Gitee API 令牌不再进 URL query**：`release.yml` 的 refs 步与 `mirror-gitee.sh` 改用
+  `Authorization: Bearer`（真令牌实测 200/401），令牌经 curl `--config -` 从 stdin 下发（既不落
+  服务端/代理访问日志，也不进 `ps` 可见的 argv）；`mirror-manifests.sh` 的 Basic 串改成
+  `gitee_git` 内 `local` 现算，不再常驻 shell 变量。
 - **发版镜像的 Gitee 令牌不再进 URL、也不再进 argv**：`release.yml` 的 refs 步与
   `mirror-manifests.sh` 改经 `GIT_CONFIG_COUNT/KEY_0/VALUE_0` 下发 `Authorization: Basic`
   （`git -c` 会把含令牌的 key=value 曝在进程命令行里）；缺令牌的报错文案改成如实说

@@ -133,7 +133,22 @@ collect_checked() {
   [ "$bad" = 0 ] || { echo "产物目录里有其它版本的残留包 —— 清掉再跑（它们会被传进本 tag 的 Release）" >&2; exit 1; }
 }
 
-api_json() { curl -fsS --max-time 60 "$@"; }
+# Gitee API 令牌不进 URL、也不进 argv（2026-12-15 审查 low）：以前拼成 `?access_token=$TOKEN`
+# （会落进服务端/代理访问日志，且 `curl -v` / 报错回显里也会带出来），换成 `-H "…"` 又会
+# 曝在 ps 里。现在走 `Authorization: Bearer`（Gitee API v5 支持；2026-12-15 拿真令牌实测 200/401），
+# 且由 `--config -` 从 stdin 下发请求头。TOKEN 为空时不发头（verify 路径不需要凭据）。
+api_curl() {
+  if [ -n "${TOKEN}" ]; then
+    local tok_cfg="${TOKEN//\\/\\\\}"
+    tok_cfg="${tok_cfg//\"/\\\"}"
+    curl -sS --config - "$@" <<EOF
+header = "Authorization: Bearer ${tok_cfg}"
+EOF
+  else
+    curl -sS "$@"
+  fi
+}
+api_json() { api_curl -fsS --max-time 60 "$@"; }
 
 release_id() { # tag 不存在则创建；--dry 时只打印
   local id
@@ -142,10 +157,10 @@ release_id() { # tag 不存在则创建；--dry 时只打印
     printf 'dry-release-id'
     return 0
   fi
-  id="$(api_json "$API/releases/tags/${tag}?access_token=${TOKEN}" | jq -r '.id' 2>/dev/null || true)"
+  id="$(api_json "$API/releases/tags/${tag}" | jq -r '.id' 2>/dev/null || true)"
   if [ -z "${id}" ] || [ "${id}" = "null" ]; then
     id="$(api_json -X POST "$API/releases" \
-            -d "access_token=${TOKEN}" -d "tag_name=${tag}" -d "name=mnemo ${tag}" \
+            -d "tag_name=${tag}" -d "name=mnemo ${tag}" \
             -d "body=自动镜像自 GitHub Release ${tag}（GitHub 仍是唯一事实源，哈希两边通用）。" \
             -d "target_commitish=main" | jq -r '.id')"
     # 提示必须走 stderr（2026-12-10 实测）：函数是 `id="$(release_id)"` 被捕获的，
@@ -165,7 +180,7 @@ release_id() { # tag 不存在则创建；--dry 时只打印
 }
 
 attachment_id_of() { # <release_id> <文件名>；jq 里必须用变量传参（直接写 $2 是 shell 位置参数）
-  api_json "$API/releases/$1/attach_files?access_token=${TOKEN}" \
+  api_json "$API/releases/$1/attach_files" \
     | jq -r --arg n "$2" '.[] | select(.name == $n) | .id' | head -1
 }
 
@@ -196,7 +211,7 @@ prune_old_releases() {
     return 0
   fi
   local keep_tags
-  keep_tags="$(api_json "$API/releases?access_token=${TOKEN}&per_page=100" \
+  keep_tags="$(api_json "$API/releases?per_page=100" \
     | jq -r --arg t "${tag}" '[.[] | .tag_name]
              | map(select(test("^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$")))
              | sort_by(sub("^v"; "") | [ (split("-")[0] | split(".") | map(tonumber)),
@@ -205,18 +220,18 @@ prune_old_releases() {
   [ -n "$keep_tags" ] || { say "  取不到可解析的版本列表（跳过清理）"; return 0; }
   local rid old_tag n aid
   while IFS= read -r rid; do
-    old_tag="$(api_json "$API/releases/$rid?access_token=${TOKEN}" | jq -r '.tag_name')"
+    old_tag="$(api_json "$API/releases/$rid" | jq -r '.tag_name')"
     # 别用 `printf … | grep -q`（SC2337）：脚本是 set -euo pipefail，grep -q 命中即退，
     # 写端被 SIGPIPE 打断时整条管道返回 141 → 条件判 false → "要保留的 tag"被当成要清掉。
     grep -qx -- "$old_tag" <<< "$keep_tags" && continue
-    n="$(api_json "$API/releases/$rid/attach_files?access_token=${TOKEN}" | jq -r 'length')"
+    n="$(api_json "$API/releases/$rid/attach_files" | jq -r 'length')"
     [ "${n:-0}" -gt 0 ] || continue
     while IFS= read -r aid; do
       [ -n "$aid" ] || continue
-      api_json -X DELETE "$API/releases/$rid/attach_files/$aid?access_token=${TOKEN}" >/dev/null 2>&1 || true
-    done < <(api_json "$API/releases/$rid/attach_files?access_token=${TOKEN}" | jq -r '.[].id')
+      api_json -X DELETE "$API/releases/$rid/attach_files/$aid" >/dev/null 2>&1 || true
+    done < <(api_json "$API/releases/$rid/attach_files" | jq -r '.[].id')
     say "  已清理旧版本附件：${old_tag}（$n 件，Release 页保留）"
-  done < <(api_json "$API/releases?access_token=${TOKEN}&per_page=100" \
+  done < <(api_json "$API/releases?per_page=100" \
             | jq -r --arg t "${tag}" '.[] | select(.tag_name != $t)
                      | select(.tag_name | test("^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$"))
                      | .id')
@@ -234,10 +249,10 @@ prune_foreign() {
     belongs_to_tag "${name}" && continue
     aid="$(attachment_id_of "$rid" "${name}" || true)"
     if [ -n "$aid" ]; then
-      api_json -X DELETE "$API/releases/$rid/attach_files/$aid?access_token=${TOKEN}" >/dev/null
+      api_json -X DELETE "$API/releases/$rid/attach_files/$aid" >/dev/null
       say "  已清理不属于本 tag 的附件：${name}"
     fi
-  done < <(api_json "$API/releases/$rid/attach_files?access_token=${TOKEN}" | jq -r '.[].name')
+  done < <(api_json "$API/releases/$rid/attach_files" | jq -r '.[].name')
 }
 
 case "$cmd" in
@@ -292,7 +307,7 @@ case "$cmd" in
       name="$(basename "$f")"
       old="$(attachment_id_of "${id}" "${name}" || true)"
       if [ -n "$old" ]; then
-        api_json -X DELETE "$API/releases/${id}/attach_files/$old?access_token=${TOKEN}" >/dev/null
+        api_json -X DELETE "$API/releases/${id}/attach_files/$old" >/dev/null
         say "  旧附件已删除：${name}"
       fi
       say "  上传 ${name}（$(wc -c < "$f" | tr -d ' ') 字节）…"
@@ -300,8 +315,8 @@ case "$cmd" in
       for attempt in 1 2 3; do
         # 失败时必须读响应体：Gitee 的"配额已满"只在 body 里写着，不读就只能对着
         # 一句"上传失败"猜（2026-10-06 在另一个仓库上踩过）。
-        if code="$(curl -sS --max-time 900 --connect-timeout 30 -o "$body" -w '%{http_code}' \
-             -X POST "$API/releases/${id}/attach_files?access_token=${TOKEN}" -F "file=@$f")" \
+        if code="$(api_curl --max-time 900 --connect-timeout 30 -o "$body" -w '%{http_code}' \
+             -X POST "$API/releases/${id}/attach_files" -F "file=@$f")" \
            && [ "${code:-0}" -ge 200 ] && [ "${code:-0}" -lt 300 ]; then
           ok=1; break
         fi
@@ -331,7 +346,7 @@ case "$cmd" in
   list)
     need_token
     id="$(release_id)"
-    api_json "$API/releases/${id}/attach_files?access_token=${TOKEN}" | jq -r '.[] | "\(.id)\t\(.name)"'
+    api_json "$API/releases/${id}/attach_files" | jq -r '.[] | "\(.id)\t\(.name)"'
     ;;
   *) usage ;;
 esac

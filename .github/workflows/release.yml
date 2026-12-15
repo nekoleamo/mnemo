@@ -277,11 +277,24 @@ jobs:
           # 上一版的红就是这条拒出来的。删的判据收紧到「本地有同名 tag 且对象不同」，
           # 远端独有的 tag 不碰。⚠ 删 tag 会连带删掉那个 tag 的 Release/附件（同日实测）——
           # 本步排在附件 job 之前只挡得住常规发版；本地 tag 被改写时这条假设不成立
-          # （2026-12-15 审查 medium）。所以删前先问 Gitee API 有没有 Release：只有明确 404
-          # （空壳 tag）才删，其余一律停手报错交人工；删掉的 tag 名与两个 sha 落 job summary。
-          # 删 tag 的判据是「Gitee API 返 404 = 该 tag 没挂 Release」，但**令牌失效也可能被返
-          # 404**（鉴权失败伪装成不存在），那样就是 fail-open：我们会把有附件的 tag 删掉。
+          # （2026-12-15 审查 medium）。所以删前先问 Gitee API 有没有 Release：只有明确没有
+          # Release（空壳 tag）才删，其余一律停手报错交人工；删掉的 tag 名与两个 sha 落 job summary。
+          # 删 tag 的判据是「Gitee API 确认该 tag 没挂 Release」，但**令牌失效也可能被伪装成
+          # 不存在**，那样就是 fail-open：我们会把有附件的 tag 删掉。
           # 所以首次要删之前先用 /user 确认令牌可用（只在真有 mismatch 时调，不影响常规路径）。
+          # Gitee API v5 认 `Authorization: Bearer <token>`（2026-12-15 拿真令牌实测：/user 200、
+          # 坏令牌 401、**没有 Release 的 tag 返回 HTTP 200 + body `null`**，不是 404）。
+          # 令牌既不走 URL query（会落进服务端/代理访问日志），也不进 argv（`ps` 同用户可见）
+          # ——经 `--config -` 从 stdin 下发请求头。
+          # 令牌按 curl 配置语法转义引号/反斜杠，免得含特殊字符时配置语法断掉。
+          # 输出：响应体 + 换行 + 末行 http_code（调用方按最后一截拆）。
+          gitee_api() {
+            local tok_cfg="${GITEE_TOKEN//\\/\\\\}"
+            tok_cfg="${tok_cfg//\"/\\\"}"
+            curl -s --max-time 30 -w '\n%{http_code}' --config - 2>/dev/null "$1" <<EOF
+          header = "Authorization: Bearer ${tok_cfg}"
+          EOF
+          }
           user_checked=""
           summary=""
           while read -r rsha rref; do
@@ -290,30 +303,29 @@ jobs:
             if [ -n "$lsha" ] && [ "$lsha" != "$rsha" ]; then
               t="${rref#refs/tags/}"
               if [ -z "$user_checked" ]; then
-                ucode="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' 2>/dev/null \
-                  -G --data-urlencode "access_token=${GITEE_TOKEN}" \
-                  "https://gitee.com/api/v5/user")" || ucode=000
-                [ "$ucode" = "200" ] || { echo "::error::Gitee API /user 返回 ${ucode}：令牌不可用，无法把 404 解读成「没有 Release」（会把有附件的 tag 误删），本步停手。"; exit 1; }
+                uresp="$(gitee_api "https://gitee.com/api/v5/user")" || uresp=""
+                ucode="${uresp##*$'\n'}"; [ -n "$ucode" ] || ucode=000
+                [ "$ucode" = "200" ] || { echo "::error::Gitee API /user 返回 ${ucode}：令牌不可用，无法确认「没有 Release」（会把有附件的 tag 误删），本步停手。"; exit 1; }
                 user_checked=1
               fi
-              # Gitee API v5 文档说也能走 `Authorization: Bearer <token>`，但本仓从未拿真令牌验过；
-              # query 参数那一套 mirror-gitee.sh 已跟过多次真实发版。鉴权方式写错 = API 恒非 404
-              # = refs 永远卡住，所以这里沿用已验证的 query，不蹭未验的 header。要换先拿真令牌
-              # 跑通 200/404/401 三例。
-              # 令牌进 query 必须 URL 编码（2026-12-15）：已不再校字符集（Basic 头容得下
-              # 任何字符），但这里不编码的话令牌含 & + = 等会把 query 截断 → API 401 →
-              # fail-closed 卡死 refs，而 git push 本身其实没问题。
-              # stderr 一律丢掉（2026-12-15 审查 low）：只看 -w 的 http_code，不给 curl
-              # 回显完整 URL 的机会，失败已由 code=000 兑底。
-              code="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' 2>/dev/null \
-                -G --data-urlencode "access_token=${GITEE_TOKEN}" \
-                "https://gitee.com/api/v5/repos/${user}/mnemo/releases/tags/${t}")" || code=000
-              if [ "$code" != "404" ]; then
-                echo "::error::远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}），Gitee API 返回 ${code}（不是 404）—— 不能确认它没挂 Release/附件，拒绝自动删 tag，请人工处理。"
+              # stderr 一律丢掉（2026-12-15 审查 low）：只看 http_code 与响应体，
+              # 不给 curl 回显完整 URL 的机会，失败已由 code=000 兜底。
+              # 「没有 Release」的判据（2026-12-15 真令牌实测）：Gitee 对不存在的 release tag
+              # 返回 **200 + body `null`**（不是 404）；404 也一并认，兼容未来改回 REST 语义。
+              # 其余（401/403/5xx/000/200 带回对象）一律拒删。
+              resp="$(gitee_api "https://gitee.com/api/v5/repos/${user}/mnemo/releases/tags/${t}")" || resp=""
+              code="${resp##*$'\n'}"; [ -n "$code" ] || code=000
+              rbody="${resp%$'\n'*}"
+              rbody_trim="$(printf '%s' "$rbody" | tr -d '[:space:]')"
+              no_release=0
+              if [ "$code" = "404" ]; then no_release=1
+              elif [ "$code" = "200" ] && [ "$rbody_trim" = "null" ]; then no_release=1; fi
+              if [ "$no_release" != "1" ]; then
+                echo "::error::远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}），Gitee API 返回 ${code} / body ${rbody_trim:0:60}（不是「无 Release」）—— 不能确认它没挂 Release/附件，拒绝自动删 tag，请人工处理。"
                 exit 1
               fi
-              echo "· 远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}）：先删（Gitee API 404，无 Release）"
-              summary="${summary}- 删远端 \`${t}\`：远端 ${rsha} → 本地 ${lsha}（API 404，无 Release）"$'\n'
+              echo "· 远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}）：先删（Gitee API ${code}，无 Release）"
+              summary="${summary}- 删远端 \`${t}\`：远端 ${rsha} → 本地 ${lsha}（API ${code}，无 Release）"$'\n'
               gitee_git push -q "$remote" ":${rref}" || echo "::warning::删除远端 ${rref} 失败，下面的推送可能仍以 exists 失败"
             fi
           done < <(gitee_git ls-remote --tags "$remote" 'refs/tags/*')
