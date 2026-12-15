@@ -261,7 +261,9 @@ jobs:
           # detached HEAD，本地**没有** refs/heads/main —— `+refs/heads/*` 匹配到零个 ref，
           # 配上 `--prune` 就等于“删掉 Gitee 的 main”，Gitee 直接拒：“refusing to delete the
           # current branch”。拉一次之后本地有 main，--prune 才只删真的多余分支。
-          git fetch --no-tags origin "+refs/heads/*:refs/heads/*"
+          # --update-head-ok：workflow_dispatch 重跑时 checkout 的是 main 而不是 detached HEAD，
+          # 不带它 git 会拒绝 fetch into checked out branch（refs/heads/main）。
+          git fetch --no-tags --update-head-ok origin "+refs/heads/*:refs/heads/*"
           remote="https://gitee.com/${user}/mnemo.git"
           # 令牌不进 URL、也不进 argv（2026-12-15 审查 low）：经 Authorization: Basic 头交给
           # gitee.com，且用 GIT_CONFIG_* 环境变量注入（`git -c` 会把含令牌的 key=value 曝在
