@@ -95,8 +95,9 @@ need_token() {
   require_token_shape
 }
 
-# 外部输入回显（2026-12-15 审查 low）：剔除控制字符并截断，防伪造 ::warning:: 行。
-safe_echo() { printf '%s' "$1" | tr -d '\000-\037\177' | cut -c1-40; }
+# 外部输入回显（2026-12-15 审查 low）：剔除控制字符 + 把 `::` 中和成全角（Actions runner 解析
+# `::word::` 工作流命令，而 `::` 本身不属控制字符，光 tr+cut 拦不住）+ 截断。
+safe_echo() { printf '%s' "$1" | tr -d '\000-\037\177' | cut -c1-40 | sed 's/::/：：/g'; }
 
 # 本 tag 允许出现在 Release 上的资产形状。
 # 为什么要有白名单：产物目录可能被复用，上一次的包留在里面就会被传进**本 tag** 的 Release，
@@ -254,7 +255,7 @@ prune_old_releases() {
       case "$aid" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（$(safe_echo "${aid}")），跳过删除" >&2; continue ;; esac
       api_json -X DELETE "$API/releases/$rid/attach_files/$aid" >/dev/null 2>&1 || true
     done < <(api_json "$API/releases/$rid/attach_files" | jq -r '.[].id')
-    say "  已清理旧版本附件：${old_tag}（$n 件，Release 页保留）"
+    say "  已清理旧版本附件：$(safe_echo "${old_tag}")（$n 件，Release 页保留）"
   done < <(api_json "$API/releases?per_page=100" \
             | jq -r --arg t "${tag}" '.[] | select(.tag_name != $t)
                      | select(.tag_name | test("^v?[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$"))
@@ -278,7 +279,7 @@ prune_foreign() {
     if [ -n "$aid" ]; then
       case "$aid" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（$(safe_echo "${aid}")），跳过删除" >&2; continue ;; esac
       api_json -X DELETE "$API/releases/$rid/attach_files/$aid" >/dev/null
-      say "  已清理不属于本 tag 的附件：${name}"
+      say "  已清理不属于本 tag 的附件：$(safe_echo "${name}")"
     fi
   done < <(api_json "$API/releases/$rid/attach_files" | jq -r '.[].name')
 }
