@@ -276,8 +276,12 @@ jobs:
             lsha="$(git rev-parse -q --verify "$rref" || true)"
             if [ -n "$lsha" ] && [ "$lsha" != "$rsha" ]; then
               t="${rref#refs/tags/}"
+              # 令牌进 query 必须 URL 编码（2026-12-15）：已不再校字符集（Basic 头容得下
+              # 任何字符），但这里不编码的话令牌含 & + = 等会把 query 截断 → API 401 →
+              # fail-closed 卡死 refs，而 git push 本身其实没问题。
               code="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' \
-                "https://gitee.com/api/v5/repos/${user}/mnemo/releases/tags/${t}?access_token=${GITEE_TOKEN}")" || code=000
+                -G --data-urlencode "access_token=${GITEE_TOKEN}" \
+                "https://gitee.com/api/v5/repos/${user}/mnemo/releases/tags/${t}")" || code=000
               if [ "$code" != "404" ]; then
                 echo "::error::远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}），Gitee API 返回 ${code}（不是 404）—— 不能确认它没挂 Release/附件，拒绝自动删 tag，请人工处理。"
                 exit 1
