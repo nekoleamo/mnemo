@@ -115,16 +115,21 @@ if ! diff -q <(grep -oE '[0-9a-f]{64}' "$dir/packaging/mnemo.rb") \
 fi
 echo "✓ 哈希两版一致（$(grep -cE '[0-9a-f]{64}' "$dir/packaging-gitee/mnemo.rb") 个）"
 
-# Gitee 令牌不进 URL（2026-12-15 审查 low）：以前拼成 https://user:TOKEN@gitee.com/…，
-# 凭据会落进临时仓 .git/config 与报错回显；改用只对 gitee.com 生效的 Authorization: Basic 头。
-# `git -c` 是单条命令的临时配置，不写进任何仓库；GitHub 分支 auth_cfg 为空、走原样 git。
-auth_cfg=""
+# Gitee 令牌不进 URL、也不进 argv（2026-12-15 审查 low）：以前拼成 https://user:TOKEN@gitee.com/…
+# （凭据落进临时仓 .git/config 与报错回显），换成 `git -c` 后令牌又曝在 ps / procfs 里。
+# 现在经 GIT_CONFIG_* 环境变量只对 gitee.com 下发 Authorization: Basic（需 git ≥ 2.31，
+# 本机 2.54 实测带头），不写任何配置文件。GitHub 分支 basic 为空、走原样 git。
+basic=""
 if [ "$is_gitee" = 1 ] && [ -n "${GITEE_TOKEN:-}" ]; then
-  _basic="$(printf '%s:%s' "$user" "$GITEE_TOKEN" | base64 | tr -d '\n')"
-  auth_cfg="http.https://gitee.com/.extraheader=Authorization: Basic ${_basic}"
+  basic="$(printf '%s:%s' "$user" "$GITEE_TOKEN" | base64 | tr -d '\n')"
 fi
 gitee_git() {
-  if [ -n "$auth_cfg" ]; then git -c "$auth_cfg" "$@"; else git "$@"; fi
+  if [ -n "$basic" ]; then
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='http.https://gitee.com/.extraheader' \
+      GIT_CONFIG_VALUE_0="Authorization: Basic ${basic}" git "$@"
+  else
+    git "$@"
+  fi
 }
 
 # publish <仓库> <目标路径> <源文件>

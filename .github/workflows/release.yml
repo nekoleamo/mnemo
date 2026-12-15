@@ -251,7 +251,11 @@ jobs:
           user="${GITEE_USER:-null_593_5354}"
           # 不用 `git push --mirror`：它连 refs/remotes/origin/* 一起推，而 Gitee 拒绝 hidden ref
           # （`! [remote rejected] origin/main`），结局是"refs 都上去了但退出码 1"。
-          # 显式 refspec + --prune：分支与 tag 全量对齐，远端多出来的分支跟着删。
+          # 分支与 tag **分两次 push**（2026-12-15 审查 high）：以前一条 push 同时带两个 refspec
+          # 加 `--prune`，而 `--prune` 是按 refspec 的 **目标** 匹配的 —— 实测远端独有的 tag
+          # （哪怕本地根本没同名 tag）会被静默 `[deleted]`，在 Gitee 上等于连带删掉那个 tag 的
+          # Release 与全部附件，而且绕过了下面那道「非 404 就拒绝删」的 fail-closed。
+          # 现在 --prune 只跟 heads：分支照旧对齐，远端独有的 tag 真正不碰。
           #
           # 先把远端的 heads 抓成本地同名 ref（2026-12-10 实测失败）：tag 触发的 checkout 是
           # detached HEAD，本地**没有** refs/heads/main —— `+refs/heads/*` 匹配到零个 ref，
@@ -259,10 +263,15 @@ jobs:
           # current branch”。拉一次之后本地有 main，--prune 才只删真的多余分支。
           git fetch --no-tags origin "+refs/heads/*:refs/heads/*"
           remote="https://gitee.com/${user}/mnemo.git"
-          # 令牌不进 URL（2026-12-15 审查 low）：经 Authorization: Basic 头交给 gitee.com，
-          # `-c` 只对单条命令生效，不写进 .git/config，也不给 git 的报错回显留凭据。
+          # 令牌不进 URL、也不进 argv（2026-12-15 审查 low）：经 Authorization: Basic 头交给
+          # gitee.com，且用 GIT_CONFIG_* 环境变量注入（`git -c` 会把含令牌的 key=value 曝在
+          # ps / procfs 里）。两者都只对单条命令生效，不写进 .git/config。
+          # 需 git ≥ 2.31（runner 与本机 2.54 均满足，已实测头会被发出）。
           basic="$(printf '%s:%s' "$user" "$GITEE_TOKEN" | base64 | tr -d '\n')"
-          gitee_git() { git -c "http.https://gitee.com/.extraheader=Authorization: Basic ${basic}" "$@"; }
+          gitee_git() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='http.https://gitee.com/.extraheader' \
+              GIT_CONFIG_VALUE_0="Authorization: Basic ${basic}" git "$@"
+          }
           # 与本地不一致的远端 tag 先删再推（2026-12-15）：Gitee 对已存在的 tag **不接受 force**
           # （remote rejected: reference already exists），而它在建 Release 时会顺手造 tag，
           # 上一版的红就是这条拒出来的。删的判据收紧到「本地有同名 tag 且对象不同」，
@@ -270,16 +279,33 @@ jobs:
           # 本步排在附件 job 之前只挡得住常规发版；本地 tag 被改写时这条假设不成立
           # （2026-12-15 审查 medium）。所以删前先问 Gitee API 有没有 Release：只有明确 404
           # （空壳 tag）才删，其余一律停手报错交人工；删掉的 tag 名与两个 sha 落 job summary。
+          # 删 tag 的判据是「Gitee API 返 404 = 该 tag 没挂 Release」，但**令牌失效也可能被返
+          # 404**（鉴权失败伪装成不存在），那样就是 fail-open：我们会把有附件的 tag 删掉。
+          # 所以首次要删之前先用 /user 确认令牌可用（只在真有 mismatch 时调，不影响常规路径）。
+          user_checked=""
           summary=""
           while read -r rsha rref; do
             case "$rref" in *'^{}') continue ;; esac
             lsha="$(git rev-parse -q --verify "$rref" || true)"
             if [ -n "$lsha" ] && [ "$lsha" != "$rsha" ]; then
               t="${rref#refs/tags/}"
+              if [ -z "$user_checked" ]; then
+                ucode="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' 2>/dev/null \
+                  -G --data-urlencode "access_token=${GITEE_TOKEN}" \
+                  "https://gitee.com/api/v5/user")" || ucode=000
+                [ "$ucode" = "200" ] || { echo "::error::Gitee API /user 返回 ${ucode}：令牌不可用，无法把 404 解读成「没有 Release」（会把有附件的 tag 误删），本步停手。"; exit 1; }
+                user_checked=1
+              fi
+              # Gitee API v5 文档说也能走 `Authorization: Bearer <token>`，但本仓从未拿真令牌验过；
+              # query 参数那一套 mirror-gitee.sh 已跟过多次真实发版。鉴权方式写错 = API 恒非 404
+              # = refs 永远卡住，所以这里沿用已验证的 query，不蹭未验的 header。要换先拿真令牌
+              # 跑通 200/404/401 三例。
               # 令牌进 query 必须 URL 编码（2026-12-15）：已不再校字符集（Basic 头容得下
               # 任何字符），但这里不编码的话令牌含 & + = 等会把 query 截断 → API 401 →
               # fail-closed 卡死 refs，而 git push 本身其实没问题。
-              code="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' \
+              # stderr 一律丢掉（2026-12-15 审查 low）：只看 -w 的 http_code，不给 curl
+              # 回显完整 URL 的机会，失败已由 code=000 兑底。
+              code="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' 2>/dev/null \
                 -G --data-urlencode "access_token=${GITEE_TOKEN}" \
                 "https://gitee.com/api/v5/repos/${user}/mnemo/releases/tags/${t}")" || code=000
               if [ "$code" != "404" ]; then
@@ -294,8 +320,10 @@ jobs:
           if [ -n "$summary" ]; then
             { echo "### refs 镜像：删除了与本地不一致的远端 tag"; echo "$summary"; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           fi
-          gitee_git push --force --prune "$remote" \
-            "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
+          # 分支（带 --prune，远端多出来的分支跟着删）与 tag（**不带 --prune**，远端独有的 tag
+          # 不碰，它们可能挂着 Release/附件）分两条 push（2026-12-15 审查 high）。
+          gitee_git push --force --prune "$remote" "+refs/heads/*:refs/heads/*"
+          gitee_git push --force "$remote" "+refs/tags/*:refs/tags/*"
 
       # 资产必须在**本 job 内**下载：job 之间不共享工作区，mirror-gitee 那份 mirror-assets/
       # 在另一个 runner 上（2026-12-11 审查 medium：抽脚本时把渲染步骤连下载一起搬走了，
