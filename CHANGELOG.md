@@ -7,6 +7,15 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## 未发布
+
+- **refs 镜像按剥到提交比 tag**：远端 tag 与本地 tag 可能是同一提交、不同形态（annotated tag
+  对象 vs Gitee 自建轻量 tag，v0.5.13 实发就是），直接比对象 sha 会误报不一致，进删除分支
+  后被「有 Release 拒删」拦下，整条镜像链停在 refs。现在两边都剥到提交比，提交一致的 tag
+  不删也不重推（Gitee 不接受覆盖已存在 tag）。
+- **refs 镜像 fetch 加 `--update-head-ok`**：`workflow_dispatch` 手工重跑时 checkout 的是 main
+  而不是 detached HEAD，不带它 `git fetch` 会拒绝 `fetch into checked out branch`（exit 128）。
+
 ## v0.5.14 · 2026-12-15
 
 发布说明：`docs/releases/v0.5.14.md`。这一版**没有 Go 代码改动**（检索算法、库结构、产物形态与
@@ -53,6 +62,11 @@ v0.5.13 逐字相同，schema 仍 v23）：只把发布链的一批真缺陷放�
   退出；`safe_echo` 剔除控制字符、截断并中和 `::`（Actions runner 会解析 `::word::` 工作流命令），
   所有外部返回的 id / tag / 附件名在告警与日志里回显都走它。
 
+**地板**：发版当日已重钉（2026-12-16 02:16，`v0.5.14 / a78662b`，快照
+`bench-auto-20261216-020208-68608.db`，9 套 × 2 档 52 行）。Go 代码与 v0.5.13 逐字相同，
+差异全归语料增长：`en-80` base `@1` 39→38、`en-holdout` base `@8` 41→43 / pro `@8` 48→49、
+`needles-950` 两档 `@3/@8` 635/637→639/641、`multi-pages` 两档 `R@8` 各 +0.01、
+`paraphrase-60` base `@8` 14→15；其余逐位不动。详见 `docs/实测与基线.md`。
 ## v0.5.13 · 2026-12-15
 
 发布说明：`docs/releases/v0.5.13.md`。**召回代码、库结构与产物形态和 v0.5.12 逐字相同**
