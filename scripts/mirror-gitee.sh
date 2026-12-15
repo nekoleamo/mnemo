@@ -72,6 +72,18 @@ run() { # 会改远端的命令一律过这里：--dry 时只打印
   "$@"
 }
 
+# 令牌格式守卫（2026-12-15 审查 medium）：下沉到 api_curl 这个唯一出口 + need_token，
+# 新增 TOKEN 消费路径不会再漏防。白名单而不是黑名单（2026-12-15 审查 low）：Gitee 令牌是
+# hex 串，只认 [0-9A-Za-z]，换行/CR/引号/反斜杠/tab 等 curl 配置元字符一并拒掉。
+# 空令牌不查（verify 等免凭据路径）。
+require_token_shape() {
+  case "${TOKEN}" in
+    *[!0-9A-Za-z]*)
+      echo "GITEE_TOKEN 含非字母数字字符 —— 不像正常令牌，拒绝使用（防 curl 配置注入）。" >&2
+      exit 1 ;;
+  esac
+}
+
 need_token() {
   [ -n "${TOKEN}" ] || {
     # 缺凭据要**显式报错**：镜像没跑却 exit 0，等于让"国内可以下载"这句话变成一句谎
@@ -80,14 +92,11 @@ need_token() {
     echo "（本脚本只认 env，不读任何 secrets 文件 —— 这是刻意的边界）" >&2
     exit 1
   }
-  # 令牌会进 curl 的 stdin 配置（见 api_curl）：含 CR/LF 时配置会断行，引号/反斜杠只可能是
-  # 贴错或被注入（Gitee 令牌是 hex 串）；只有真要用凭据的路径才查（2026-12-15 审查 low）。
-  case "${TOKEN}" in
-    *$'\n'* | *$'\r'* | *'"'* | *\\*)
-      echo "GITEE_TOKEN 含换行/CR/引号/反斜杠 —— 不像正常令牌，拒绝使用（防 curl 配置注入）。" >&2
-      exit 1 ;;
-  esac
+  require_token_shape
 }
+
+# 外部输入回显（2026-12-15 审查 low）：剔除控制字符并截断，防伪造 ::warning:: 行。
+safe_echo() { printf '%s' "$1" | tr -d '\000-\037\177' | cut -c1-40; }
 
 # 本 tag 允许出现在 Release 上的资产形状。
 # 为什么要有白名单：产物目录可能被复用，上一次的包留在里面就会被传进**本 tag** 的 Release，
@@ -149,6 +158,7 @@ collect_checked() {
 # 且由 `--config -` 从 stdin 下发请求头。TOKEN 为空时不发头（verify 路径不需要凭据）。
 api_curl() {
   if [ -n "${TOKEN}" ]; then
+    require_token_shape # 单一拦截点：任何带令牌的请求都过这里
     local tok_cfg="${TOKEN//\\/\\\\}"
     tok_cfg="${tok_cfg//\"/\\\"}"
     curl -sS --config - "$@" <<EOF
@@ -182,7 +192,7 @@ release_id() { # tag 不存在则创建；--dry 时只打印
   # 只认纯数字：上面那条坑就是靠这行提前把“id 里掺了汉字”变成一句人话
   case "${id}" in
     '' | *[!0-9]*)
-      echo "取不到 Release id（需 projects 权限；拿到的是 ${id:-<空>}）" >&2
+      echo "取不到 Release id（需 projects 权限；拿到的是 $(safe_echo "${id:-<空>}")）" >&2
       exit 1
       ;;
   esac
@@ -232,7 +242,7 @@ prune_old_releases() {
   while IFS= read -r rid; do
     # rid/aid 来自 API 响应、会内插进 DELETE URL（2026-12-15 审查 low）：只认纯数字，
     # 其它形状跳过并告警（正常 API 不会给出非数字，防的是接口异常/被投毒）。
-    case "$rid" in '' | *[!0-9]*) echo "::warning::Gitee 返回了非数字 Release id（${rid:-<空>}），跳过该条清理" >&2; continue ;; esac
+    case "$rid" in '' | *[!0-9]*) echo "::warning::Gitee 返回了非数字 Release id（$(safe_echo "${rid:-<空>}")），跳过该条清理" >&2; continue ;; esac
     old_tag="$(api_json "$API/releases/$rid" | jq -r '.tag_name')"
     # 别用 `printf … | grep -q`（SC2337）：脚本是 set -euo pipefail，grep -q 命中即退，
     # 写端被 SIGPIPE 打断时整条管道返回 141 → 条件判 false → "要保留的 tag"被当成要清掉。
@@ -241,7 +251,7 @@ prune_old_releases() {
     [ "${n:-0}" -gt 0 ] || continue
     while IFS= read -r aid; do
       [ -n "$aid" ] || continue
-      case "$aid" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（${aid}），跳过删除" >&2; continue ;; esac
+      case "$aid" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（$(safe_echo "${aid}")），跳过删除" >&2; continue ;; esac
       api_json -X DELETE "$API/releases/$rid/attach_files/$aid" >/dev/null 2>&1 || true
     done < <(api_json "$API/releases/$rid/attach_files" | jq -r '.[].id')
     say "  已清理旧版本附件：${old_tag}（$n 件，Release 页保留）"
@@ -258,14 +268,15 @@ prune_foreign() {
     say "  [dry] 清理本 Release 上不属于 ${tag} 的残留附件"
     return 0
   fi
-  # rid 会内插进 DELETE/查询 URL（2026-12-15 审查 low 同款）：只认纯数字，否则不进清理。
-  case "$rid" in '' | *[!0-9]*) echo "::warning::release id 非数字（${rid:-<空>}），跳过残留附件清理" >&2; return 0 ;; esac
+  # rid 会内插进 DELETE/查询 URL（2026-12-15 审查 low 同款）：只认纯数字，否则 fail-closed
+  # （2026-12-15 审查 low：静默跳过是失效模式，API 异常要显式报错而不是当作"没东西可清"）。
+  case "$rid" in '' | *[!0-9]*) echo "release id 非数字（$(safe_echo "${rid:-<空>}")），拒绝清理残留附件" >&2; exit 1 ;; esac
   while IFS= read -r name; do
     [ -n "${name}" ] || continue
     belongs_to_tag "${name}" && continue
     aid="$(attachment_id_of "$rid" "${name}" || true)"
     if [ -n "$aid" ]; then
-      case "$aid" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（${aid}），跳过删除" >&2; continue ;; esac
+      case "$aid" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（$(safe_echo "${aid}")），跳过删除" >&2; continue ;; esac
       api_json -X DELETE "$API/releases/$rid/attach_files/$aid" >/dev/null
       say "  已清理不属于本 tag 的附件：${name}"
     fi
@@ -324,7 +335,7 @@ case "$cmd" in
       name="$(basename "$f")"
       old="$(attachment_id_of "${id}" "${name}" || true)"
       if [ -n "$old" ]; then
-        case "$old" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（${old}），跳过删旧" >&2; old="" ;; esac
+        case "$old" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（$(safe_echo "${old}")），跳过删旧" >&2; old="" ;; esac
       fi
       if [ -n "$old" ]; then
         api_json -X DELETE "$API/releases/${id}/attach_files/$old" >/dev/null
