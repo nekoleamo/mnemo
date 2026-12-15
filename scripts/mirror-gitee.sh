@@ -29,6 +29,13 @@ REPO="${MNEMO_GITEE_REPO:-null_593_5354/mnemo}"
 API="https://gitee.com/api/v5/repos/${REPO}"
 SITE="https://gitee.com/${REPO}"
 TOKEN="${GITEE_TOKEN:-}"
+# 令牌会进 curl 的 stdin 配置（见 api_curl）：含 CR/LF 时配置会断行（2026-12-15 审查 low），
+# 引号/反斜杠只可能是贴错或被注入（Gitee 令牌是 hex 串）。入口直接报错退出。
+case "${TOKEN}" in
+  *$'\n'* | *$'\r'* | *'"'* | *\\*)
+    echo "GITEE_TOKEN 含换行/CR/引号/反斜杠 —— 不像正常令牌，拒绝使用（防 curl 配置注入）。" >&2
+    exit 1 ;;
+esac
 KEEP="${MNEMO_GITEE_KEEP_RELEASES:-2}"
 
 DRY=0
@@ -220,6 +227,9 @@ prune_old_releases() {
   [ -n "$keep_tags" ] || { say "  取不到可解析的版本列表（跳过清理）"; return 0; }
   local rid old_tag n aid
   while IFS= read -r rid; do
+    # rid/aid 来自 API 响应、会内插进 DELETE URL（2026-12-15 审查 low）：只认纯数字，
+    # 其它形状跳过并告警（正常 API 不会给出非数字，防的是接口异常/被投毒）。
+    case "$rid" in '' | *[!0-9]*) echo "::warning::Gitee 返回了非数字 Release id（${rid:-<空>}），跳过该条清理" >&2; continue ;; esac
     old_tag="$(api_json "$API/releases/$rid" | jq -r '.tag_name')"
     # 别用 `printf … | grep -q`（SC2337）：脚本是 set -euo pipefail，grep -q 命中即退，
     # 写端被 SIGPIPE 打断时整条管道返回 141 → 条件判 false → "要保留的 tag"被当成要清掉。
@@ -228,6 +238,7 @@ prune_old_releases() {
     [ "${n:-0}" -gt 0 ] || continue
     while IFS= read -r aid; do
       [ -n "$aid" ] || continue
+      case "$aid" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（${aid}），跳过删除" >&2; continue ;; esac
       api_json -X DELETE "$API/releases/$rid/attach_files/$aid" >/dev/null 2>&1 || true
     done < <(api_json "$API/releases/$rid/attach_files" | jq -r '.[].id')
     say "  已清理旧版本附件：${old_tag}（$n 件，Release 页保留）"
@@ -249,6 +260,7 @@ prune_foreign() {
     belongs_to_tag "${name}" && continue
     aid="$(attachment_id_of "$rid" "${name}" || true)"
     if [ -n "$aid" ]; then
+      case "$aid" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（${aid}），跳过删除" >&2; continue ;; esac
       api_json -X DELETE "$API/releases/$rid/attach_files/$aid" >/dev/null
       say "  已清理不属于本 tag 的附件：${name}"
     fi
@@ -306,6 +318,9 @@ case "$cmd" in
       [ -n "$f" ] || continue
       name="$(basename "$f")"
       old="$(attachment_id_of "${id}" "${name}" || true)"
+      if [ -n "$old" ]; then
+        case "$old" in *[!0-9]*) echo "::warning::Gitee 返回了非数字附件 id（${old}），跳过删旧" >&2; old="" ;; esac
+      fi
       if [ -n "$old" ]; then
         api_json -X DELETE "$API/releases/${id}/attach_files/$old" >/dev/null
         say "  旧附件已删除：${name}"

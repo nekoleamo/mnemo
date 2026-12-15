@@ -254,7 +254,7 @@ jobs:
           # 分支与 tag **分两次 push**（2026-12-15 审查 high）：以前一条 push 同时带两个 refspec
           # 加 `--prune`，而 `--prune` 是按 refspec 的 **目标** 匹配的 —— 实测远端独有的 tag
           # （哪怕本地根本没同名 tag）会被静默 `[deleted]`，在 Gitee 上等于连带删掉那个 tag 的
-          # Release 与全部附件，而且绕过了下面那道「非 404 就拒绝删」的 fail-closed。
+          # Release 与全部附件，而且绕过了下面那道「API 确认没挂 Release 才允许删」的 fail-closed。
           # 现在 --prune 只跟 heads：分支照旧对齐，远端独有的 tag 真正不碰。
           #
           # 先把远端的 heads 抓成本地同名 ref（2026-12-10 实测失败）：tag 触发的 checkout 是
@@ -267,6 +267,14 @@ jobs:
           # gitee.com，且用 GIT_CONFIG_* 环境变量注入（`git -c` 会把含令牌的 key=value 曝在
           # ps / procfs 里）。两者都只对单条命令生效，不写进 .git/config。
           # 需 git ≥ 2.31（runner 与本机 2.54 均满足，已实测头会被发出）。
+          # 令牌会进 curl 的 stdin 配置（见 gitee_api）与 Basic 头（2026-12-15 审查 low）：含
+          # CR/LF 时 curl 配置会断行、可有 401 或改变请求；引号/反斜杠只可能是贴错或被注入
+          # （Gitee 令牌是 hex 串），入口直接报错退出而不是硬转义。
+          case "${GITEE_TOKEN}" in
+            *$'\n'* | *$'\r'* | *'"'* | *\\*)
+              echo "::error::GITEE_TOKEN 含换行/CR/引号/反斜杠 —— 不像正常令牌，拒绝使用（防 curl 配置注入）。"
+              exit 1 ;;
+          esac
           basic="$(printf '%s:%s' "$user" "$GITEE_TOKEN" | base64 | tr -d '\n')"
           gitee_git() {
             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='http.https://gitee.com/.extraheader' \
