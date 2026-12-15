@@ -305,10 +305,26 @@ jobs:
           }
           user_checked=""
           summary=""
+          # 远端 tag 与本地 tag 可能是「同一提交、不同形态」（annotated tag 对象 vs Gitee 自建的
+          # 轻量 tag，v0.5.13 实发时就是这样）：直接比对象 sha 会误报不一致，进而进删除分支、
+          # 被「有 Release 拒删」拦下，整条镜像链就停在 refs 这一步（v0.5.14 实发踩到）。所以
+          # 先把两边都剥到提交再比；提交一致的 tag 不删、也不重推（Gitee 不接受覆盖已存在 tag）。
+          declare -A rpeel=()
+          refs_out="$(gitee_git ls-remote --tags "$remote" 'refs/tags/*')" || { echo "::error::ls-remote Gitee 失败"; exit 1; }
+          while read -r sha ref; do
+            [ -n "${ref:-}" ] || continue
+            case "$ref" in *'^{}') rpeel["${ref%'^{}'}"]="$sha" ;; esac
+          done <<< "$refs_out"
+          skip_push=()
           while read -r rsha rref; do
-            case "$rref" in *'^{}') continue ;; esac
-            lsha="$(git rev-parse -q --verify "$rref" || true)"
-            if [ -n "$lsha" ] && [ "$lsha" != "$rsha" ]; then
+            case "$rref" in ''|*'^{}') continue ;; esac
+            lsha="$(git rev-parse -q --verify "${rref}^{commit}" || true)"
+            rcommit="${rpeel[$rref]:-$rsha}"
+            if [ -n "$lsha" ] && [ "$lsha" = "$rcommit" ]; then
+              skip_push+=("$rref")
+              continue
+            fi
+            if [ -n "$lsha" ] && [ "$lsha" != "$rcommit" ]; then
               t="${rref#refs/tags/}"
               if [ -z "$user_checked" ]; then
                 uresp="$(gitee_api "https://gitee.com/api/v5/user")" || uresp=""
@@ -329,21 +345,32 @@ jobs:
               if [ "$code" = "404" ]; then no_release=1
               elif [ "$code" = "200" ] && [ "$rbody_trim" = "null" ]; then no_release=1; fi
               if [ "$no_release" != "1" ]; then
-                echo "::error::远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}），Gitee API 返回 ${code} / body ${rbody_trim:0:60}（不是「无 Release」）—— 不能确认它没挂 Release/附件，拒绝自动删 tag，请人工处理。"
+                echo "::error::远端 ${rref} 与本地不一致（${rcommit:0:7} vs ${lsha:0:7}），Gitee API 返回 ${code} / body ${rbody_trim:0:60}（不是「无 Release」）—— 不能确认它没挂 Release/附件，拒绝自动删 tag，请人工处理。"
                 exit 1
               fi
-              echo "· 远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}）：先删（Gitee API ${code}，无 Release）"
-              summary="${summary}- 删远端 \`${t}\`：远端 ${rsha} → 本地 ${lsha}（API ${code}，无 Release）"$'\n'
+              echo "· 远端 ${rref} 与本地不一致（${rcommit:0:7} vs ${lsha:0:7}）：先删（Gitee API ${code}，无 Release）"
+              summary="${summary}- 删远端 \`${t}\`：远端 ${rcommit} → 本地 ${lsha}（API ${code}，无 Release）"$'\n'
               gitee_git push -q "$remote" ":${rref}" || echo "::warning::删除远端 ${rref} 失败，下面的推送可能仍以 exists 失败"
             fi
-          done < <(gitee_git ls-remote --tags "$remote" 'refs/tags/*')
+          done <<< "$refs_out"
           if [ -n "$summary" ]; then
             { echo "### refs 镜像：删除了与本地不一致的远端 tag"; echo "$summary"; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           fi
           # 分支（带 --prune，远端多出来的分支跟着删）与 tag（**不带 --prune**，远端独有的 tag
           # 不碰，它们可能挂着 Release/附件）分两条 push（2026-12-15 审查 high）。
           gitee_git push --force --prune "$remote" "+refs/heads/*:refs/heads/*"
-          gitee_git push --force "$remote" "+refs/tags/*:refs/tags/*"
+          # tag 只推需要更新的：远端的对象/形态差异不该把已存在的同名 tag 重推一遍（Gitee 直接拒）；
+          # 提交一致但在 skip_push 里的跳过，远端没有的照推。
+          tag_refspecs=()
+          while read -r ref; do
+            [ -n "$ref" ] || continue
+            skip=0
+            for s in ${skip_push[@]+"${skip_push[@]}"}; do
+              [ "$s" = "$ref" ] && { skip=1; break; }
+            done
+            [ "$skip" = 1 ] || tag_refspecs+=("+${ref}:${ref}")
+          done < <(git for-each-ref --format='%(refname)' refs/tags)
+          [ "${#tag_refspecs[@]}" -eq 0 ] || gitee_git push --force "$remote" "${tag_refspecs[@]}"
 
       # 资产必须在**本 job 内**下载：job 之间不共享工作区，mirror-gitee 那份 mirror-assets/
       # 在另一个 runner 上（2026-12-11 审查 medium：抽脚本时把渲染步骤连下载一起搬走了，
