@@ -29,13 +29,8 @@ REPO="${MNEMO_GITEE_REPO:-null_593_5354/mnemo}"
 API="https://gitee.com/api/v5/repos/${REPO}"
 SITE="https://gitee.com/${REPO}"
 TOKEN="${GITEE_TOKEN:-}"
-# 令牌会进 curl 的 stdin 配置（见 api_curl）：含 CR/LF 时配置会断行（2026-12-15 审查 low），
-# 引号/反斜杠只可能是贴错或被注入（Gitee 令牌是 hex 串）。入口直接报错退出。
-case "${TOKEN}" in
-  *$'\n'* | *$'\r'* | *'"'* | *\\*)
-    echo "GITEE_TOKEN 含换行/CR/引号/反斜杠 —— 不像正常令牌，拒绝使用（防 curl 配置注入）。" >&2
-    exit 1 ;;
-esac
+# 令牌守卫放在 need_token 里（2026-12-15 审查 low）：verify / --dry 不需要令牌，
+# 不应因 env 里带着奇怪令牌而拦下免凭据路径。
 KEEP="${MNEMO_GITEE_KEEP_RELEASES:-2}"
 
 DRY=0
@@ -78,12 +73,20 @@ run() { # 会改远端的命令一律过这里：--dry 时只打印
 }
 
 need_token() {
-  [ -n "${TOKEN}" ] && return 0
-  # 缺凭据要**显式报错**：镜像没跑却 exit 0，等于让"国内可以下载"这句话变成一句谎
-  # （与 doc-30 静默过期是同一类失效模式）。
-  echo "缺 GITEE_TOKEN：本机用 ~/.pi/agent/local/mnemo-gitee-mirror.sh 注入，CI 用 repository secret。" >&2
-  echo "（本脚本只认 env，不读任何 secrets 文件 —— 这是刻意的边界）" >&2
-  exit 1
+  [ -n "${TOKEN}" ] || {
+    # 缺凭据要**显式报错**：镜像没跑却 exit 0，等于让"国内可以下载"这句话变成一句谎
+    # （与 doc-30 静默过期是同一类失效模式）。
+    echo "缺 GITEE_TOKEN：本机用 ~/.pi/agent/local/mnemo-gitee-mirror.sh 注入，CI 用 repository secret。" >&2
+    echo "（本脚本只认 env，不读任何 secrets 文件 —— 这是刻意的边界）" >&2
+    exit 1
+  }
+  # 令牌会进 curl 的 stdin 配置（见 api_curl）：含 CR/LF 时配置会断行，引号/反斜杠只可能是
+  # 贴错或被注入（Gitee 令牌是 hex 串）；只有真要用凭据的路径才查（2026-12-15 审查 low）。
+  case "${TOKEN}" in
+    *$'\n'* | *$'\r'* | *'"'* | *\\*)
+      echo "GITEE_TOKEN 含换行/CR/引号/反斜杠 —— 不像正常令牌，拒绝使用（防 curl 配置注入）。" >&2
+      exit 1 ;;
+  esac
 }
 
 # 本 tag 允许出现在 Release 上的资产形状。
@@ -255,6 +258,8 @@ prune_foreign() {
     say "  [dry] 清理本 Release 上不属于 ${tag} 的残留附件"
     return 0
   fi
+  # rid 会内插进 DELETE/查询 URL（2026-12-15 审查 low 同款）：只认纯数字，否则不进清理。
+  case "$rid" in '' | *[!0-9]*) echo "::warning::release id 非数字（${rid:-<空>}），跳过残留附件清理" >&2; return 0 ;; esac
   while IFS= read -r name; do
     [ -n "${name}" ] || continue
     belongs_to_tag "${name}" && continue
