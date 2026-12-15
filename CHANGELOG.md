@@ -39,7 +39,7 @@
 
 **发布链 / 仓库卫生（对使用者不可见）**
 
-- **`scripts/mirror-manifests.sh` 五处修复**（上一轮审查的 1 high + 2 medium + 2 low 全在这个脚本）：
+- **`scripts/mirror-manifests.sh` 六处修改**（上一轮审查的 finding 全在这个脚本）：
   Gitee 令牌不再拼进 GitHub 的 clone/push URL（A 家令牌发给 B 家；且 URL 内嵌凭据被拒后 git 不再
   咨询 credential helper，`--github` 在 clone 步必败）；单一 `MIRROR_BASE` 拆成 `GITEE_MIRROR_BASE` /
   `GH_MIRROR_BASE`（以前 `--github` 会静默推到 Gitee 基址、还打印「已更新」）；令牌判据从「含 gitee

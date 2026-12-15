@@ -232,20 +232,13 @@ jobs:
           #   ② SSH 那边要 `ssh-keyscan` 写 known_hosts（无校验的 TOFU，中间人可接管 push），
           #      而且 GitHub runner 到 gitee.com:22 是否可达不由我们控制 —— 上一版发版正是在
           #      「配 SSH」那一步无输出地 exit 1（stderr 被 2>/dev/null 吞了），镜像整段没跑。
-          # 令牌从 URL 进 git，日志里会被 Actions 自动打码；不要 echo 它。
+          # 令牌经 base64 进 git 的 Authorization: Basic 头，不再拼进 URL（2026-12-15 审查 low：
+          # URL 内嵌凭据会落进 .git/config 与报错回显）；日志里被 Actions 自动打码，不要 echo 它。
           if [ -z "${GITEE_TOKEN}" ]; then
-            echo "::error::缺 GITEE_TOKEN：三仓代码/清单镜像未跑（附件镜像不受影响）。"
+            echo "::error::缺 GITEE_TOKEN：三仓代码/清单镜像与附件镜像均未跑（mirror-gitee 依赖本 job，会一起被跳过）。"
             echo "::error::到 Gitee → 设置 → 私人令牌（勾 projects）建一个，加到本仓库 secret GITEE_TOKEN。"
             exit 1
           fi
-          # 令牌会被直接内插进 https URL：含 @ / : # ? 等 URL 保留字符时 clone/push 会以畸形 URL
-          # 失败（现在 Gitee 令牌是十六进制所以没踩到，2026-12-09 审查 low）。先校验字符集。
-          case "${GITEE_TOKEN}" in
-            *[!A-Za-z0-9_-]*)
-              echo "::error::GITEE_TOKEN 含 URL 保留字符（只允许 A-Za-z0-9_-），拼进 https URL 会失败。"
-              exit 1
-              ;;
-          esac
           git config --global user.name "mnemo release bot"
           git config --global user.email "noreply@localhost"
           git config --global advice.detachedHead false
@@ -265,21 +258,39 @@ jobs:
           # 配上 `--prune` 就等于“删掉 Gitee 的 main”，Gitee 直接拒：“refusing to delete the
           # current branch”。拉一次之后本地有 main，--prune 才只删真的多余分支。
           git fetch --no-tags origin "+refs/heads/*:refs/heads/*"
-          remote="https://${user}:${GITEE_TOKEN}@gitee.com/${user}/mnemo.git"
+          remote="https://gitee.com/${user}/mnemo.git"
+          # 令牌不进 URL（2026-12-15 审查 low）：经 Authorization: Basic 头交给 gitee.com，
+          # `-c` 只对单条命令生效，不写进 .git/config，也不给 git 的报错回显留凭据。
+          basic="$(printf '%s:%s' "$user" "$GITEE_TOKEN" | base64 | tr -d '\n')"
+          gitee_git() { git -c "http.https://gitee.com/.extraheader=Authorization: Basic ${basic}" "$@"; }
           # 与本地不一致的远端 tag 先删再推（2026-12-15）：Gitee 对已存在的 tag **不接受 force**
           # （remote rejected: reference already exists），而它在建 Release 时会顺手造 tag，
           # 上一版的红就是这条拒出来的。删的判据收紧到「本地有同名 tag 且对象不同」，
-          # 远端独有的 tag 不碰。⚠ 删 tag 会连带删掉那个 tag 的 Release/附件 ——
-          # 本步现在排在附件 job 之前，所以这里删掉的只会是「挂错提交的空壳 tag」。
+          # 远端独有的 tag 不碰。⚠ 删 tag 会连带删掉那个 tag 的 Release/附件（同日实测）——
+          # 本步排在附件 job 之前只挡得住常规发版；本地 tag 被改写时这条假设不成立
+          # （2026-12-15 审查 medium）。所以删前先问 Gitee API 有没有 Release：只有明确 404
+          # （空壳 tag）才删，其余一律停手报错交人工；删掉的 tag 名与两个 sha 落 job summary。
+          summary=""
           while read -r rsha rref; do
             case "$rref" in *'^{}') continue ;; esac
             lsha="$(git rev-parse -q --verify "$rref" || true)"
             if [ -n "$lsha" ] && [ "$lsha" != "$rsha" ]; then
-              echo "· 远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}）：先删"
-              git push -q "$remote" ":${rref}" || echo "::warning::删除远端 ${rref} 失败，下面的推送可能仍以 exists 失败"
+              t="${rref#refs/tags/}"
+              code="$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' \
+                "https://gitee.com/api/v5/repos/${user}/mnemo/releases/tags/${t}?access_token=${GITEE_TOKEN}")" || code=000
+              if [ "$code" != "404" ]; then
+                echo "::error::远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}），Gitee API 返回 ${code}（不是 404）—— 不能确认它没挂 Release/附件，拒绝自动删 tag，请人工处理。"
+                exit 1
+              fi
+              echo "· 远端 ${rref} 与本地不一致（${rsha:0:7} vs ${lsha:0:7}）：先删（Gitee API 404，无 Release）"
+              summary="${summary}- 删远端 \`${t}\`：远端 ${rsha} → 本地 ${lsha}（API 404，无 Release）"$'\n'
+              gitee_git push -q "$remote" ":${rref}" || echo "::warning::删除远端 ${rref} 失败，下面的推送可能仍以 exists 失败"
             fi
-          done < <(git ls-remote --tags "$remote" 'refs/tags/*')
-          git push --force --prune "$remote" \
+          done < <(gitee_git ls-remote --tags "$remote" 'refs/tags/*')
+          if [ -n "$summary" ]; then
+            { echo "### refs 镜像：删除了与本地不一致的远端 tag"; echo "$summary"; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
+          gitee_git push --force --prune "$remote" \
             "+refs/heads/*:refs/heads/*" "+refs/tags/*:refs/tags/*"
 
       # 资产必须在**本 job 内**下载：job 之间不共享工作区，mirror-gitee 那份 mirror-assets/

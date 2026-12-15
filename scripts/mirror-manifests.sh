@@ -20,7 +20,8 @@
 #   GITEE_TOKEN  Gitee 令牌（勾 projects）；Gitee 渠道非 dry 缺了直接报错退出，不静默跳过；
 #                --github、以及 host 不是 gitee.com 的自定义基址，既不用也不检查它。
 #                **只用于 Gitee**：--github 分支绝不注入它（用 gh auth setup-git / osxkeychain），
-#                否则等于把 Gitee 令牌发给 GitHub，且 URL 内嵌凭据会让 clone 直接 128；
+#                否则等于把 Gitee 令牌发给 GitHub；凭据只经 Authorization: Basic 头发给
+#                host 精确为 gitee.com 的地址（2026-12-15 审查 low：不再拼进 URL）。
 #                --github 时若导出了它，会打一行「已忽略」提醒。
 #   GITEE_USER   默认 null_593_5354。
 #   GITEE_MIRROR_BASE / GH_MIRROR_BASE  镜像基址覆盖（默认 https://gitee.com / https://github.com），
@@ -38,9 +39,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# 含令牌的临时仓必须在**任何**退出路径上都删掉（2026-12-15 审查 medium）：
+# 临时克隆仓必须在**任何**退出路径上都删掉（2026-12-15 审查 medium）：
 # bash 的 `trap ... RETURN` 只在函数正常 return 时触发，exit 1 与 set -e 中断都不触发，
-# 于是 .git/config 里的明文令牌留在 /tmp —— 与「失败也要清」的注释意图相反。
+# 于是克隆下来的 tap/bucket 留在 /tmp —— 与「失败也要清」的注释意图相反。
 cleanups=()
 cleanup() { local d; for d in "${cleanups[@]:-}"; do if [ -n "$d" ]; then rm -rf "$d"; fi; done; }
 trap cleanup EXIT
@@ -114,16 +115,27 @@ if ! diff -q <(grep -oE '[0-9a-f]{64}' "$dir/packaging/mnemo.rb") \
 fi
 echo "✓ 哈希两版一致（$(grep -cE '[0-9a-f]{64}' "$dir/packaging-gitee/mnemo.rb") 个）"
 
+# Gitee 令牌不进 URL（2026-12-15 审查 low）：以前拼成 https://user:TOKEN@gitee.com/…，
+# 凭据会落进临时仓 .git/config 与报错回显；改用只对 gitee.com 生效的 Authorization: Basic 头。
+# `git -c` 是单条命令的临时配置，不写进任何仓库；GitHub 分支 auth_cfg 为空、走原样 git。
+auth_cfg=""
+if [ "$is_gitee" = 1 ] && [ -n "${GITEE_TOKEN:-}" ]; then
+  _basic="$(printf '%s:%s' "$user" "$GITEE_TOKEN" | base64 | tr -d '\n')"
+  auth_cfg="http.https://gitee.com/.extraheader=Authorization: Basic ${_basic}"
+fi
+gitee_git() {
+  if [ -n "$auth_cfg" ]; then git -c "$auth_cfg" "$@"; else git "$@"; fi
+}
+
 # publish <仓库> <目标路径> <源文件>
 publish() {
-  local repo="$1" dst="$2" src="$3" tmp url push_url shown_url
+  local repo="$1" dst="$2" src="$3" tmp url shown_url
   tmp="$(mktemp -d)"
-  # 失败也要清临时目录：.git/config 里存着明文令牌（2026-12-09 审查 low）；
+  # 失败也要清临时目录（.git/config 里已不再存令牌，但临时仓本身也要回收）；
   # 登记给主脚本的 EXIT trap（RETURN 不覆盖 exit/err 路径，2026-12-15 审查 medium）。
   cleanups+=("$tmp")
   # 公开读、令牌写：dry 模式（没有令牌）也要能 clone 下来判断"是不是已经是这一版"。
   url="${mirror_base}/${user}/${repo}.git"
-  push_url="$url"
   # 打印用，**永不含凭据**：下面的 error 分支会把 URL 原样写进日志（2026-12-15 审查 high）。
   shown_url="$url"
   # 令牌**只能**给 Gitee：--github 分支用当前 git 凭据（gh auth setup-git / osxkeychain）。
@@ -131,19 +143,16 @@ publish() {
   # 于是 `GITEE_TOKEN=… scripts/mirror-manifests.sh v… --github` 会把 Gitee 令牌拼成
   # https://user:<TOKEN>@github.com/...（A 家令牌发给 B 家）；而 URL 内嵌凭据被拒后 git
   # 不再咨询 credential helper，--github 在 clone 步必败（本地 401 mock 实测退出 128）。
-  # 判据是 is_gitee（host=gitee 且基址 host 精确等于 gitee.com），不是「含 gitee 子串」。
-  if [ "$is_gitee" = 1 ] && [ -n "${GITEE_TOKEN:-}" ]; then
-    push_url="${mirror_base/https:\/\//https://${user}:${GITEE_TOKEN}@}/$user/${repo}.git"
-    url="$push_url"
-  fi
-  git clone -q "$url" "$tmp/repo"
+  # 判据是 is_gitee（host=gitee 且基址 host 精确等于 gitee.com），不是「含 gitee 子串」；
+  # 凭据本身走上面的 auth_cfg 头（gitee_git），URL 里干干净净。
+  gitee_git clone -q "$url" "$tmp/repo"
   # 写权限前置探测（2026-12-14 审查 low）：以前非 dry 要 clone、commit 之后才在 push 报
   # 「Authentication failed」，分不清是凭据缺失还是没写权限。`push --dry-run` 只做鉴权与权限
   # 协商、不动远端，失败立刻停。
   # 空仓库（新建的 tap/bucket）还没有 HEAD，`push --dry-run ... HEAD` 会因源引用不存在失败，
   # 预检会把首个清单提交整个挡在门外（2026-12-15 审查 medium）：有提交才探测。
   if [ "$dry" = 0 ] && git -C "$tmp/repo" rev-parse -q --verify HEAD >/dev/null; then
-    git -C "$tmp/repo" push -q --dry-run "$push_url" HEAD \
+    gitee_git -C "$tmp/repo" push -q --dry-run "$url" HEAD \
       || { echo "✗ 无写权限或凭据不可用：${shown_url}（GitHub 侧先跑 gh auth setup-git；Gitee 侧确认令牌勾了 projects）" >&2; exit 1; }
   fi
   mkdir -p "$(dirname "$tmp/repo/$dst")"
@@ -166,7 +175,7 @@ publish() {
   git -C "$tmp/repo" add "$dst"
   git -C "$tmp/repo" -c user.name="mnemo release bot" -c user.email="noreply@localhost" \
     commit -q -m "清单: ${tag}（$( [ "$host" = github ] && echo "哈希取自 release 的 SHA256SUMS" || echo "Gitee 版，由 gen-packaging.sh --mirror gitee 渲染" )）"
-  git -C "$tmp/repo" push -q "$push_url" HEAD
+  gitee_git -C "$tmp/repo" push -q "$url" HEAD
   echo "· ${repo}: 已更新 $dst"
 }
 
