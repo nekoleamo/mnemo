@@ -11,7 +11,7 @@ SQLite 文件，之后只用**一个 MCP 工具**，就能把「我以前是不�
 | 红线 | 实测（口径见下） |
 |---|---|
 | 运行时**不调模型**（base 档） | 召回就是一次 SQLite 查询；pro 档才多一层 embedding（本机 0.6B 或任意 OpenAI 兼容端点） |
-| 二进制 **≤20 MiB**、堆 **≤96 MiB** | 17.8 MiB（darwin/arm64）· 19.2 MiB（darwin/amd64，距门禁 752 KiB）；堆由 `debug.SetMemoryLimit` 钉住 |
+| 二进制 **≤20 MiB**、堆 **≤96 MiB** | 17.8 MiB（darwin/arm64）· 19.2 MiB（darwin/amd64，距门禁 795 KiB）；堆由 `debug.SetMemoryLimit` 钉住 |
 | 召回 **p95 ≤130 ms** | base 101 / pro 118 ms（needles-950，n=688，@ 1 分钟负载 0.5/核） |
 
 ## 三个数字

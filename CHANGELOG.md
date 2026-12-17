@@ -7,7 +7,11 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
-## 未发布
+## v0.5.15 · 2026-12-17
+
+发布说明：`docs/releases/v0.5.15.md`。**schema 从 v23 升到 v24**（`query_log.skip_reason`，打开库时自动迁移）——
+这一版把「per_turn 注入零命中 84%」这个被机器输入污染的读数治干净：加预过滤、补齐未索引样本的判定口径、
+量化自动化会话的库增长贡献。命中判据 / 预算 / 渲染没改，九套八档基线不受影响（同日已在 v24 快照上重钉）。
 
 - **探针输入预过滤（schema v24）**：harness 钩子（`--hook per_turn/session_start`）递进来的
   没有自然语言特征的输入 —— 纯括号行 `}`、`git diff <sha> -- <文件>`、子代理模板头 `Task: 审查范围是…`、
@@ -117,36 +121,6 @@ v0.5.13 逐字相同，schema 仍 v23）：只把发布链的一批真缺陷放�
 `multi-pages` 与 `xling-69` 两档 `@1` 各 −2、`paraphrase-60` pro `21/24/26 → 20/23/25`，`en-80` / `notes-20` 不动。
 详见 `docs/实测与基线.md` 的同日段落。
 
-## v0.5.12 · 2026-12-13
-
-发布说明：`docs/releases/v0.5.12.md`。检索算法与库结构没动（schema 仍 v23）——
-这一版是评测口径与排除表的安全护栏，其中一条是**破坏性**的。
-
-**用户可见**
-
-- **`bench eval --save` 配 `--exclude-since` 时 `--mode` 必须以 `since-` 开头**（破坏性）：
-  以前只挡 `mode=''`，非空同名组（例如 `--mode fix`）仍会被先删后插、把真实成绩顶掉。
-  `bench sweep` 自动生成的组名从 `since-<日期>` 改成 `since-<日期-时分>`，同一天两次不同
-  时间窗的对照不再互相覆盖。
-- **体检 / 趋势 / 文档表只认默认 mode**：`doctor`、`/trend`、`--write-doc` 不再把实验口径
-  （`mode=since-…`、`--mode fix --save`）当成现值。若你以前用 `--promote` 把 since 行搬进
-  活库，它们会从“当前成绩”里消失（数据仍在，`bench baseline` 里按 mode 单列）。
-- **新增 `bench verify --append-excludes --allow-no-truth`**：真值前缀读到 0 个时默认拒绝
-  写盘（零保护下追加的候选可能含其它题的真值，等于删掉它们的上限），要写必须显式承认代价。
-- **`bench verify --archive-excludes`**：排除表为空 / 只剩注释时不再误报「指错库」而拒绝；
-  归档表重写改成「先备份 → tmp+fsync+rename」，同一批 id 不重复写，且只把**实际写入**归档的
-  条目从现役表搬走（以前两边集合可以不一致）。
-- **内嵌方（`mnemoapi`）**：`SlimIndex()` 的短路判据现在包含三条触发器形态 —— 瘦身库丢了
-  触发器会自己修回来；注释里补了完整回滚步骤（删 `meta.index_slim` → 删瘦身触发器 →
-  `mnemo db repair` → `INSERT INTO events_trgm(events_trgm) VALUES('rebuild')`）。
-- **`doctor` 的排除表体检**：地板行身份改用 `sameFile`（软链 / 相对路径不再漏判），扫表出错
-  不再当成「没有地板行」。
-
-**地板**：发版当日已重钉（2026-12-13 09:10，`v0.5.12 / 4621be9`，1448 语料，52 行）——
-与 v0.5.11 相比只有 `paraphrase-60` pro `@8` 27 → 26（一条，噪声带内），详见
-`docs/实测与基线.md` 的同日段落。重钉命令：`mnemo bench auto --all --tiers base,pro`
-再 `--promote`，随后 `--write-doc`（一次跑完 9 套 × 2 档，别手抄）。
-
 ## 差账：别拿错数当基线
 
 - **LoCoMo `@1 323→482` 是假的**。v0.4.4 记的那笔外部集收益来自**覆盖率跨查询串味 bug**
@@ -155,10 +129,11 @@ v0.5.13 逐字相同，schema 仍 v23）：只把发布链的一批真缺陷放�
 - 同一批里 LME raw `27→30` 同样被证伪（v0.5.0 已就地标注）。两笔都在 v0.5.0 的「把 v0.4.4 的
   两笔外部集收益证伪并写回去」里结清。
 
-## 历史版本一览（v0.5.11 及更早）
+## 历史版本一览（v0.5.12 及更早）
 
 | 版本 | 日期 | 一句话 |
 |---|---|---|
+| v0.5.12 | 2026-12-13 | 评测口径与排除表的安全护栏：`--exclude-since` 配 `--mode` 必须 `since-` 开头（破坏性）、体检/趋势/文档表只认默认 mode、`bench verify --append-excludes` 与 `--archive-excludes`、`SlimIndex()` 触发器自修；详见 `docs/releases/v0.5.12.md` |
 | v0.5.11 | 2026-12-12 | `mnemoapi` 薄门面 + `SlimIndex()` 可选瘦身；`--exclude-since` 不污染地板、排除表与真值护栏、`doctor` 污染体检窗口修复、备份不互相覆盖 |
 | v0.5.10 | 2026-12-11 | 站点与英文页体积跟到 17.8 / 19.2 MiB、体积门禁改成从 README 现读；`release.yml` 支持手工重跑（输入 tag）；清单镜像抽成 `scripts/mirror-manifests.sh`；CI 钉版本 shellcheck |
 | v0.5.9 | 2026-12-10 | 排除表不再静默失效（绝对路径透传、真值拦截、一键归档僵尸）+ `--exclude-since` 对照口径 + 发布链三处真缺陷 |
