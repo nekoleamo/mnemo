@@ -102,8 +102,9 @@ func injectCmd() *cobra.Command {
 				if asJSON {
 					enc := json.NewEncoder(cmd.OutOrStdout())
 					enc.SetIndent("", "  ")
-					return enc.Encode(map[string]any{"empty": true, "skipped": reason,
-						"items": []any{}, "bytes": 0, "budget": budget})
+					// 与正常路径同一个 struct：空结果也带 kept=0 / latency_ms=0。
+					return enc.Encode(injectJSON{Empty: true, Skipped: reason,
+						Items: []injectItemJSON{}, Bytes: 0, Budget: budget})
 				}
 				return nil // 零输出：调用方无条件拼接也不会污染上下文
 			}
@@ -182,7 +183,7 @@ func injectCmd() *cobra.Command {
 		"注入时机：session_start / per_turn / mcp / cli（钩子与 MCP 传真实值；不传 = 手动跑，记 cli）")
 	c.Flags().StringVar(&sessionID, "session", "",
 		"当前 harness 会话 id（pi 的 ctx.sessionManager.getSessionId()）—— 记账用，`mnemo feedback adopt` 靠它对上\"后来发生了什么\"")
-	c.Flags().BoolVar(&asJSON, "json", false, "输出结构化结果 `{empty,items,bytes,budget}`（脚本/探针用；文本路径不变）")
+	c.Flags().BoolVar(&asJSON, "json", false, "输出结构化结果 `{empty,items,bytes,budget,kept,latency_ms,skipped}`（脚本/探针用；文本路径不变）")
 	c.Flags().StringVar(&stdinJSON, "stdin-json", "",
 		"stdin 是 JSON 时从这个字段取查询（harness 钩子事件；如 Claude Code 的 prompt）")
 	c.Flags().BoolVar(&noFilter, "no-probe-filter", false,
@@ -759,6 +760,12 @@ type injectJSON struct {
 	Budget    int              `json:"budget"`
 	Kept      int              `json:"kept"`
 	LatencyMS int              `json:"latency_ms"`
+	// Skipped 探针预过滤命中的原因码（punct_only / command_line / task_template /
+	// path_ref / payload / too_short）。空 = 没被预过滤拦下，照常发了查询。
+	// 2026-12-17 审查（high · schema_contract_violation）：skip 分支以前输出裸 map，
+	// 缺 kept/latency_ms，`jq .kept` 会拿到 null 而非 0 —— 改成同一个 struct，
+	// 调用方只认一套 schema。
+	Skipped string `json:"skipped,omitempty"`
 }
 
 // injectJSONOf 把 injectResult 摊成结构化输出（items 与文本路径**同一批** kept）。

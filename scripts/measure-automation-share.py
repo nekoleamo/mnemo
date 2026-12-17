@@ -23,7 +23,7 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 AUTO_WHERE = "(COALESCE(s.harness,'')='wf' OR COALESCE(s.source_id,'')='wf' OR COALESCE(s.parent_id,'')<>'')"
 
@@ -46,11 +46,12 @@ def main():
 
     db = open_ro(a.db)
     if a.as_of:
-        end = datetime.strptime(a.as_of, "%Y-%m-%d")
+        # 钉在 UTC 日历日（以前不带 tz，.timestamp() 会按本地时区解 → UTC+8 上整窗口偏 -28800s）
+        end = datetime.strptime(a.as_of, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     else:
         # 快照本身的最后一条事件当右端：这样"同一份快照两次跑"逐字一致
         row = db.execute("SELECT MAX(ts) t FROM events").fetchone()
-        end = datetime.utcfromtimestamp((row["t"] or 0) / 1000)
+        end = datetime.fromtimestamp((row["t"] or 0) / 1000, tz=timezone.utc)
     since_ms = int((end - timedelta(days=a.days)).timestamp() * 1000)
     end_ms = int(end.timestamp() * 1000)
     print(f"库：{a.db}　窗口：近 {a.days} 天（截至 {end:%Y-%m-%d}）")
