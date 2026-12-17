@@ -28,6 +28,9 @@
 - **`mnemo feedback` 多一行预过滤账**：`探针预过滤 N 条（未发查询，不计入注入次数）：punct_only=… command_line=…`，
   配合 `query_log.skip_reason` 可逐条回放。
 
+**地板**：发版后已用发布产物重钉（2026-12-17 20:52，`mnemo v0.5.15 / 95f3d00`，快照 `bench-auto-20261217-203757-27061.db`，
+9 套 × 2 档 52 行）——与 12-17 02:33 那份（dirty 构建）逐格相同，详见 `docs/实测与基线.md`。
+
 - **refs 镜像按剥到提交比 tag**：远端 tag 与本地 tag 可能是同一提交、不同形态（annotated tag
   对象 vs Gitee 自建轻量 tag，v0.5.13 实发就是），直接比对象 sha 会误报不一致，进删除分支
   后被「有 Release 拒删」拦下，整条镜像链停在 refs。现在两边都剥到提交比，提交一致的 tag
