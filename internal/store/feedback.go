@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,7 +81,16 @@ type FeedbackRow struct {
 	Keys []string `json:"keys,omitempty"`
 	// Entrance 这条记录从哪儿进来（v21）：cli / mcp / hook / skill。
 	Entrance string `json:"entrance,omitempty"`
+	// Skip 探针输入预过滤的原因码（v24，非空时 Mode = ModeInjectSkip）：这条输入**没发召回查询**。
+	Skip string `json:"skip,omitempty"`
 }
+
+// ModeInjectSkip 是 query_log.mode 的一个取值：探针递进来的输入被预过滤拦下，只留痕不发查询。
+//
+// 为什么不复用 mode='inject' + result_n=0：那样 `feedback` 的注入次数、空注入率、
+// `adopt` 的注入总数全被假注入污染（根本没有召回发生过）。单独一个 mode 值，
+// 既让上面那些统计一句 SQL 就绕开，又能逐条回放对账。
+const ModeInjectSkip = "inject_skip"
 
 // FeedbackPath 反馈日志路径（与库同目录，便于"整个数据目录备份/搬家"）。
 func FeedbackPath(dbPath string) string {
@@ -148,13 +158,15 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 		if mode == "" {
 			mode = row.Kind
 		}
-		if _, err := tx.Exec(`INSERT INTO query_log(ts, mode, q, project, result_n, bytes, latency_ms, picked_ids, entrance)
-			VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)`, row.TS, mode, row.Q, nullIfEmpty(row.Project),
+		if _, err := tx.Exec(`INSERT INTO query_log(ts, mode, q, project, result_n, bytes, latency_ms, picked_ids, entrance, skip_reason)
+			VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)`, row.TS, mode, row.Q, nullIfEmpty(row.Project),
 			row.ResultN, row.Bytes, row.LatencyMS, nullIfEmpty(strings.Join(row.Sids, ",")),
-			NormalizeEntry(row.Entrance)); err != nil {
+			NormalizeEntry(row.Entrance), row.Skip); err != nil {
 			return 0, err
 		}
-		if row.Kind == "inject" {
+		// inject_log 只记**真的发生过注入**的行：ModeInjectSkip 是"没发查询"的留痕，
+		// 它进了 inject_log 就会冒充注入次数（`feedback adopt` 的注入总数、采纳率分母全脏）。
+		if row.Kind == "inject" && mode != ModeInjectSkip {
 			hook := NormalizeHook(row.Hook)
 			// items_json 新格式 {sids,keys}；老行仍是纯数组，读侧两种都认（adopt.go: adoptItems）。
 			items, _ := json.Marshal(map[string]any{"sids": row.Sids, "keys": row.Keys})
@@ -204,18 +216,262 @@ const (
 // PromptRuneLimit 超过这个字数就是指令体（人真问的话极少超一句）。
 const PromptRuneLimit = 160
 
+// promptPrefixes 是“开头就是机器输”的样板头（harness / 子代理模板 / 序列化载荷）。
+//
+// 两个读侧/写侧分类器共用这一张表（2026-12-17 合并）：以前 QueryShape 里有份硬编码，
+// 探针预过滤又得再拄一份 —— 两份迟早分叉（一处加了 `<idl:` 另一处没加，统计与过滤就对不上账）。
+var promptPrefixes = []string{"Task:", "task:", "你是", "请在", "请把", "请按", "##", "[", "{", "<"}
+
 // QueryShape 按形状分类一条查询（零模型、可解释）。
 func QueryShape(q string) string {
 	s := strings.TrimSpace(q)
 	if utf8.RuneCountInString(s) > PromptRuneLimit || strings.ContainsAny(s, "\n\r") {
 		return ShapePrompt
 	}
-	for _, p := range []string{"Task:", "task:", "你是", "请在", "请把", "请按", "##", "[", "{", "<"} {
+	for _, p := range promptPrefixes {
 		if strings.HasPrefix(s, p) {
 			return ShapePrompt
 		}
 	}
 	return ShapeQuery
+}
+
+// ---- 探针输入预过滤（写侧，v24）----
+
+// 预过滤的原因码。每个码都对应一类“不是人在说话”的输入，全部可回放对账
+// （`mnemo inject --filter-file <sqlite3 -json 导出的样本>`）。
+const (
+	SkipPunctOnly    = "punct_only"    // 整串没有任何字母/数字/CJK：'}'、'{'、'[]'、'```'
+	SkipCodeDump     = "code_dump"     // 代码/脚本粘贴：``` 围栏开头，或多行且几乎无自然语言
+	SkipCommandLine  = "command_line"  // shell 命令行：首 token 是已知命令且整串没有自然语言残留
+	SkipTaskTemplate = "task_template" // 子代理/harness 模板头：'Task: …'、'你是…'、'## …'
+	SkipPathRef      = "path_ref"      // 路径:行号引用（整串都是 file:line / 标识符）
+	SkipPayload      = "payload"       // JSON / XML 载荷：以 { [ 开头，或以 <tag> 开头
+)
+
+// 代码/命令里才有的 token 形状（含路径、flag、重定向、括号）。自然语言几乎不会整串命中它。
+var refTokenRe = regexp.MustCompile(`^[A-Za-z0-9_./:@#()\[\]{}"',=+*~^&%$!?;\\|<>-]+$`)
+
+// pathRefRe 首个 token 是 `a/b/c.go:` / `a/b/c.go:45` / `a/b/c.md:` 这种引用。
+var pathRefRe = regexp.MustCompile(`^[\w.\-/]+\.\w{1,8}(:\d*)?\s*$`)
+
+// tagOpenRe 开头的标签：`<system>`、`</response>`、`<idl:tool_execute …>`。
+var tagOpenRe = regexp.MustCompile(`^</?[A-Za-z_!][\w:.-]*[^>]*>`)
+
+// shellCommands 会被当作“这是一条命令而不是一个问题”的首 token。
+//
+// 只收开发机工具名，故意做得窄：靠“像不像命令”判机器输入比靠“长度”判安全 ——
+// 误判一条真问题是“注入变成哑巴”，漏判一条命令只是多一行零命中。
+var shellCommands = map[string]bool{
+	"git": true, "cd": true, "ls": true, "cat": true, "grep": true, "rg": true, "find": true,
+	"echo": true, "go": true, "make": true, "sed": true, "awk": true, "jq": true, "curl": true,
+	"python": true, "python3": true, "pip": true, "pytest": true, "bash": true, "sh": true, "zsh": true,
+	"sqlite3": true, "node": true, "npm": true, "npx": true, "pnpm": true, "yarn": true,
+	"mnemo": true, "./mnemo": true, "./bin/mnemo": true, "bin/mnemo": true, "docker": true,
+	"kubectl": true, "helm": true, "ssh": true, "scp": true, "rsync": true, "tar": true,
+	"mkdir": true, "rm": true, "cp": true, "mv": true, "touch": true, "printf": true, "export": true,
+	"source": true, "head": true, "tail": true, "diff": true, "wc": true, "sort": true, "xargs": true,
+	"brew": true, "gh": true, "uv": true, "tsc": true, "staticcheck": true, "gofmt": true,
+}
+
+// ProbeSkipReason 回答“这条输入要不要发召回查询”：返回非空 = 不发，并带上原因码。
+//
+// 为什么需要（任务卡 20261217-0056 阶段 1）：harness 每轮的探针输入里有相当一块根本不是人在
+// 说话 —— 工具调用的收尾括号（'}' 在近 14 天零命中里出现 94 次）、粘贴的 git 命令、
+// 子代理模板头（'Task: 审查范围是 …'）、`file.go: sym:123,` 这种代码引用。它们结构上打不出
+// 词法命中，却每条都在 query_log 留一行 result_n=0，“per_turn 零命中 84%”这个数因此不可信。
+//
+// 判据只有一条：**输入没有自然语言特征**。刻意不碰“短确认词”（'好的'、'继续3d-3g'）：
+// 那是人说的话，滤它等于把注入变成哑巴；而“要不要收缩 per_turn”应该由复量窗口用干净数据拍。
+//
+// 纯函数：无库、无环境变量、无副作用（表驱动单测直接钉四类真实样例）。
+func ProbeSkipReason(q string) string {
+	s := strings.TrimSpace(q)
+	if s == "" {
+		return SkipPunctOnly
+	}
+	// ① 纯标点/符号（没有任何字母、数字、CJK 字符）：'}'、'{'、'[]'、'```'
+	if !hasWordRune(s) {
+		return SkipPunctOnly
+	}
+	// ② 子代理/harness 模板头
+	if hasAnyPrefix(s, []string{"Task:", "task:", "你是", "请在", "请把", "请按"}) || strings.HasPrefix(s, "## ") {
+		return SkipTaskTemplate
+	}
+	// ③ 序列化载荷：JSON 开头（人或模型真提问不会以 `{` / `["` 开头）或标签开头
+	if s[0] == '{' {
+		return SkipPayload
+	}
+	if s[0] == '[' && len(s) > 1 && strings.ContainsAny(string(s[1]), `{"'0123456789`) {
+		return SkipPayload
+	}
+	if tagOpenRe.MatchString(s) {
+		return SkipPayload
+	}
+	// ③b 审查/工具回显的结构化 finding 数组（`… 候选：[{"file":…}]`）：机器产出的表，不是提问
+	if strings.Contains(s, `[{"`) && cjkRatio(s) < 0.15 {
+		return SkipPayload
+	}
+	// ④ 代码粘贴：``` 围栏开头，或多行且几乎没中文/没句子标点
+	if strings.HasPrefix(s, "```") {
+		return SkipCodeDump
+	}
+	toks := strings.Fields(s)
+	// ⑤ shell 命令行：首 token 是已知命令，且整串没 CJK、每个 token 都像命令参数
+	if len(toks) > 1 && shellCommands[toks[0]] && !hasCJK(s) && allRefTokens(toks) {
+		return SkipCommandLine
+	}
+	// ⑤b `git diff <sha>..<sha> -- <paths>` 取数指令（也覆盖 `取改动用：git diff …` 这种带标签头的
+	// 变体）：中文占比极低 = 标签只是前缀，主体是命令。
+	if strings.Contains(s, "git diff ") && !hasQuestionMark(s) && cjkRatio(s) < 0.12 {
+		return SkipCommandLine
+	}
+	// ⑥ 路径:行号引用：`cmd/mnemo/ui_view.go: pageRevsVM:1109,`（也包括清单条目
+	// `- cmd/…: 1109,` / `15: cmd/…`：开头的项目符不是自然语言）
+	if first := firstContentToken(toks); first != "" && pathRefRe.MatchString(first) && !hasCJK(s) && allRefTokens(toks) {
+		return SkipPathRef
+	}
+	// ⑦ 多行代码块（没围栏）：≥3 行 且 CJK 占比 <5% 且 多数行带代码形状
+	if strings.Count(s, "\n") >= 2 && !hasSentenceMark(s) {
+		if cjkRatio(s) < 0.05 && codeLineRatio(s) >= 0.6 {
+			return SkipCodeDump
+		}
+	}
+	return ""
+}
+
+// hasWordRune 串里有没有字母/数字/CJK（全是标点与空白就返回 false）。
+func hasWordRune(s string) bool {
+	for _, r := range s {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+			return true
+		case r >= 0x4e00 && r <= 0x9fff, r >= 0x3040 && r <= 0x30ff:
+			return true
+		}
+	}
+	return false
+}
+
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if r >= 0x4e00 && r <= 0x9fff {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyPrefix(s string, ps []string) bool {
+	for _, p := range ps {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// markerOnly 这个 token 只是项目符（`-`、`*`、`15:`、`2)`），没有内容。
+func markerOnly(tok string) bool {
+	if tok == "" {
+		return true
+	}
+	for _, r := range tok {
+		switch {
+		case r == '-' || r == '*' || r == '>' || r == '.' || r == ')' || r == ':' ||
+			r >= '0' && r <= '9':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// firstContentToken 第一个不是项目符的 token（让路径引用规则能吃 `- cmd/x.go: 12,` 这种清单行）。
+func firstContentToken(toks []string) string {
+	for _, t := range toks {
+		if !markerOnly(t) {
+			return t
+		}
+	}
+	return ""
+}
+
+func allRefTokens(toks []string) bool {
+	for _, t := range toks {
+		if !refTokenRe.MatchString(t) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasSentenceMark 有句子级标点（问/句/逗/顿）就意味着人在说话，不按代码处理。
+//
+// 刻意**不含** `:;()` 与 `!` —— 代码与命令里到处是它们（shebang 就带 `!`），
+// 放进判据会让多行代码块永远滤不掉。
+func hasSentenceMark(s string) bool {
+	return strings.ContainsAny(s, "?？。，、")
+}
+
+// hasQuestionMark 只看问号与「怎么/为什么/如何」类词：人让工具干什么会说「git diff 怎么用」，
+// 而机器递进来的取数指令不会。
+func hasQuestionMark(s string) bool {
+	return strings.ContainsAny(s, "?？")
+}
+
+func cjkRatio(s string) float64 {
+	total, c := 0, 0
+	for _, r := range s {
+		if r <= ' ' {
+			continue
+		}
+		total++
+		if r >= 0x4e00 && r <= 0x9fff {
+			c++
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	return float64(c) / float64(total)
+}
+
+// codeWords 只在这些控制字/命令字开头时才算代码行（人写的英文段落不会以 `then` 起头）。
+var codeWords = map[string]bool{
+	"if": true, "then": true, "fi": true, "else": true, "elif": true, "for": true, "while": true,
+	"do": true, "done": true, "esac": true, "case": true, "set": true, "export": true, "local": true,
+	"echo": true, "cd": true, "source": true, "return": true, "def": true, "import": true,
+	"func": true, "function": true, "class": true, "from": true, "const": true, "let": true,
+	"var": true, "sudo": true, "apt": true, "brew": true, "npm": true, "pip": true, "uv": true,
+	"curl": true, "wget": true, "python": true, "python3": true, "node": true, "go": true,
+	"git": true, "make": true, "awk": true, "sed": true, "jq": true, "true": true, "false": true,
+}
+
+// codeLineRatio 多行文本里“这一行像代码”的占比：带括号/分号/管道，或以控制字、命令字起头。
+func codeLineRatio(s string) float64 {
+	lines := strings.Split(s, "\n")
+	tot, code := 0, 0
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		tot++
+		w := l
+		if i := strings.IndexAny(w, " \t"); i > 0 {
+			w = w[:i]
+		}
+		if strings.ContainsAny(l, "{}[]();|<>") || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "!") ||
+			strings.HasPrefix(l, "-") || strings.HasPrefix(l, "\"") || strings.HasPrefix(l, "$") ||
+			strings.Contains(l, "=>") || codeWords[strings.ToLower(strings.Trim(w, ";"))] {
+			code++
+		}
+	}
+	if tot == 0 {
+		return 0
+	}
+	return float64(code) / float64(tot)
 }
 
 // FeedbackSummary 反馈摘要：近 since 毫秒内注入/召回的分布与最该看的几条。
@@ -234,6 +490,10 @@ type FeedbackSummary struct {
 	// 两个字段都是「已包含在 Recalls / ZeroHit 里」的子集，方便调用方自己减。
 	RecallsPrompt int `json:"recalls_prompt"`
 	ZeroHitPrompt int `json:"zero_hit_prompt"`
+	// InjectSkip / SkipReasons（v24）：探针输入预过滤拦下了多少、各原因几几条。
+	// 这一档**不在** Injects 里（它根本没发查询），也不在 ZeroHit 里。
+	InjectSkip  int            `json:"inject_skip"`
+	SkipReasons map[string]int `json:"skip_reasons,omitempty"`
 	// ShapeKnown=false 表示这库太老/窗口内没行，形状没算（别把 0 当结论）
 	ShapeKnown bool `json:"shape_known"`
 	// ByEntrance 按入口分：cli / mcp / hook / skill（v21 起才有值，旧行落进空串那一档，
@@ -255,19 +515,38 @@ func (d *DB) FeedbackSummaryOf(sinceMS int64, top int) (FeedbackSummary, error) 
 	//
 	// 召回口径与 digest 一致：`doc`/`ent` 是**另一层检索**（外部文档/实体），不算“召回”。
 	if err := d.r[0].QueryRow(`SELECT
-		COALESCE(SUM(mode NOT IN ('inject','doc','ent')),0), COALESCE(SUM(mode = 'inject'),0),
-		COALESCE(SUM(mode NOT IN ('inject','doc','ent') AND result_n = 0),0),
+		COALESCE(SUM(mode NOT IN ('inject','inject_skip','doc','ent')),0), COALESCE(SUM(mode = 'inject'),0),
+		COALESCE(SUM(mode NOT IN ('inject','inject_skip','doc','ent') AND result_n = 0),0),
 		COALESCE(SUM(mode = 'inject' AND result_n = 0),0) FROM query_log WHERE ts >= ?1`, sinceMS).
 		Scan(&sum.Recalls, &sum.Injects, &sum.ZeroHit, &sum.InjectZero); err != nil {
 		return sum, err
 	}
 	_ = d.r[0].QueryRow(`SELECT COALESCE(SUM(bytes),0) FROM inject_log WHERE ts >= ?1`, sinceMS).Scan(&sum.InjectedB)
 
+	// 探针预过滤（v24）：这一档单独数，不进注入次数也不进零命中。
+	// 它回答的是"零命中里有多少根本不是问题"——阶段 5 拍板要靠这个数对账。
+	sum.SkipReasons = map[string]int{}
+	if rows, err := d.r[0].Query(`SELECT COALESCE(skip_reason,''), COUNT(*) FROM query_log
+		WHERE ts >= ?1 AND mode = 'inject_skip' GROUP BY 1 ORDER BY 2 DESC`, sinceMS); err == nil {
+		for rows.Next() {
+			var k string
+			var n int
+			if rows.Scan(&k, &n) == nil {
+				if k == "" {
+					k = "other"
+				}
+				sum.SkipReasons[k] = n
+				sum.InjectSkip += n
+			}
+		}
+		rows.Close()
+	}
+
 	// 入口分布（v21）：回答"模型为什么不主动查"之前，得先知道它到底从哪条路进来。
 	// mode 过滤与上面的口径对齐（2026-12-08 审查 B1）：注入行也带 entrance=hook/mcp/cli，
 	// 不过滤就会把"注入 767 次"算进"模型主动查了 767 次"的入口分布里 —— 那个结论直接反了。
 	if rows, err := d.r[0].Query(`SELECT CASE WHEN COALESCE(entrance,'') = '' THEN 'cli' ELSE entrance END, COUNT(*)
-		FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','doc','ent') GROUP BY 1 ORDER BY 2 DESC`, sinceMS); err == nil {
+		FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','inject_skip','doc','ent') GROUP BY 1 ORDER BY 2 DESC`, sinceMS); err == nil {
 		sum.ByEntrance = map[string]int{}
 		for rows.Next() {
 			var k string
@@ -280,8 +559,9 @@ func (d *DB) FeedbackSummaryOf(sinceMS int64, top int) (FeedbackSummary, error) 
 	}
 
 	agg := func(where, having string) ([]FeedbackStat, error) {
+		// 探针预过滤的留痕行不算"零命中查询"（根本没发查询）。
 		rows, err := d.r[0].Query(`SELECT q, COUNT(*), COALESCE(SUM(result_n = 0),0), MAX(ts)
-			FROM query_log WHERE ts >= ?1 AND q IS NOT NULL AND q <> '' AND `+where+`
+			FROM query_log WHERE ts >= ?1 AND mode <> 'inject_skip' AND q IS NOT NULL AND q <> '' AND `+where+`
 			GROUP BY q `+having+` ORDER BY COUNT(*) DESC, MAX(ts) DESC LIMIT ?2`, sinceMS, top)
 		if err != nil {
 			return nil, err
@@ -314,7 +594,7 @@ func (d *DB) FeedbackSummaryOf(sinceMS int64, top int) (FeedbackSummary, error) 
 	// 形状分布：把窗口内非注入的查询全扫一遍（本机 14 天几百行），
 	// 比在 SQL 里写字符串函数便宜，也不用加列。
 	shapeRows, err := d.r[0].Query(`SELECT COALESCE(q,''), result_n = 0 FROM query_log
-		WHERE ts >= ?1 AND COALESCE(q,'') <> '' AND mode NOT IN ('inject','doc','ent')`, sinceMS)
+		WHERE ts >= ?1 AND COALESCE(q,'') <> '' AND mode NOT IN ('inject','inject_skip','doc','ent')`, sinceMS)
 	if err != nil {
 		return sum, err
 	}

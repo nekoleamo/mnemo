@@ -137,6 +137,32 @@ type AdoptStats struct {
 	Rows       []AdoptRow        `json:"rows,omitempty"`
 }
 
+// NotIndexedSessions 窗口内被注入过、但库里**一条事件都没有**的会话 id（adopt 的第三级掉量）。
+//
+// 为什么单独拉出来：`--reindex` 要先知道该去补采谁；而阶段 3 的量化脚本也要用它区分
+// "transcript 还在（可回收）"与"transcript 已被清理（结构上判不了）"。
+func (d *DB) NotIndexedSessions(since int64, hook string) ([]string, error) {
+	rows, err := d.R().Query(`SELECT DISTINCT i.session_id FROM inject_log i
+		WHERE i.ts >= ?1 AND COALESCE(i.session_id,'') <> ''
+		AND (?2 = '' OR COALESCE(i.hook,'') = ?2)
+		AND NOT EXISTS (SELECT 1 FROM events e
+			WHERE e.session_id = i.session_id OR e.session_id LIKE i.session_id || '-%')`,
+		since, hook)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return out, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // AdoptStatsOf 统计窗口内的注入采纳率。minAgeMS 用来跳过太快的新注入
 // （同一轮的 assistant 回复要一会儿才落盘，刚注入的行判"没采纳"是噪声）。
 // hook 非空时只统计该注入时机的行（session_start / per_turn / …）：两种时机的"该不该被用"

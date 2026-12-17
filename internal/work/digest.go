@@ -128,8 +128,8 @@ func Brief(db *store.DB, recent int) (*BriefInfo, error) {
 	//
 	// `doc`/`ent` 也排除：它们是**另一层的检索**（外部文档/实体），
 	// 混进来会让"今天召回了几次"这个数的含义跟着多一个入口默默变。
-	b.TodayRecalls = count(`SELECT COUNT(*) FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','doc','ent')`, dayStart)
-	b.WeekRecalls = count(`SELECT COUNT(*) FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','doc','ent')`, weekStart)
+	b.TodayRecalls = count(`SELECT COUNT(*) FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','inject_skip','doc','ent')`, dayStart)
+	b.WeekRecalls = count(`SELECT COUNT(*) FROM query_log WHERE ts >= ?1 AND mode NOT IN ('inject','inject_skip','doc','ent')`, weekStart)
 	b.Notes = count(`SELECT COUNT(*) FROM notes`)
 	b.Pages = count(`SELECT COUNT(*) FROM pages`)
 

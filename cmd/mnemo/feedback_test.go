@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,4 +106,96 @@ func TestAdoptFunnelShape(t *testing.T) {
 	if strings.Contains(zero.String(), "NaN") || strings.Contains(zero.String(), "%!") {
 		t.Fatalf("空数据不能打印 NaN/格式化错误：\n%s", zero.String())
 	}
+}
+
+// TestAdoptReindex 阶段 2（2026-12-17）：`feedback adopt` 的 --reindex 开关。
+//
+// 钉三件事：
+//  1. 不带 --reindex = 纯统计，**零写**（事件数/会话数/采集游标一字不动）；
+//  2. 会话事件后补进库 → 未索引掉到 0、可判定计数上升（这一档以前只能看着它涨）；
+//  3. 补进来的会话里若真的复述了注入片段，采纳数跟着上来（判定链整条是通的）。
+func TestAdoptReindex(t *testing.T) {
+	dbPath, sessionsRoot := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sid = "01feed00-0000-4000-8000-000000000001"
+	// 一条"注入过、但那个会话根本不在库里"的记录（ts 往前推 10 分钟，绕开 --min-age）
+	ts := store.NowMS() - 10*60*1000
+	items := `{"sids":["01cli0000-aaaa-bbbb-cccc-dddddddddddd"],"keys":["沙箱里跑构建脚本总失败"]}`
+	if _, err := db.W().Exec(`INSERT INTO inject_log(session_id, ts, hook, bytes, items_json)
+		VALUES(?1, ?2, 'per_turn', 60, ?3)`, sid, ts, items); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runCLI(t, "feedback", "adopt", "--db", dbPath, "--days", "3650", "--min-age", "0", "--hook", "per_turn")
+	if err != nil {
+		t.Fatalf("adopt: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "未索引 1/1 = 100%") {
+		t.Fatalf("这条注入本该落在「未索引」档：\n%s", out)
+	}
+	if !strings.Contains(out, "--reindex") {
+		t.Fatalf("未索引 > 0 时要提示可以补采：\n%s", out)
+	}
+
+	// ① 零写断言：不带 --reindex 再跑一次，库的规模与游标不许变
+	before := dbSize(t, dbPath)
+	if out, err := runCLI(t, "feedback", "adopt", "--db", dbPath, "--days", "3650", "--min-age", "0"); err != nil {
+		t.Fatalf("adopt2: %v\n%s", err, out)
+	}
+	if after := dbSize(t, dbPath); after != before {
+		t.Fatalf("不带 --reindex 不该写库：\nbefore=%s\nafter =%s", before, after)
+	}
+
+	// ② 把那个会话的 transcript 补进源根（模拟"会话事件后补进库"）
+	root := filepath.Join(sessionsRoot, "--tmp-proj--")
+	line1 := `{"type":"session","version":"1","id":"` + sid + `","timestamp":` + itoa(ts+60000) + `,"cwd":"/tmp/proj"}`
+	line2 := `{"type":"message","timestamp":` + itoa(ts+61000) + `,"message":{"role":"assistant","timestamp":` +
+		itoa(ts+61000) + `,"content":[{"type":"text","text":"结论先说：沙箱里跑构建脚本总失败 要靠 tools/sandbox.sh"}]}}`
+	name := filepath.Join(root, "2026-12-17T00-00-00-000Z_"+sid+".jsonl")
+	if err := os.WriteFile(name, []byte(line1+"\n"+line2+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, "feedback", "adopt", "--db", dbPath, "--days", "3650", "--min-age", "0",
+		"--hook", "per_turn", "--reindex")
+	if err != nil {
+		t.Fatalf("adopt --reindex: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "预索引完成") {
+		t.Fatalf("--reindex 要报告补采结果：\n%s", out)
+	}
+	if strings.Contains(out, "未索引 1/1") {
+		t.Fatalf("补采后未索引应归零：\n%s", out)
+	}
+	if !strings.Contains(out, "采纳率 1 / 1 = 100%") {
+		t.Fatalf("补进来的事件里有判别片段，应判为采纳：\n%s", out)
+	}
+}
+
+// dbSize 库的"写没被动过"指纹：会话数 / 事件数 / 采集游标内容。
+func dbSize(t *testing.T, dbPath string) string {
+	t.Helper()
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var sess, ev int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&sess); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM events`).Scan(&ev); err != nil {
+		t.Fatal(err)
+	}
+	var cur string
+	if err := db.R().QueryRow(`SELECT COALESCE(GROUP_CONCAT(id || '=' || COALESCE(cursor_json,'') ||
+		'|' || COALESCE(last_ok_at,0) ORDER BY id), '-') FROM sources`).Scan(&cur); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("sessions=%d events=%d cursor=%s", sess, ev, cur)
 }

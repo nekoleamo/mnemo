@@ -1,6 +1,9 @@
 # 本地数据与产物
 mnemo.db
 mnemo.db-*
+# bench auto 的冻结快照残骸（根目录 0B 空库就是这么留下的；显式写一条，
+# 免得以后有人把 *.db 收窄成 /mnemo.db 时它又冒出来）
+bench-auto-*.db
 # 维护锁：运行时产物（进程间互斥），不该入库 —— 否则每次 maintain 都是一条脏 diff
 *.maint.lock
 *.db

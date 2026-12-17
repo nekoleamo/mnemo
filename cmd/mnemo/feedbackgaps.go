@@ -201,9 +201,9 @@ func zeroHitGaps(db *store.DB, days, top, minTimes int, project string, includeP
 	where, other := `1 = 1`, `0 = 1`
 	switch store.NormalizeEntrance(entrance) {
 	case store.EntranceInject:
-		where, other = `mode = 'inject'`, `mode NOT IN ('inject','doc','ent')`
+		where, other = `mode = 'inject'`, `mode NOT IN ('inject','inject_skip','doc','ent')`
 	case store.EntranceActive:
-		where, other = `mode NOT IN ('inject','doc','ent')`, `mode = 'inject'`
+		where, other = `mode NOT IN ('inject','inject_skip','doc','ent')`, `mode = 'inject'`
 	}
 	q := `SELECT COALESCE(q,''), COUNT(*), COALESCE(MAX(project),''), MAX(ts), COALESCE(MAX(mode),'')
 		FROM query_log WHERE result_n = 0 AND ts >= ?1 AND COALESCE(q,'') <> '' AND ` + where

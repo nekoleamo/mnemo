@@ -39,6 +39,8 @@ func injectCmd() *cobra.Command {
 		sessionID   string
 		injectHook  string
 		asJSON      bool
+		filterFile  string
+		noFilter    bool
 	)
 	c := &cobra.Command{
 		Use:   "inject [query]",
@@ -52,6 +54,11 @@ func injectCmd() *cobra.Command {
   echo "$USER_MESSAGE" | mnemo inject --db ~/.mnemo/mnemo.db --budget 1200   # 默认值见 DefaultInjectBudget`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// 复量入口（阶段 1 验收用）：把 sqlite3 -json 导出的样本喂进来，逐行打印原因码。
+			// 不读库、不记账：它只回答“这条输入要不要发查询”，所以能在任何快照上重复跑。
+			if filterFile != "" {
+				return replayProbeFilter(cmd, filterFile)
+			}
 			// --hook 拼错不许静默落回默认值（2026-12-08 审查）：NormalizeHook 会把未知值变成
 			// session_start，于是"手动跑却记成钩子"这种最不该出现的组合被当成正常结果记账。
 			if h := strings.TrimSpace(injectHook); h != "" && !slices.Contains(store.HookNames, h) {
@@ -74,6 +81,31 @@ func injectCmd() *cobra.Command {
 			q = strings.TrimSpace(q)
 			if q == "" {
 				return nil // 空输入 = 什么都不注入
+			}
+			// 探针输入预过滤（阶段 1，2026-12-17）：harness 钩子每轮都递东西进来，其中一块
+			// 根本不是人在说话（'}'、粘贴的 git 命令、'Task: 审查范围是…'、file.go: sym:123）。
+			// 这类输入结构上打不出词法命中，却每条都在 query_log 留一行 result_n=0 ——
+			// “per_turn 零命中 84%”这个数因此不可信。这里只决定**要不要发这次查询**：
+			// 命中判据、预算、渲染一行没动（bench 走 runInjectQuery，天然不受影响）。
+			//
+			// 只对钩子侧生效：人手动跑 inject 是显式意图（“这句到底能不能命中”），
+			// 调试场景不许被过滤拦下；--no-probe-filter 是同一条开关的显式形式。
+			if reason := store.ProbeSkipReason(q); reason != "" && probeFilterActive(injectHook, noFilter) {
+				if !feedbackOff() {
+					_ = store.AppendFeedback(store.FeedbackPath(dbPath), store.FeedbackRow{
+						Kind: "inject", Mode: store.ModeInjectSkip, Q: q,
+						Project: currentProject(project), ResultN: 0, Skip: reason,
+						Session: sessionID, Hook: injectHookOf(injectHook),
+						Entrance: injectEntrance(injectHook),
+					})
+				}
+				if asJSON {
+					enc := json.NewEncoder(cmd.OutOrStdout())
+					enc.SetIndent("", "  ")
+					return enc.Encode(map[string]any{"empty": true, "skipped": reason,
+						"items": []any{}, "bytes": 0, "budget": budget})
+				}
+				return nil // 零输出：调用方无条件拼接也不会污染上下文
 			}
 			db, err := openRecallDB(dbPath)
 			if err != nil {
@@ -153,7 +185,88 @@ func injectCmd() *cobra.Command {
 	c.Flags().BoolVar(&asJSON, "json", false, "输出结构化结果 `{empty,items,bytes,budget}`（脚本/探针用；文本路径不变）")
 	c.Flags().StringVar(&stdinJSON, "stdin-json", "",
 		"stdin 是 JSON 时从这个字段取查询（harness 钩子事件；如 Claude Code 的 prompt）")
+	c.Flags().BoolVar(&noFilter, "no-probe-filter", false,
+		"关掉探针输入预过滤（调试用：想看‘这条机器输入到底能不能命中’时传它；等价 MNEMO_INJECT_FILTER=0）")
+	c.Flags().StringVar(&filterFile, "filter-file", "",
+		"复量模式：读 sqlite3 -json 导出的样本（字段 q 或 query），逐行打印预过滤原因码后退出（不读库、不记账）")
 	return c
+}
+
+// probeFilterActive 预过滤这一次要不要生效。
+//
+// 只对钩子侧（per_turn / session_start）生效；cli 与 mcp 是人/模型显式发起的查询，
+// 不该被隐式规则拦下。MNEMO_INJECT_FILTER=0 是全局逃生开关（排障时先关过滤再看数）。
+func probeFilterActive(hook string, disabled bool) bool {
+	if disabled {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MNEMO_INJECT_FILTER"))) {
+	case "0", "off", "false", "no":
+		return false
+	}
+	switch strings.TrimSpace(hook) {
+	case store.HookPerTurn, store.HookSessionStart:
+		return true
+	}
+	return false
+}
+
+// replayProbeFilter 复量：把导出样本逐条喂给同一个过滤函数，打印原因码与占比。
+//
+// 为什么放在命令里而不是写个外部脚本：判据只应该有一份（Python 重实现迟早与 Go 分叉）。
+func replayProbeFilter(cmd *cobra.Command, path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return fmt.Errorf("%s 不是 sqlite3 -json 的输出（数组 of object）: %w", path, err)
+	}
+	out := cmd.OutOrStdout()
+	skip, total := 0, 0
+	by := map[string]int{}
+	for _, r := range rows {
+		q := ""
+		for _, k := range []string{"q", "query", "Q"} {
+			if v, ok := r[k].(string); ok && v != "" {
+				q = v
+				break
+			}
+		}
+		reason := store.ProbeSkipReason(q)
+		total++
+		if reason != "" {
+			skip++
+			by[reason]++
+		}
+		fmt.Fprintf(out, "%d\t%s\t%s\n", total, reason, oneLine(q, 60))
+	}
+	if total == 0 {
+		return fmt.Errorf("%s 里没有样本", path)
+	}
+	fmt.Fprintf(out, "// 样本 %d · 不发查询 %d (%.1f%%) · 按原因：%s\n",
+		total, skip, 100*float64(skip)/float64(total), joinCounts(by))
+	return nil
+}
+
+// joinCounts 把 map 按条数降序拼成 `k=n`（复量输出要稳定可 diff）。
+func joinCounts(m map[string]int) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		if m[a] != m[b] {
+			return m[b] - m[a]
+		}
+		return strings.Compare(a, b)
+	})
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, " ")
 }
 
 // injectOpts 一次注入渲染的全部输入（CLI 与 `bench inject` 共用一份）。

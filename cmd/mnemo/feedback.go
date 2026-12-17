@@ -84,6 +84,11 @@ func feedbackCmd() *cobra.Command {
 			}
 			fmt.Fprintf(out, "近 %d 天：召回 %d 次（零命中 %d）· 注入 %d 次 · %d KB\n",
 				days, sum.Recalls, sum.ZeroHit, sum.Injects, sum.InjectedB/1024)
+			// 探针预过滤（v24）单独一行：零命中里有多少根本不是问题，靠它对齐账。
+			if sum.InjectSkip > 0 {
+				fmt.Fprintf(out, "  探针预过滤 %d 条（未发查询，不计入上面的注入次数）：%s\n",
+					sum.InjectSkip, joinCounts(sum.SkipReasons))
+			}
 			if len(sum.ZeroQueries) > 0 {
 				fmt.Fprintln(out, "\n零命中最多（库里确实没有 / 说法差太远）：")
 				for _, s := range sum.ZeroQueries {
@@ -225,7 +230,7 @@ func feedbackAdoptCmd(dbPath *string) *cobra.Command {
 	var days, detail int
 	var adoptHook string
 	var minAge time.Duration
-	var asJSON, drain bool
+	var asJSON, drain, reindex bool
 	c := &cobra.Command{
 		Use:   "adopt",
 		Short: "注入采纳率：注入的内容后来在同一个会话里被复述了吗（零模型、可解释）",
@@ -234,6 +239,7 @@ func feedbackAdoptCmd(dbPath *string) *cobra.Command {
   mnemo feedback adopt                # 近 14 天
   mnemo feedback adopt --days 30 --detail 10   # 看具体哪几条被用了、哪几条没被用
   mnemo feedback adopt --json         # 给脚本 / 面板用
+  mnemo feedback adopt --reindex      # 先补一次增量采集再重判（专治「未索引」那一档）
 
 口径：抓注入文本里的**判别片段**（标题 + 摘要开头，≤6 段），在**同一会话、注入之后**的
 assistant 事件里做子串匹配。零模型、可解释、可复现；但同主题继续讨论会天然复述，
@@ -254,6 +260,13 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 			hook := ""
 			if adoptHook != "" {
 				hook = store.NormalizeHook(adoptHook)
+			}
+			// --reindex（阶段 2，2026-12-17）：先把采集源跑一遍增量，再重判。
+			//
+			// 为什么默认不开：adopt 是**统计命令**，在别人的机器上随手一动就写库（新会话/新事件）。
+			// 只有显式传参才走采集，不传 = 零写操作（单测钉住这条）。
+			if reindex {
+				runAdoptReindex(db, out, asJSON, since, hook)
 			}
 			st, err := db.AdoptStatsOf(since, minAge.Milliseconds(), detail, hook)
 			if err != nil {
@@ -306,7 +319,59 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 	f.DurationVar(&minAge, "min-age", 2*time.Minute, "跳过这么新的注入（同一轮的回复还没落盘）")
 	f.BoolVar(&asJSON, "json", false, "JSON 输出")
 	f.BoolVar(&drain, "drain", false, "落库反馈日志（默认也会落，留这个开关只为显式表达）")
+	f.BoolVar(&reindex, "reindex", false,
+		"先对已登记的采集源跑一次增量采集再重判（消化「未索引」那一档；默认不开 = 纯统计零写）")
 	return c
+}
+
+// runAdoptReindex adopt --reindex 的那一步：把库里登记的 jsonl 源各跑一次增量索引。
+//
+// 为什么不自己做"按会话 id 找 transcript"：采集源的登记就是唯一可信的真相（maintain 用的
+// 也是它）。实测近 14 天 61 个未索引会话，两个已登记根目录里**一个都找不到**——
+// 那说明缺的是采集时机（transcript 在采集前就被清了），不是缺一个补采按钮。
+func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook string) {
+	before, err := db.NotIndexedSessions(since, hook)
+	if err != nil {
+		if !asJSON {
+			fmt.Fprintf(out, "预索引：读未索引会话失败（%v），跳过\n\n", err)
+		}
+		return
+	}
+	srcs, err := db.SourcesAll()
+	if err != nil {
+		if !asJSON {
+			fmt.Fprintf(out, "预索引：读采集源登记失败（%v），跳过\n\n", err)
+		}
+		return
+	}
+	var events, sessions int
+	for _, s := range srcs {
+		if s.Kind != "jsonl" {
+			continue
+		}
+		st, err := runIndexSource(db, s.ID, s.Root)
+		if err != nil {
+			if !asJSON {
+				fmt.Fprintf(out, "  源 %s 索引失败：%v（继续）\n", s.ID, err)
+			}
+			continue
+		}
+		events += st.Events
+		sessions += st.Sessions
+		if !asJSON {
+			fmt.Fprintf(out, "  源 %s：文件 %d（跳过 %d）新增会话 %d 事件 %d\n",
+				s.ID, st.Files, st.Skipped, st.Sessions, st.Events)
+		}
+	}
+	after, err := db.NotIndexedSessions(since, hook)
+	if err != nil {
+		after = before
+	}
+	if !asJSON {
+		fmt.Fprintf(out, "预索引完成：新增会话 %d / 事件 %d · 未索引 %d → %d（救回 %d 个会话）\n",
+			sessions, events, len(before), len(after), len(before)-len(after))
+		fmt.Fprintln(out, "　　还留在「未索引」的那些，是 transcript 不在任何登记源根里（被清理或在别的机器上）—— 补采救不回来。")
+	}
 }
 
 // printAdoptFunnel 六级漏斗：注入 → 带归属 → 已索引 → 带片段 → 有新事件 → 采纳。
@@ -334,7 +399,7 @@ func printAdoptFunnel(out io.Writer, st store.AdoptStats, days int) {
 	fmt.Fprintf(out, "  %-2s %-12s %6s   %-6s %s\n", "级", "环节", "次数", "掉多少", "为什么掉")
 	row("1", "注入总数", l1, "—", "—")
 	row("2", "带会话归属", l2, drop(l1, l2), "钩子 v4 之前的记录没有 session（无法判采纳）")
-	row("3", "会话已索引", l3, drop(l2, l3), "会话不在库里（wf 子会话 transcript 不是登记源根）")
+	row("3", "会话已索引", l3, drop(l2, l3), "会话事件不在库里（transcript 已被清理 / 在别的机器上；试 --reindex）")
 	row("4", "带判别片段", l4, drop(l3, l4), "注入块没有 id 类片段（只能人工读）")
 	row("5", "有新事件", l5, drop(l4, l5), "注入后该会话没有新的 assistant 事件")
 	row("6", "采纳", l6, drop(l5, l6), "块里的判别片段没出现在后续回答里")
@@ -343,6 +408,11 @@ func printAdoptFunnel(out io.Writer, st store.AdoptStats, days int) {
 	if l2 > 0 {
 		fmt.Fprintf(out, "  KPI 覆盖率：带会话归属里 **未索引 %d/%d = %.0f%%**（这些会话的事件根本不在库里）\n",
 			st.NotIndexed, l2, 100*float64(st.NotIndexed)/float64(l2))
+		if st.NotIndexed > 0 {
+			// 不提示就会被当成"采集漏了"：2026-12-17 实测 61 个未索引会话在两个登记源根里一个都没有，
+			// 真因是 transcript 在采集前就被清了，--reindex 只能救"还能找到文件"的那部分。
+			fmt.Fprintln(out, "  ⤷ 补采一次看能救回多少：`mnemo feedback adopt --reindex`（默认不开 = 零写）")
+		}
 	} else {
 		fmt.Fprintf(out, "  KPI 覆盖率：带会话归属 0/%d —— 钩子没传 `--session`，这条链现在完全测不到\n", l1)
 	}

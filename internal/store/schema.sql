@@ -228,7 +228,10 @@ CREATE TABLE query_log (
   -- v21：这次查询从哪儿进来（cli / mcp / hook / skill）。空串 = v21 之前的行。
   -- 为什么必须记（2026-12-06）：近 14 天 inject 767 次 vs recall 22 次，看着像"模型从不主动查"，
   -- 但 MCP 与 skill 都走同一条 recall 路径 —— 不记入口，"没人用"和"没用对人"分不开。
-  entrance   TEXT NOT NULL DEFAULT ''
+  entrance   TEXT NOT NULL DEFAULT '',
+  -- v24：探针输入预过滤的原因码（punct_only / code_dump / command_line / task_template /
+  -- path_ref / payload）。空串 = 这次查询真的发出去了；非空 = mode='inject_skip' 的留痕行。
+  skip_reason TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE pages (
@@ -663,9 +666,9 @@ CREATE TABLE IF NOT EXISTS relations (
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
 -- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
-PRAGMA user_version = 23;
+PRAGMA user_version = 24;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '23'),
+  ('schema_version', '24'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

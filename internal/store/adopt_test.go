@@ -198,3 +198,55 @@ func TestAdoptStatsByHook(t *testing.T) {
 		t.Fatalf("session_start 那一行应判不采纳：%+v", start)
 	}
 }
+
+// TestNotIndexedSessionsRecycled 阶段 2（2026-12-17）：补进库以后，「未索引」要真的掉下来。
+//
+// 这一条钉的是 adopt --reindex 的判定链：NotIndexedSessions 给出待补采的会话，
+// 事件进来后它必须消失、可判定计数（WithKeys / Adopted）必须上升。
+// 少了这条，--reindex 只是一个"看起来跑了采集"的空开关。
+func TestNotIndexedSessionsRecycled(t *testing.T) {
+	db := openTest(t)
+	mustSession(t, db, "wfy")
+	now := NowMS()
+	hourAgo := now - 3600_000
+	if _, err := db.W().Exec(`INSERT INTO inject_log(session_id, ts, hook, bytes, items_json) VALUES
+		('wfy', ?1, 'per_turn', 100, '{"sids":["wfy"],"keys":["补采后才看得见的一句话"]}')`, hourAgo); err != nil {
+		t.Fatal(err)
+	}
+	sids, err := db.NotIndexedSessions(hourAgo-10_000, "per_turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sids) != 1 || sids[0] != "wfy" {
+		t.Fatalf("未索引会话应列出 wfy：%v", sids)
+	}
+	st, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0, "per_turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.NotIndexed != 1 || st.WithKeys != 0 {
+		t.Fatalf("补采前应只有「未索引」一档：%+v", st)
+	}
+
+	// 补进库（模拟一次增量采集把这个会话的 transcript 收了进来）
+	if _, err := db.InsertEvents([]EventRow{
+		{SessionID: "wfy", TurnIdx: 1, TS: hourAgo + 1000, Role: "assistant", Kind: "turn",
+			Text: "结论：补采后才看得见的一句话 就是这条"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sids, err = db.NotIndexedSessions(hourAgo-10_000, "per_turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sids) != 0 {
+		t.Fatalf("补进库后不该再算未索引：%v", sids)
+	}
+	st2, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0, "per_turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.NotIndexed != 0 || st2.WithKeys != 1 || st2.Adopted != 1 {
+		t.Fatalf("可判定计数应上升并判为采纳：%+v", st2)
+	}
+}
