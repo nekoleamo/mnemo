@@ -104,6 +104,27 @@ func TestInjectProbeFilterWiring(t *testing.T) {
 		t.Fatalf("被过滤的行不该有判别片段：\n%s", raw)
 	}
 
+	// ①b：--json 契约 —— 被过滤时与正常路径同一套 schema（kept=0 / latency_ms=0，不是缺字段）
+	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn",
+		"--json", "--session", "s-filter"); err != nil {
+		t.Fatalf("inject --json: %v\n%s", err, out)
+	} else {
+		var got map[string]any
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("--json 输出不是 JSON：%v\n%s", err, out)
+		}
+		if got["empty"] != true || got["kept"] != float64(0) || got["latency_ms"] != float64(0) {
+			t.Fatalf("--json 契约不对（要 empty=true / kept=0 / latency_ms=0）：%v", got)
+		}
+		if got["skipped"] != "punct_only" {
+			t.Fatalf("--json 应带 skipped=punct_only：%v", got)
+		}
+		items, ok := got["items"].([]any)
+		if !ok || len(items) != 0 {
+			t.Fatalf("--json items 应为空数组 []：%v", got["items"])
+		}
+	}
+
 	// ③a：同样的输入，人手动跑（不带 --hook）→ 照常发查询，记成 inject
 	_ = os.Remove(fb)
 	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--min-score", "0"); err != nil {

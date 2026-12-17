@@ -122,9 +122,10 @@ def main():
         print(f"   外置 blob：自动化 {mb(m(bl_auto,'b'))} / 人工 {mb(m(bl_human,'b'))} → 自动化占 {pct(m(bl_auto,'b'), tot_bl)}")
 
     # ── 3. 逐日增长曲线（自动化 vs 人工）──
-    print(f"\n3) 逐日入库事件数（自动化 / 人工）")
+    # 逐日标签用 UTC：窗口右端是 UTC，两边用同一把尺；localtime 在 UTC+8 会把 00:00~08:00 的事件挪到前一天，与截止日口径错开。
+    print(f"\n3) 逐日入库事件数（自动化 / 人工，UTC 日）")
     daily = db.execute(
-        f"SELECT date(e.ts/1000,'unixepoch','localtime') d, "
+        f"SELECT date(e.ts/1000,'unixepoch','utc') d, "
         f"SUM(CASE WHEN {AUTO_WHERE} THEN 1 ELSE 0 END) auto, "
         "SUM(CASE WHEN " + AUTO_WHERE + " THEN 0 ELSE 1 END) human "
         "FROM events e JOIN sessions s ON s.id = e.session_id "

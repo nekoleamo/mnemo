@@ -13,6 +13,8 @@
   没有自然语言特征的输入 —— 纯括号行 `}`、`git diff <sha> -- <文件>`、子代理模板头 `Task: 审查范围是…`、
   `cmd/x.go: sym:123,` 这种路径引用、JSON/标签载荷、``` 围栏粘贴 —— **不再发召回查询**，只在
   `query_log` 留一行 `mode='inject_skip'` + `skip_reason`（不建 `inject_log` 行、不计入注入次数与零命中率）。
+  被拦下时 `--json` 与正常路径**同一套 schema**（`empty/bytes/kept/latency_ms` 都在，多一个 `skipped` 原因码），
+  探针侧 `jq .kept` 拿到 0 而不是 null。
   实测近 14 天零命中注入样本 332 条里 51.5% 是这类噪声，而它们把"per_turn 零命中 84%"这个数污染成
   不可用。关掉：`--no-probe-filter` 或 `MNEMO_INJECT_FILTER=0`；回放对账：`mnemo inject --filter-file <导出样本>`。
   命中判据/预算/渲染一行没动（bench 走另一条路，八套基线不受影响）。
