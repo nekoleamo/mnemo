@@ -315,19 +315,43 @@ func cleanStatusText(s string) string {
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
 		if r == '\x1b' {
-			// 剥掉 CSI 序列（ESC [ ... 终止字节 @~），否则 [31m 等参数会残留成可见噪声。
-			if i+1 < len(runes) && runes[i+1] == '[' {
+			// 剥掉常见终端转义序列，不留参数残片：
+			// CSI：ESC [ ...终止字节 @~；OSC/DCS/SOS/PM/APC：ESC ]/P/X/^/_ 负载体至 BEL(\x07) 或 ST(ESC \\)；
+			// 其余单字符 ESC 连同其后一字节一起丢弃。
+			if i+1 >= len(runes) {
+				continue
+			}
+			switch runes[i+1] {
+			case '[':
 				i += 2
 				for i < len(runes) && !(runes[i] >= '@' && runes[i] <= '~') {
 					i++
 				}
+				continue
+			case ']', 'P', 'X', '^', '_':
+				i += 2
+				for i < len(runes) {
+					if runes[i] == '\x07' {
+						break
+					}
+					if runes[i] == '\x1b' && i+1 < len(runes) && runes[i+1] == '\\' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			default:
+				i++
+				continue
 			}
-			continue
 		}
 		switch {
 		case r == '\n' || r == '\r' || r == '\t':
 			b.WriteRune(' ')
-		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+		case unicode.IsControl(r):
+			continue
+		case unicode.Is(unicode.Cf, r) && r != '\u200d': // 保留 ZWJ（U+200D）不拆 emoji 组合字形
 			continue
 		default:
 			b.WriteRune(r)

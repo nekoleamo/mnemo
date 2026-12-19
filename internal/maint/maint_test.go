@@ -141,9 +141,13 @@ func TestLockExclusive(t *testing.T) {
 
 // TestCleanStatusText 状态行自由文本清洗：控制符/ANSI/Cf 格式符/换行、空白归零与 Status 80 字截断。
 func TestCleanStatusText(t *testing.T) {
+	t.Setenv("MNEMO_MAINT", "1")
 	cases := []struct{ in, want string }{
 		{"\x1b[31m警告\x1b[0m\n下一行\t结束", "警告 下一行 结束"},
+		{"\x1b]0;窗口标题\x07正文", "正文"},
+		{"\x1bPpayload\x1b\\ok", "ok"},
 		{"a\u202eb\u200bc\u2066d", "abcd"},
+		{"👨‍👩‍👧", "👨‍👩‍👧"},
 		{" \n\t ", ""},
 		{"正常中文 ok", "正常中文 ok"},
 	}
