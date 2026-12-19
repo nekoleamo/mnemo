@@ -311,11 +311,23 @@ func Status(db *store.DB, now time.Time) string {
 // 控制字符（含 ANSI ESC）丢弃，换行/回退压成空格，避免日志/UI 被注控制字符。
 func cleanStatusText(s string) string {
 	var b strings.Builder
-	for _, r := range s {
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if r == '\x1b' {
+			// 剥掉 CSI 序列（ESC [ ... 终止字节 @~），否则 [31m 等参数会残留成可见噪声。
+			if i+1 < len(runes) && runes[i+1] == '[' {
+				i += 2
+				for i < len(runes) && !(runes[i] >= '@' && runes[i] <= '~') {
+					i++
+				}
+			}
+			continue
+		}
 		switch {
 		case r == '\n' || r == '\r' || r == '\t':
 			b.WriteRune(' ')
-		case unicode.IsControl(r):
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
 			continue
 		default:
 			b.WriteRune(r)

@@ -3,6 +3,7 @@ package maint
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,6 +137,36 @@ func TestLockExclusive(t *testing.T) {
 		t.Fatalf("陈旧锁文件不该阻止拿锁：ok=%v err=%v", ok4, err)
 	}
 	release4()
+}
+
+// TestCleanStatusText 状态行自由文本清洗：控制符/ANSI/Cf 格式符/换行、空白归零与 Status 80 字截断。
+func TestCleanStatusText(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"\x1b[31m警告\x1b[0m\n下一行\t结束", "警告 下一行 结束"},
+		{"a\u202eb\u200bc\u2066d", "abcd"},
+		{" \n\t ", ""},
+		{"正常中文 ok", "正常中文 ok"},
+	}
+	for _, c := range cases {
+		if got := cleanStatusText(c.in); got != c.want {
+			t.Errorf("cleanStatusText(%q) = %q want %q", c.in, got, c.want)
+		}
+	}
+	db, _ := newDB(t)
+	now := time.Now()
+	if err := MarkCaptureDone(db, now, strings.Repeat("长", 90)); err != nil {
+		t.Fatal(err)
+	}
+	st := Status(db, now.Add(time.Minute))
+	if !strings.Contains(st, strings.Repeat("长", 80)+"…") || strings.Contains(st, strings.Repeat("长", 81)) {
+		t.Fatalf("Status 未按 80 rune 截断：%q", st)
+	}
+	if err := MarkCaptureDone(db, now, "   \n\u202e"); err != nil {
+		t.Fatal(err)
+	}
+	if st := Status(db, now.Add(time.Minute)); strings.Contains(st, "结果 ") {
+		t.Fatalf("清洗后为空不该拼结果段：%q", st)
+	}
 }
 
 // TestMarkDoneAndStatus 维护完成记录 + 一行状态（doctor 用）。

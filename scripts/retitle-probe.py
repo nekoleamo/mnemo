@@ -75,7 +75,7 @@ def main():
         if reason and 0 <= idx < len(rows):
             sid, title = rows[idx]
             # 与回填口径对齐：是/请在/请把/请按/## 不是机器模板，Task:/task: 才是。
-            if reason == "task_template" and not title.startswith(("Task:", "task:")):
+            if reason == "task_template" and not title.strip().startswith(("Task:", "task:")):
                 continue
             hits.append({"id": sid, "title": title, "reason": reason})
 
