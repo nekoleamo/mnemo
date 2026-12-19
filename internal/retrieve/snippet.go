@@ -18,7 +18,7 @@ import (
 // 期望事实本身就是 92~270 B 的一整段，切句会把它切开）。
 //
 // 代价是字节：973 B → ~4 KB（recall 的 MaxBytes 是 4096，超了会被字节兜底裁掉尾部）。
-// 默认开：MNEMO_SNIPPET_EVENTS=3 × MNEMO_SNIPPET_BYTES=600（2026-12-19 扫参，见 Plan §12）：
+// 默认开：MNEMO_SNIPPET_EVENTS=3 × MNEMO_SNIPPET_BYTES=600（2026-12-19 扫参，见 docs/环境变量.md）：
 // en-facts-v2 probe ② 33/60 → 40/60，单次 recall p95 196 ms、res.Bytes 实测 max 4092
 // （最坏 3 命中×3 事件×600 B ≈ 5.4 KB，超 4096 由渲染侧 MaxBytes 裁尾）。
 // 想回到“只给命中事件”的旧形状：`MNEMO_SNIPPET_EVENTS=0`。
@@ -33,7 +33,7 @@ const (
 
 // snippetEvents 每条命中给几条散文事件正文（0 = 关）。
 //
-// 默认 **3（开）**：2026-12-19 扫参（Plan §12.3）下 3×600 把"返回文本含期望事实"
+// 默认 **3（开）**：2026-12-19 扫参（docs/环境变量.md）下 3×600 把"返回文本含期望事实"
 // 从 33/60 抬到 40/60，单次 recall p95 196 ms、实测 max 4092 B（最坏 ~5.4 KB，超 4096 由渲染侧 MaxBytes 裁尾）。
 // 想回到"只给命中事件"的旧形状：`MNEMO_SNIPPET_EVENTS=0`。
 func snippetEvents() int { return envInt("MNEMO_SNIPPET_EVENTS", 3) }

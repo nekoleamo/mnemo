@@ -114,7 +114,7 @@ func keyShapeSkip(s string) string {
 	if (strings.Contains(t, "`") || strings.ContainsAny(t, "{}")) && cjkRatio(t) < 0.15 {
 		return "code_dump"
 	}
-	// ③ 路径：开头就是路径（'/Users/…/.zprofi'）或文中路径但几乎没有 CJK（'读 ~/Documents/Plan/…'）。
+	// ③ 路径：开头就是路径（'/Users/…/.zprofi'）或文中路径但几乎没有 CJK（'读 ~/notes/…'）。
 	// “把 ~/.pi/wf 的 TODO 迁走”这种含路径的正常中文提问要保留。
 	if hasAnyPrefix(t, []string{"/Users/", "/home/", "/tmp/", "/opt/", "./", "../"}) {
 		return "path"

@@ -7,6 +7,27 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## v0.5.16 · 2026-12-19
+
+发布说明：`docs/releases/v0.5.16.md`。**schema 仍为 v24**（无需迁移）。这一版补齐注入判别片段/标题测量质量，
+加一条 5 分钟「仅采集」快道，并把 MCP `memory_search` 取段默认从 2×600 B 调到 3×600 B。
+
+- **判别片段与标题治理**：`InjectKeys` 过滤工具输出行/路径/代码载荷/“用 X 工具”操作自述（真人短句保留）；
+  标题采集对机器首句（`}`/`git diff …`/`Task: …`）向后找首个自然语言 turn，全无回退旧行为；
+  新增 `mnemo maintain --retitle-titles` 存量标题一次性回填与只读脚本 `scripts/retitle-probe.py`。
+  活库回填实测：机器形状标题 739/1930（38.3%）→ 696（36.1%），改掉 43 条。
+- **钩子「仅采集」快道**：新增 `mnemo maintain --capture-only`（只做登记源增量索引，不碰派生层）；
+  `inject` / `mcp` 顺带触发两档：全量按 `MNEMO_MAINT_INTERVAL` 30m，未到期时按 `MNEMO_CAPTURE_INTERVAL`
+  默认 5m spawn 仅采集；`MNEMO_MAINT=0` 同时关两档；全量完成也推进仅采集计时；维护输出/`--dry` 固定行
+  `采集滞后：N 分钟`，`maint.Status` 并列展示快道状态（清洗控制字符/ANSI/Cf）。
+- **MCP 取段预算**：`MNEMO_SNIPPET_EVENTS` 默认 2→3（`MNEMO_SNIPPET_BYTES` 600）；六格扫参中 3×600
+  en-facts-v2 probe ② 33/60→40/60，recall p95 196 ms，实测 max 4092 B；`=0` 保留旧形状。
+- **维护错误/边界**：`Due()`/`CaptureDue()` 查询错误显式上抛，时钟回拨视为到期；`--retitle-titles` 与
+  `--capture-only` 同给报用法错，`--dry` 预演专用输出；回填失败仍尽力重建标题伪文档；
+  `docs/环境变量.md`、`docs/命令参考.md` 同步。
+- **地板**：同快照 A/B 下 `en-80 pro` 42/49/52 与三套可疑集 base/pro 网格逐格相同；`bench inject`
+  `en-facts-v2` 44/58·25/58·1090 B、`inject-notes` 10/10·10/10·890 B 前后一致。
+
 ## v0.5.15 · 2026-12-17
 
 发布说明：`docs/releases/v0.5.15.md`。**schema 从 v23 升到 v24**（`query_log.skip_reason`，打开库时自动迁移）——
@@ -89,41 +110,6 @@ v0.5.13 逐字相同，schema 仍 v23）：只把发布链的一批真缺陷放�
 差异全归语料增长：`en-80` base `@1` 39→38、`en-holdout` base `@8` 41→43 / pro `@8` 48→49、
 `needles-950` 两档 `@3/@8` 635/637→639/641、`multi-pages` 两档 `R@8` 各 +0.01、
 `paraphrase-60` base `@8` 14→15；其余逐位不动。详见 `docs/实测与基线.md`。
-## v0.5.13 · 2026-12-15
-
-发布说明：`docs/releases/v0.5.13.md`。**召回代码、库结构与产物形态和 v0.5.12 逐字相同**
-（无 Go 代码改动，schema 仍 v23）—— 这一版发的是文档修正与发布链安全修复。
-
-**用户可见**
-
-- **README / 英文页的 MCP 配置示例改成展开后的绝对路径**：`setup` 写进 harness 配置的本来就是
-  展开后的绝对路径，而 harness 起 MCP 进程不经过 shell —— 照抄旧示例里的 `~/.local/bin/mnemo`
-  会把 `~` 当成目录名，报找不到可执行文件。中英文两版同步，并各补一句原因。
-
-**发布链 / 仓库卫生（对使用者不可见）**
-
-- **`scripts/mirror-manifests.sh` 六处修改**（上一轮审查的 finding 全在这个脚本）：
-  Gitee 令牌不再拼进 GitHub 的 clone/push URL（A 家令牌发给 B 家；且 URL 内嵌凭据被拒后 git 不再
-  咨询 credential helper，`--github` 在 clone 步必败）；单一 `MIRROR_BASE` 拆成 `GITEE_MIRROR_BASE` /
-  `GH_MIRROR_BASE`（以前 `--github` 会静默推到 Gitee 基址、还打印「已更新」）；令牌判据从「含 gitee
-  子串」改成 authority 精确等于 `gitee.com`（`https://gitee.example.com` 不再拿到令牌）；写权限失败
-  的提示改打**不含凭据**的 URL（本地跑会把令牌留在终端与日志里）；含令牌的临时仓清理统一到一个
-  EXIT trap（以前第二个 trap 会顶掉第一个，默认路径下临时仓不清）；空仓库跳过 `push --dry-run`
-  预检，首个清单提交不再被「源引用不存在」挡在门外。
-- **GitHub 侧 tap/bucket 有了补跑入口**：CI 只镜像 Gitee 那两份，GitHub 的两份现在用
-  `scripts/mirror-manifests.sh <tag> --github` 补（同一套渲染、读 release 资产的 `SHA256SUMS`）；
-  `docs/发版检查.md` 第 2 步随之改成四渠道矩阵 —— 发版清单要求六渠道同版本。
-- **`precheck-public.py` 的 3b 归零**：`GH_USER` 默认值那行把裸用户名写进了代码，公开门禁恒红 →
-  发版前置门永远过不了；按门禁自己的形状白名单改成带公开仓坐标的写法（事实不藏，痕迹去掉）。
-- **README 压到 84 行**（验收线 ≤85）：`三个数字` 段与上面的红线表逐字重复的体积/延迟读数压成单行，
-  细节推给 `docs/实测与基线.md`；不动任何事实。
-- `.gitignore` 忽略 `.codegraph/`（10 MB 级本地图谱索引，不该随库分发）。
-
-**地板**：发版当日已重钉（2026-12-15 07:26，`v0.5.13 / b4f9165`，1690 会话，52 行）—— 本版无召回代码改动，
-差异全归语料（会话 1448 → 1690、文档 546 → 548 文件）：`needles-950` 两档 `625/639/641 → 619/635/637`、
-`multi-pages` 与 `xling-69` 两档 `@1` 各 −2、`paraphrase-60` pro `21/24/26 → 20/23/25`，`en-80` / `notes-20` 不动。
-详见 `docs/实测与基线.md` 的同日段落。
-
 ## 差账：别拿错数当基线
 
 - **LoCoMo `@1 323→482` 是假的**。v0.4.4 记的那笔外部集收益来自**覆盖率跨查询串味 bug**
@@ -132,10 +118,11 @@ v0.5.13 逐字相同，schema 仍 v23）：只把发布链的一批真缺陷放�
 - 同一批里 LME raw `27→30` 同样被证伪（v0.5.0 已就地标注）。两笔都在 v0.5.0 的「把 v0.4.4 的
   两笔外部集收益证伪并写回去」里结清。
 
-## 历史版本一览（v0.5.12 及更早）
+## 历史版本一览（v0.5.13 及更早）
 
 | 版本 | 日期 | 一句话 |
 |---|---|---|
+| v0.5.13 | 2026-12-15 | 文档修正与发布链安全修复：README/英文页 MCP 绝对路径示例、`mirror-manifests.sh` 六处修（Gitee 令牌不串仓、镜像基址分离、authority 精确判据、去凭据 URL、临时仓清理、空仓库预检）、GitHub tap/bucket 补跑入口与四渠道矩阵；详见 `docs/releases/v0.5.13.md` |
 | v0.5.12 | 2026-12-13 | 评测口径与排除表的安全护栏：`--exclude-since` 配 `--mode` 必须 `since-` 开头（破坏性）、体检/趋势/文档表只认默认 mode、`bench verify --append-excludes` 与 `--archive-excludes`、`SlimIndex()` 触发器自修；详见 `docs/releases/v0.5.12.md` |
 | v0.5.11 | 2026-12-12 | `mnemoapi` 薄门面 + `SlimIndex()` 可选瘦身；`--exclude-since` 不污染地板、排除表与真值护栏、`doctor` 污染体检窗口修复、备份不互相覆盖 |
 | v0.5.10 | 2026-12-11 | 站点与英文页体积跟到 17.8 / 19.2 MiB、体积门禁改成从 README 现读；`release.yml` 支持手工重跑（输入 tag）；清单镜像抽成 `scripts/mirror-manifests.sh`；CI 钉版本 shellcheck |
