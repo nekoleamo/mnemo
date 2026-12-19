@@ -153,6 +153,8 @@ func TestCleanStatusText(t *testing.T) {
 		{"\ufe0f", ""},
 		{" \ufe0e\u200d ", ""},
 		{"❤️", "❤️"},
+		{"^", "^"},
+		{"`", "`"},
 		{" \n\t ", ""},
 		{"正常中文 ok", "正常中文 ok"},
 	}

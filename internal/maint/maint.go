@@ -364,13 +364,14 @@ func cleanStatusText(s string) string {
 	return out
 }
 
-// onlyInvisible 是否只剩空白与不可见修饰字符（ZWJ/ZWNJ、Mn/Me 组合与变体选择符、Sk 修饰符）。
+// onlyInvisible 是否只剩空白与不可见修饰字符（ZWJ/ZWNJ、Mn/Me 组合与变体选择符）。
+// 注释：不能用 Sk（含可见 ASCII '^' 与 '`'）；肤色修饰符 U+1F3FB–U+1F3FF 若需剥离单独列区间。
 func onlyInvisible(s string) bool {
 	for _, r := range s {
 		if unicode.IsSpace(r) || r == '\u200d' {
 			continue
 		}
-		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Sk, r) {
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			continue
 		}
 		return false
