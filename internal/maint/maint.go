@@ -179,13 +179,19 @@ func Due(db *store.DB, now time.Time) (bool, string) {
 		return false, "自动保鲜已关闭（MNEMO_MAINT=0 或 meta.maint_enabled=0）"
 	}
 	var sessions int
-	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL`).Scan(&sessions); err != nil || sessions == 0 {
+	err := db.R().QueryRow(`SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL`).Scan(&sessions)
+	if err != nil {
+		return false, fmt.Sprintf("会话计数查询失败：%v", err)
+	}
+	if sessions == 0 {
 		// 没有会话分两种：
 		//   - 一个源都没登记 → 真的没东西可索引，不跑（首次使用由 ensureDetectedSources 登记）；
 		//   - 有源但 0 会话 → 首索引没跑过。这恰恰是"只配了 MCP"的用户，必须跑，
 		//     否则他永远拿到空库（P0-2）。
 		var srcs int
-		_ = db.R().QueryRow(`SELECT COUNT(*) FROM sources WHERE enabled = 1`).Scan(&srcs)
+		if err := db.R().QueryRow(`SELECT COUNT(*) FROM sources WHERE enabled = 1`).Scan(&srcs); err != nil {
+			return false, fmt.Sprintf("采集源查询失败：%v", err)
+		}
 		if srcs == 0 {
 			return false, "库里还没有会话（先 mnemo init && mnemo index）"
 		}
@@ -196,6 +202,10 @@ func Due(db *store.DB, now time.Time) (bool, string) {
 		return true, "从没维护过"
 	}
 	elapsed := now.Sub(time.UnixMilli(last))
+	if elapsed < 0 {
+		// 时钟回拨 / last 时间戳在未来：不能因为负时长永久停住全量维护。
+		return true, fmt.Sprintf("上次维护时间在未来（%s，时钟回拨）→ 视为到期", elapsed.Round(time.Second))
+	}
 	if elapsed < cfg.Interval {
 		return false, fmt.Sprintf("距上次维护 %s（间隔 %s）", elapsed.Round(time.Second), cfg.Interval)
 	}

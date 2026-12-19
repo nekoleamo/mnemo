@@ -96,7 +96,12 @@ func maintainCmd() *cobra.Command {
 			if dry {
 				switch {
 				case retitleTitles:
-					fmt.Fprintf(out, "（dry）会做：回填机器形状标题（检查 %d 条）\n", countRetitleCandidates(db))
+					machine, total, err := countRetitleCandidates(db)
+					if err != nil {
+						fmt.Fprintf(out, "（dry）无法统计标题：%v\n", err)
+					} else {
+						fmt.Fprintf(out, "（dry）会做：回填机器形状标题（检查 %d 条，其中机器形状 %d 条）\n", total, machine)
+					}
 				case captureOnly:
 					fmt.Fprintln(out, "（dry）会做：只做登记源的增量索引（不碰卡片/笔记/文档派生层）")
 				default:
@@ -408,21 +413,27 @@ func maintainCmd() *cobra.Command {
 	return c
 }
 
-// countRetitleCandidates --dry 预演：数一下存量里有多少条标题会被 ProbeSkipReason 判为机器形状。
-func countRetitleCandidates(db *store.DB) int {
+// countRetitleCandidates --dry 预演：数全部非空标题与其中被 ProbeSkipReason 判为机器形状的条数。
+func countRetitleCandidates(db *store.DB) (machine, total int, err error) {
 	rows, err := db.R().Query(`SELECT COALESCE(title,'') FROM sessions WHERE deleted_at IS NULL AND COALESCE(title,'') <> ''`)
 	if err != nil {
-		return 0
+		return 0, 0, err
 	}
 	defer rows.Close()
-	n := 0
 	for rows.Next() {
 		var t string
-		if rows.Scan(&t) == nil && store.ProbeSkipReason(t) != "" {
-			n++
+		if err = rows.Scan(&t); err != nil {
+			return 0, 0, err
+		}
+		total++
+		if store.ProbeSkipReason(t) != "" {
+			machine++
 		}
 	}
-	return n
+	if err = rows.Err(); err != nil {
+		return 0, 0, err
+	}
+	return machine, total, nil
 }
 
 // snapshotSessionIDs 记下索引前的会话 id 集合，用于算“本次新增会话”的采集滞后。
@@ -524,10 +535,12 @@ func runRetitleTitles(db *store.DB, out io.Writer) error {
 		return err
 	}
 	changed := 0
+	machine := 0
 	for _, c := range list {
 		if store.ProbeSkipReason(c.title) == "" {
 			continue
 		}
+		machine++
 		var texts []string
 		evRows, err := db.R().Query(`SELECT text FROM events WHERE session_id = ? AND role = 'user' AND kind = 'turn' ORDER BY turn_idx, id`, c.id)
 		if err != nil {
@@ -560,7 +573,7 @@ func runRetitleTitles(db *store.DB, out io.Writer) error {
 			fmt.Fprintf(out, "标题伪文档已重建：%d 条\n", n)
 		}
 	}
-	fmt.Fprintf(out, "标题回填：检查 %d 条，改掉 %d 条\n", len(list), changed)
+	fmt.Fprintf(out, "标题回填：检查 %d 条（其中机器形状 %d 条），改掉 %d 条\n", len(list), machine, changed)
 	return nil
 }
 
