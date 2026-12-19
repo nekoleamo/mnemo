@@ -148,6 +148,8 @@ func TestCleanStatusText(t *testing.T) {
 		{"\x1bPpayload\x1b\\ok", "ok"},
 		{"a\u202eb\u200bc\u2066d", "abcd"},
 		{"👨‍👩‍👧", "👨‍👩‍👧"},
+		{"\u200d", ""},
+		{" \u200d \u200d ", ""},
 		{" \n\t ", ""},
 		{"正常中文 ok", "正常中文 ok"},
 	}

@@ -357,5 +357,9 @@ func cleanStatusText(s string) string {
 			b.WriteRune(r)
 		}
 	}
-	return strings.Join(strings.Fields(b.String()), " ")
+	out := strings.Join(strings.Fields(b.String()), " ")
+	if strings.TrimSpace(strings.ReplaceAll(out, "\u200d", "")) == "" {
+		return "" // 孤立 ZWJ 不构成可见内容，不能让判空失效
+	}
+	return out
 }
