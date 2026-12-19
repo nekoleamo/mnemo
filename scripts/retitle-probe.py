@@ -7,6 +7,8 @@
 
 用法：
   python3 scripts/retitle-probe.py --db /tmp/mnemo-snap.db [--bin ./bin/mnemo] [--sample 20]
+
+`--bin` 仅限可信二进制（会被直接执行）。
 """
 import argparse
 import json
@@ -15,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 
 def main():
@@ -25,7 +28,10 @@ def main():
     ap.add_argument("--json", action="store_true", help="输出 JSON（供存档/对比）")
     args = ap.parse_args()
 
-    db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    abs_db = os.path.abspath(args.db)
+    uri = "file:" + urllib.parse.quote(abs_db) + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True)
+    db.execute("PRAGMA query_only=ON")
     db.text_factory = lambda b: b.decode("utf-8", "ignore")
     rows = db.execute(
         "SELECT id, title FROM sessions WHERE deleted_at IS NULL AND title IS NOT NULL AND title <> '' ORDER BY id"
@@ -35,17 +41,28 @@ def main():
         print("库里没有标题", file=sys.stderr)
         return 1
 
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-        json.dump([{"q": t} for _, t in rows], f, ensure_ascii=False)
-        tmp = f.name
+    tmp = None
     try:
-        env = dict(os.environ, MNEMO_FEEDBACK="0", MNEMO_MAINT="0", MNEMO_AUTODETECT="0")
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
+            tmp = f.name
+            json.dump([{"q": t} for _, t in rows], f, ensure_ascii=False)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", tempfile.gettempdir()),
+            "MNEMO_FEEDBACK": "0",
+            "MNEMO_MAINT": "0",
+            "MNEMO_AUTODETECT": "0",
+        }
         p = subprocess.run(
             [args.bin, "inject", "--filter-file", tmp, "--db", os.path.join(os.path.dirname(tmp), "none.db")],
             capture_output=True, text=True, env=env,
         )
     finally:
-        os.unlink(tmp)
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
     if p.returncode != 0:
         print(p.stderr or p.stdout, file=sys.stderr)
         return p.returncode

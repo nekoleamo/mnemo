@@ -110,7 +110,10 @@ func CaptureDue(db *store.DB, now time.Time) (bool, string) {
 		return false, "自动保鲜已关闭（MNEMO_MAINT=0 或 meta.maint_enabled=0）"
 	}
 	var srcs int
-	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sources WHERE enabled = 1`).Scan(&srcs); err != nil || srcs == 0 {
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sources WHERE enabled = 1`).Scan(&srcs); err != nil {
+		return false, fmt.Sprintf("采集源查询失败：%v", err)
+	}
+	if srcs == 0 {
 		return false, "库里还没有采集源"
 	}
 	last := CaptureLastRun(db)
@@ -118,6 +121,10 @@ func CaptureDue(db *store.DB, now time.Time) (bool, string) {
 		return true, "从没仅采集过"
 	}
 	elapsed := now.Sub(time.UnixMilli(last))
+	if elapsed < 0 {
+		// 时钟回拨 / last 时间戳在未来：不能因为负时长永久停住仅采集快道。
+		return true, fmt.Sprintf("上次仅采集时间在未来（%s，时钟回拨）→ 视为到期", elapsed.Round(time.Second))
+	}
 	if elapsed < cfg.CaptureInterval {
 		return false, fmt.Sprintf("距上次仅采集 %s（间隔 %s）", elapsed.Round(time.Second), cfg.CaptureInterval)
 	}

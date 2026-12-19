@@ -85,14 +85,21 @@ func keyShapeSkip(s string) string {
 	if !hasCJK(t) && hasAnyPrefix(t, []string{"Error:", "error:", "panic:", "Traceback", "exit code", "warning:"}) {
 		return "tool_output"
 	}
-	// ② 代码围栏/行内代码/花括号载荷/markdown 标题段：结构上是粘贴或文档残段，不是人的话
-	if strings.Contains(t, "```") || strings.Contains(t, "`") || strings.Contains(t, "{") ||
-		strings.Contains(t, " ## ") {
+	// ② 代码围栏/代码为主的花括号载荷/markdown 标题段：结构上是粘贴或文档残段，不是人的话。
+	// 含行内代码或括号的中文提问（“用 `mnemo inject` 怎么用”）要保留：只在 CJK 占比很低时判代码。
+	if strings.HasPrefix(t, "```") || strings.Contains(t, " ## ") {
 		return "code_dump"
 	}
-	// ③ 家目录/绝对路径（任意位置）：'/Users/…/.zprofi'、'读 ~/Documents/Plan/…'
-	if hasAnyPrefix(t, []string{"/Users/", "/home/", "/tmp/", "/opt/", "./", "../"}) ||
-		strings.Contains(t, "~/Documents/") || strings.Contains(t, "~/.pi/") || strings.Contains(t, "/Users/") {
+	if (strings.Contains(t, "`") || strings.ContainsAny(t, "{}")) && cjkRatio(t) < 0.15 {
+		return "code_dump"
+	}
+	// ③ 路径：开头就是路径（'/Users/…/.zprofi'）或文中路径但几乎没有 CJK（'读 ~/Documents/Plan/…'）。
+	// “把 ~/.pi/wf 的 TODO 迁走”这种含路径的正常中文提问要保留。
+	if hasAnyPrefix(t, []string{"/Users/", "/home/", "/tmp/", "/opt/", "./", "../"}) {
+		return "path"
+	}
+	homePath := strings.Contains(t, "~/Documents/") || strings.Contains(t, "~/.pi/") || strings.Contains(t, "/Users/")
+	if homePath && cjkRatio(t) < 0.2 {
 		return "path"
 	}
 	// ④ 上一轮操作自述：'用 write 工具把 …'、'用 subagent 工具…'

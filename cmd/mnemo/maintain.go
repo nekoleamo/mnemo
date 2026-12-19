@@ -45,6 +45,9 @@ func maintainCmd() *cobra.Command {
 为什么不做成定时任务：本项目默认零常驻、idle CPU 0%。保鲜靠"用户在用 agent 时顺带做"，
 用不着也不该让用户自己写 cron / launchd / Task Scheduler。`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if retitleTitles && captureOnly {
+				return fmt.Errorf("--retitle-titles 与 --capture-only 不能同时使用（一个是存量标题回填，一个是注册源增量采集）")
+			}
 			db, err := store.Open(dbPath)
 			if err != nil {
 				return err
@@ -91,12 +94,17 @@ func maintainCmd() *cobra.Command {
 				defer release()
 			}
 			if dry {
-				if captureOnly {
+				switch {
+				case retitleTitles:
+					fmt.Fprintf(out, "（dry）会做：回填机器形状标题（检查 %d 条）\n", countRetitleCandidates(db))
+				case captureOnly:
 					fmt.Fprintln(out, "（dry）会做：只做登记源的增量索引（不碰卡片/笔记/文档派生层）")
-				} else {
+				default:
 					fmt.Fprintln(out, "（dry）会做：增量索引各源 → 刷新模板问 → 给过期页打标记")
 				}
-				fmt.Fprintf(out, "采集滞后：%d 分钟\n", maint.CaptureLagMinutes(db))
+				if !retitleTitles {
+					fmt.Fprintf(out, "采集滞后：%d 分钟\n", maint.CaptureLagMinutes(db))
+				}
 				return nil
 			}
 			if retitleTitles {
@@ -396,8 +404,25 @@ func maintainCmd() *cobra.Command {
 	f.BoolVar(&full, "full", false, "连派生页一起重建（较重，默认不做）")
 	f.BoolVar(&force, "force", false, "无视间隔，立刻跑")
 	f.BoolVar(&captureOnly, "capture-only", false, "只做登记源的增量索引（不碰卡片/笔记/文档派生层；inject/mcp 快道用，默认间隔 5 分钟）")
-	f.BoolVar(&retitleTitles, "retitle-titles", false, "一次性回填存量垃圾标题：把 ProbeSkipReason 判为机器形状的标题换成首个自然语言 user turn（不改派生层，下一次维护会重建）")
+	f.BoolVar(&retitleTitles, "retitle-titles", false, "一次性回填存量垃圾标题：把 ProbeSkipReason 判为机器形状的标题换成首个自然语言 user turn（改到 >0 条时立即重建标题伪文档）")
 	return c
+}
+
+// countRetitleCandidates --dry 预演：数一下存量里有多少条标题会被 ProbeSkipReason 判为机器形状。
+func countRetitleCandidates(db *store.DB) int {
+	rows, err := db.R().Query(`SELECT COALESCE(title,'') FROM sessions WHERE deleted_at IS NULL AND COALESCE(title,'') <> ''`)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var t string
+		if rows.Scan(&t) == nil && store.ProbeSkipReason(t) != "" {
+			n++
+		}
+	}
+	return n
 }
 
 // snapshotSessionIDs 记下索引前的会话 id 集合，用于算“本次新增会话”的采集滞后。
@@ -699,7 +724,7 @@ func spawnMaintCmd(dbPath string, extra ...string) bool {
 	args := append([]string{"maintain"}, extra...)
 	args = append(args, "--db", dbPath, "--force")
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), "MNEMO_MAINT_CHILD=1")
+	cmd.Env = maintChildEnv()
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
@@ -715,6 +740,20 @@ func spawnMaintCmd(dbPath string, extra ...string) bool {
 		release()
 	}()
 	return true
+}
+
+// maintChildEnv 子进程环境：保留用户环境（PATH/HOME/凭据/区域设置都是 llm_cmd 与本地服务所需，
+// 删掉会让自动轮静默降级），只把 MNEMO_MAINT_CHILD 覆盖成唯一一份 1，避免重复键。
+func maintChildEnv() []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "MNEMO_MAINT_CHILD=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "MNEMO_MAINT_CHILD=1")
 }
 
 // metaPagesAt 派生页上次重建时间（毫秒）。
