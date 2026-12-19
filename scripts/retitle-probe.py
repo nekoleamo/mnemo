@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """只读探测：统计库内有多少会话标题被 ProbeSkipReason 判为机器形状。
 
-判据只认 Go 那一份：把标题导出成 sqlite3 风格的 JSON，交给
-`mnemo inject --filter-file`（复量入口，不读库、不记账）逐行判原因码。
+判据只认 Go 的 ProbeSkipReason 那份：把标题导出成 sqlite3 风格的 JSON，交给
+`mnemo inject --filter-file`（复量入口，不读库、不记账）逐行判原因码；
+统计口径与回填对齐：task_template 里只保留 Task:/task: 强模板，
+「你是/请在/请把/请按/## 」属人类标题不计入 machine_titles（同 store.TitleShapeSkip）。
 不写库、不建库，可直接跑在 `mnemo db backup` 的冻结快照上。
 
 用法：
@@ -41,25 +43,22 @@ def main():
         print("库里没有标题", file=sys.stderr)
         return 1
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="retitle-probe-") as tmpdir:
-            tmp = os.path.join(tmpdir, "titles.json")
-            with open(tmp, "w", encoding="utf-8") as f:
-                os.chmod(tmp, 0o600)
-                json.dump([{"q": t} for _, t in rows], f, ensure_ascii=False)
-            env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": os.environ.get("HOME", tempfile.gettempdir()),
-                "MNEMO_FEEDBACK": "0",
-                "MNEMO_MAINT": "0",
-                "MNEMO_AUTODETECT": "0",
-            }
-            p = subprocess.run(
-                [args.bin, "inject", "--filter-file", tmp, "--db", os.path.join(tmpdir, "none.db")],
-                capture_output=True, text=True, env=env,
-            )
-    finally:
-        tmp = None
+    with tempfile.TemporaryDirectory(prefix="retitle-probe-") as tmpdir:
+        tmp = os.path.join(tmpdir, "titles.json")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump([{"q": t} for _, t in rows], f, ensure_ascii=False)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", tempfile.gettempdir()),
+            "MNEMO_FEEDBACK": "0",
+            "MNEMO_MAINT": "0",
+            "MNEMO_AUTODETECT": "0",
+        }
+        p = subprocess.run(
+            [args.bin, "inject", "--filter-file", tmp, "--db", os.path.join(tmpdir, "none.db")],
+            capture_output=True, text=True, env=env,
+        )
     if p.returncode != 0:
         print(p.stderr or p.stdout, file=sys.stderr)
         return p.returncode
@@ -75,6 +74,9 @@ def main():
         reason = parts[1]
         if reason and 0 <= idx < len(rows):
             sid, title = rows[idx]
+            # 与回填口径对齐：是/请在/请把/请按/## 不是机器模板，Task:/task: 才是。
+            if reason == "task_template" and not title.startswith(("Task:", "task:")):
+                continue
             hits.append({"id": sid, "title": title, "reason": reason})
 
     by = {}

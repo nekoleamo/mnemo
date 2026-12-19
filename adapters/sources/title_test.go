@@ -17,6 +17,8 @@ func TestTitlePickerSkipsMachineShapes(t *testing.T) {
 		{"template", []string{"Task: 审查范围是 HEAD~1..HEAD", "帮我核对一下 v0.5.15 的发布说明"}, "帮我核对一下 v0.5.15 的发布说明"},
 		{"all machine fallback", []string{"}", "Task: 审查范围是 HEAD"}, "}"},
 		{"first natural wins", []string{"你好，先看一下回归", "git diff a..b"}, "你好，先看一下回归"},
+		{"human request prefix", []string{"你是什么模型？", "好的"}, "你是什么模型？"},
+		{"human please prefix", []string{"请把 X 迁到 Y", "继续"}, "请把 X 迁到 Y"},
 	}
 	for _, c := range cases {
 		var p titlePicker

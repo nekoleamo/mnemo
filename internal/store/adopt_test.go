@@ -71,6 +71,38 @@ func TestInjectKeysShapeFilter(t *testing.T) {
 	}
 }
 
+// TestTitleShapeSkip 标题侧强机器形状判据：模板前缀里只拒 Task:/task:，
+// 「你是/请在/请把/请按/## 」是正常人类标题要放行；punct/git diff/JSON/代码仍拒。
+func TestTitleShapeSkip(t *testing.T) {
+	keep := []string{
+		"你是什么模型？",
+		"请把 X 迁到 Y",
+		"请在 lib 里加缓存",
+		"请按这个方案改",
+		"## 章节标题",
+		"怎么把 mnemo 装到远程 Linux 机器？",
+	}
+	for _, s := range keep {
+		if got := TitleShapeSkip(s); got != "" {
+			t.Errorf("不该判机器形状: %q → %s", s, got)
+		}
+	}
+	drop := map[string]string{
+		"Task: 审查范围是 HEAD~1..HEAD": SkipTaskTemplate,
+		"task: 补一轮测试":              SkipTaskTemplate,
+		"}":                        SkipPunctOnly,
+		"git diff a7d6c3b..3ea3da1 -- cmd/mnemo/exclude.go": SkipCommandLine,
+		"cmd/mnemo/ui_view.go: pageRevsVM:1109,":            SkipPathRef,
+		`{"a":1}`:                                           SkipPayload,
+		"```bash\ngo build ./...\n```":                      SkipCodeDump,
+	}
+	for s, want := range drop {
+		if got := TitleShapeSkip(s); got != want {
+			t.Errorf("机器形状原因不对: %q → got %q want %q", s, got, want)
+		}
+	}
+}
+
 // TestAdoptStats 采纳判定的四种形态：复述=采纳 · 没复述=不采纳 · 没会话归属=跳过 · 无后续事件=NoLater。
 func TestAdoptStats(t *testing.T) {
 	db := openTest(t)

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nekoleamo/mnemo/internal/store"
 )
@@ -296,7 +297,7 @@ func Status(db *store.DB, now time.Time) string {
 		return base + fmt.Sprintf(" · 仅采集：从没跑过（间隔 %s）", cfg.CaptureInterval)
 	}
 	capAge := now.Sub(time.UnixMilli(capLast)).Round(time.Second)
-	n := []rune(CaptureNote(db))
+	n := []rune(cleanStatusText(CaptureNote(db)))
 	if len(n) > 80 {
 		n = append(n[:80], '…')
 	}
@@ -304,4 +305,21 @@ func Status(db *store.DB, now time.Time) string {
 		return base + fmt.Sprintf(" · 仅采集：上次 %s 前（间隔 %s，结果 %s）", capAge, cfg.CaptureInterval, string(n))
 	}
 	return base + fmt.Sprintf(" · 仅采集：上次 %s 前（间隔 %s）", capAge, cfg.CaptureInterval)
+}
+
+// cleanStatusText 把 meta 里来的自由文本清成终端安全的一行：
+// 控制字符（含 ANSI ESC）丢弃，换行/回退压成空格，避免日志/UI 被注控制字符。
+func cleanStatusText(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			b.WriteRune(' ')
+		case unicode.IsControl(r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
 }
