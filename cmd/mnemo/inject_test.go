@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nekoleamo/mnemo/internal/maint"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -220,6 +223,159 @@ func TestProbeFilterDrainAccounting(t *testing.T) {
 	}
 	if nInject != 1 {
 		t.Fatalf("inject_log 只该有真注入 1 行，得到 %d", nInject)
+	}
+}
+
+// TestMaybeSpawnMaintainTwoTiers 顺带触发两档：全量按 30m、仅采集按 5m（MNEMO_CAPTURE_INTERVAL 可调），
+// 间隔内不 spawn，MNEMO_MAINT=0 同时关两档。
+func TestMaybeSpawnMaintainTwoTiers(t *testing.T) {
+	t.Setenv("MNEMO_MAINT", "")
+	dbPath := filepath.Join(t.TempDir(), "t.db")
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','/tmp')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, turn_count)
+		VALUES ('s1','pi','pi','/tmp/p',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	var full, cap int
+	spawnMaintFn = func(string) bool { full++; return true }
+	spawnCaptureFn = func(string) bool { cap++; return true }
+	t.Cleanup(func() { spawnMaintFn = spawnMaintain; spawnCaptureFn = spawnCaptureOnly })
+	now := time.Now()
+	set := func(k string, at time.Time) { _ = db.MetaSet(k, strconv.FormatInt(at.UnixMilli(), 10)) }
+	reset := func() { _ = db.MetaSet("maint_probe_at", "0") }
+
+	// ① 全量从未跑过 → 只 spawn 全量，不 spawn 仅采集
+	reset()
+	maybeSpawnMaintain(db, dbPath)
+	if full != 1 || cap != 0 {
+		t.Fatalf("全量到期应先 spawn 全量：full=%d cap=%d", full, cap)
+	}
+
+	// ② 全量刚跑过 + 仅采集在 5 分钟间隔内 → 两档都不 spawn
+	full, cap = 0, 0
+	set("maint_last_at", now)
+	set("capture_last_at", now.Add(-time.Minute))
+	reset()
+	maybeSpawnMaintain(db, dbPath)
+	if full != 0 || cap != 0 {
+		t.Fatalf("间隔内不该 spawn：full=%d cap=%d", full, cap)
+	}
+
+	// ③ 全量未到期 + 仅采集超过 5 分钟 → 只 spawn 仅采集
+	set("capture_last_at", now.Add(-6*time.Minute))
+	reset()
+	maybeSpawnMaintain(db, dbPath)
+	if full != 0 || cap != 1 {
+		t.Fatalf("应只 spawn 仅采集：full=%d cap=%d", full, cap)
+	}
+
+	// ④ MNEMO_CAPTURE_INTERVAL 可调：2 分钟前采过，默认 5m 不到期，设 1m 则到期
+	full, cap = 0, 0
+	set("capture_last_at", now.Add(-2*time.Minute))
+	reset()
+	maybeSpawnMaintain(db, dbPath)
+	if cap != 0 {
+		t.Fatalf("5 分钟间隔内不该 spawn：cap=%d", cap)
+	}
+	t.Setenv("MNEMO_CAPTURE_INTERVAL", "1m")
+	reset()
+	maybeSpawnMaintain(db, dbPath)
+	if cap != 1 {
+		t.Fatalf("MNEMO_CAPTURE_INTERVAL=1m 后应 spawn：cap=%d", cap)
+	}
+
+	// ⑤ MNEMO_MAINT=0 同时关掉两档（即使两档都严重过期）
+	full, cap = 0, 0
+	set("maint_last_at", now.Add(-48*time.Hour))
+	set("capture_last_at", now.Add(-48*time.Hour))
+	t.Setenv("MNEMO_MAINT", "0")
+	reset()
+	maybeSpawnMaintain(db, dbPath)
+	if full != 0 || cap != 0 {
+		t.Fatalf("MNEMO_MAINT=0 必须关掉两档：full=%d cap=%d", full, cap)
+	}
+	if due, _ := maint.CaptureDue(db, now); due {
+		t.Fatal("MNEMO_MAINT=0 时 CaptureDue 不应到期")
+	}
+}
+
+// TestCaptureOnlyNoDerivedWrites 仅采集只走 sessions/events/游标，不写派生层任何表；
+// 同时钉住 maintain --dry 能看到固定格式的「采集滞后」行。
+func TestCaptureOnlyNoDerivedWrites(t *testing.T) {
+	dbPath, root := fixtureDB(t)
+	proj := filepath.Join(root, "--tmp-proj--")
+	p2 := filepath.Join(proj, "2026-09-02T00-00-00-000Z_01cli1111-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl")
+	s2 := strings.ReplaceAll(cliFixture, "01cli0000-aaaa-bbbb-cccc-dddddddddddd", "01cli1111-bbbb-cccc-dddd-eeeeeeeeeeee")
+	if err := os.WriteFile(p2, []byte(s2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	count := func(q string) int {
+		var n int
+		if err := db.R().QueryRow(q).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", q, err)
+		}
+		return n
+	}
+	beforeSessions := count(`SELECT COUNT(*) FROM sessions`)
+	beforeEvents := count(`SELECT COUNT(*) FROM events`)
+	derived := []string{"session_titles", "cards", "pages", "session_queries", "docs", "doc_chunks", "note_links", "entity_mentions"}
+	before := map[string]int{}
+	for _, tb := range derived {
+		before[tb] = count("SELECT COUNT(*) FROM " + tb)
+	}
+	var beforeCursor string
+	_ = db.R().QueryRow(`SELECT COALESCE(cursor_json,'') FROM sources WHERE id='pi'`).Scan(&beforeCursor)
+
+	out, err := runCLI(t, "maintain", "--db", dbPath, "--capture-only", "--force")
+	if err != nil {
+		t.Fatalf("maintain --capture-only: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "仅采集完成") || !strings.Contains(out, "采集滞后：") {
+		t.Fatalf("输出缺仅采集完成/采集滞后：\n%s", out)
+	}
+	if got := count(`SELECT COUNT(*) FROM sessions`); got != beforeSessions+1 {
+		t.Fatalf("sessions 应 +1：%d → %d", beforeSessions, got)
+	}
+	if got := count(`SELECT COUNT(*) FROM events`); got <= beforeEvents {
+		t.Fatalf("events 应增加：%d → %d", beforeEvents, got)
+	}
+	var afterCursor string
+	_ = db.R().QueryRow(`SELECT COALESCE(cursor_json,'') FROM sources WHERE id='pi'`).Scan(&afterCursor)
+	if afterCursor == beforeCursor || !strings.Contains(afterCursor, "01cli1111") {
+		t.Fatalf("游标应前进并含新文件：\n%s", afterCursor)
+	}
+	for _, tb := range derived {
+		if got := count("SELECT COUNT(*) FROM " + tb); got != before[tb] {
+			t.Fatalf("capture-only 不该写派生表 %s：%d → %d", tb, before[tb], got)
+		}
+	}
+	// 全量维护时间戳也不能被仅采集刷新（否则 30 分钟全量间隔永远不会到）
+	if maint.LastRun(db) != 0 {
+		t.Fatalf("capture-only 不该改 maint_last_at：%d", maint.LastRun(db))
+	}
+	if maint.CaptureLastRun(db) == 0 {
+		t.Fatal("capture_last_at 应被写")
+	}
+
+	// maintain --dry 里固定格式的采集滞后行（>=0 分钟）
+	dry, err := runCLI(t, "maintain", "--db", dbPath, "--dry")
+	if err != nil {
+		t.Fatalf("maintain --dry: %v\n%s", err, dry)
+	}
+	if !strings.Contains(dry, "采集滞后：") || !strings.Contains(dry, " 分钟") {
+		t.Fatalf("--dry 输出缺采集滞后行：\n%s", dry)
 	}
 }
 

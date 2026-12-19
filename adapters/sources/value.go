@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nekoleamo/mnemo/internal/store"
 )
 
 // valueOf 按 a.b.c 取 JSON 对象里的值（不支持数组下标：数组一律由 textOf 整段处理）。
@@ -231,4 +233,39 @@ func titleOf(s string) string {
 		return string(r[:120]) + "…"
 	}
 	return s
+}
+
+// titlePicker 采会话标题：首条 user turn 若是 ProbeSkipReason 判的机器形状
+// （'}'、'git diff …'、'Task: …'），向后找首个自然语言 turn；全无则回退旧行为（第一条）。
+type titlePicker struct {
+	first, natural string
+}
+
+func (p *titlePicker) Add(s string) {
+	t := titleOf(s)
+	if t == "" {
+		return
+	}
+	if p.first == "" {
+		p.first = t
+	}
+	if p.natural == "" && store.ProbeSkipReason(s) == "" {
+		p.natural = t
+	}
+}
+
+func (p *titlePicker) Title() string {
+	if p.natural != "" {
+		return p.natural
+	}
+	return p.first
+}
+
+// TitleFrom 从一组 user turn 文本里挑标题（供存量标题回填与单测复用同一取法）。
+func TitleFrom(texts []string) string {
+	var p titlePicker
+	for _, s := range texts {
+		p.Add(s)
+	}
+	return p.Title()
 }

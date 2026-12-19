@@ -36,7 +36,7 @@ func InjectKeys(rendered string, max int) []string {
 			return
 		}
 		s = strings.TrimSpace(strings.Trim(s, " \t-·，。、；：（）()[]【】<>《》\"'`"))
-		if utf8.RuneCountInString(s) < 4 || idLike(s) {
+		if utf8.RuneCountInString(s) < 4 || idLike(s) || keyShapeSkip(s) != "" {
 			return
 		}
 		n := Normalize(s)
@@ -63,6 +63,43 @@ func InjectKeys(rendered string, max int) []string {
 		add(clipRunes(body, 40))
 	}
 	return out
+}
+
+// keyShapeSkip 判别片段里“结构上不可能被后续回答复述”的机器形状。
+//
+// 2026-12-17 的 20 条未采纳 audit 里 9/20 的片段本身就是路径、工具输出行、
+// 代码引用或“用 X 工具把…”这类上一轮操作的自述：它们做关键词时是纯噪声。
+// ProbeSkipReason 管探针输入那一套形状；这里补上片段侧的真样例，仍保持零模型。
+func keyShapeSkip(s string) string {
+	if r := ProbeSkipReason(s); r != "" {
+		return r
+	}
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return "empty"
+	}
+	// ① 工具输出行：'Error: Failed to load ex'、'✓ 全部依赖就绪' 等
+	if hasAnyPrefix(t, []string{"✓", "✗", "✔", "✖"}) {
+		return "tool_output"
+	}
+	if !hasCJK(t) && hasAnyPrefix(t, []string{"Error:", "error:", "panic:", "Traceback", "exit code", "warning:"}) {
+		return "tool_output"
+	}
+	// ② 代码围栏/行内代码/花括号载荷/markdown 标题段：结构上是粘贴或文档残段，不是人的话
+	if strings.Contains(t, "```") || strings.Contains(t, "`") || strings.Contains(t, "{") ||
+		strings.Contains(t, " ## ") {
+		return "code_dump"
+	}
+	// ③ 家目录/绝对路径（任意位置）：'/Users/…/.zprofi'、'读 ~/Documents/Plan/…'
+	if hasAnyPrefix(t, []string{"/Users/", "/home/", "/tmp/", "/opt/", "./", "../"}) ||
+		strings.Contains(t, "~/Documents/") || strings.Contains(t, "~/.pi/") || strings.Contains(t, "/Users/") {
+		return "path"
+	}
+	// ④ 上一轮操作自述：'用 write 工具把 …'、'用 subagent 工具…'
+	if strings.HasPrefix(t, "用 ") && strings.Contains(t, "工具") {
+		return "tool_instruction"
+	}
+	return ""
 }
 
 // idLike 看起来是 id / 数字 / 纯 ASCII 短串（这些做匹配会误命中，且没有判别力）。

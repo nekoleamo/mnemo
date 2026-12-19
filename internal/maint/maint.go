@@ -29,10 +29,13 @@ import (
 
 // meta 键。
 const (
-	metaLastAt   = "maint_last_at"     // 上次维护完成时间（毫秒）
-	metaLastNote = "maint_last_result" // 上次维护的一句话结果（给人看）
-	metaInterval = "maint_interval_ms" // 间隔（毫秒），默认 30 分钟
-	metaEnabled  = "maint_enabled"     // 1 = 允许自动保鲜（默认 1）
+	metaLastAt        = "maint_last_at"         // 上次维护完成时间（毫秒）
+	metaLastNote      = "maint_last_result"     // 上次维护的一句话结果（给人看）
+	metaInterval      = "maint_interval_ms"     // 间隔（毫秒），默认 30 分钟
+	metaEnabled       = "maint_enabled"         // 1 = 允许自动保鲜（默认 1）
+	metaCaptureLastAt = "capture_last_at"       // 上次仅采集完成时间（毫秒），独立于全量维护
+	metaCaptureNote   = "capture_last_result"   // 上次仅采集的一句话结果
+	metaCaptureLagMin = "maint_capture_lag_min" // 最近一次“采集滞后”分钟数（供 --dry 回显）
 )
 
 // DefaultInterval 默认维护间隔：30 分钟。
@@ -42,6 +45,12 @@ const (
 // 更长会让"今天刚聊的事"在当轮就想不起来。
 const DefaultInterval = 30 * time.Minute
 
+// DefaultCaptureInterval 默认仅采集快道间隔（5 分钟）。
+//
+// 2026-12-17 的硬证据：未索引的根源是“会话结束后到下一次 maintain”的丢失窗口
+// （wf 会话目录按轮清、pi  prune 按 90 天删）—— 只采集把它从 30 分钟缩到 5 分钟。
+const DefaultCaptureInterval = 5 * time.Minute
+
 // LockStale 已废弃：锁改成内核锁后，持有者进程死掉即自动释放，不需要超时抢占。
 //
 // 保留常量是为了兼容老的诊断输出与测试引用；新代码不要依赖它。
@@ -49,15 +58,17 @@ const LockStale = 10 * time.Minute
 
 // Config 维护配置（meta 优先，环境变量可覆盖）。
 type Config struct {
-	Enabled  bool
-	Interval time.Duration
+	Enabled         bool
+	Interval        time.Duration
+	CaptureInterval time.Duration
 }
 
 // LoadConfig 读 meta + 环境变量。
 //
-// 环境变量：`MNEMO_MAINT=0` 关掉（本机/CI 用），`MNEMO_MAINT_INTERVAL=10m` 改间隔。
+// 环境变量：`MNEMO_MAINT=0` 关掉（本机/CI 用），`MNEMO_MAINT_INTERVAL=10m` 改间隔，
+// `MNEMO_CAPTURE_INTERVAL=5m` 改仅采集快道间隔。
 func LoadConfig(db *store.DB) Config {
-	c := Config{Enabled: true, Interval: DefaultInterval}
+	c := Config{Enabled: true, Interval: DefaultInterval, CaptureInterval: DefaultCaptureInterval}
 	if v, err := db.MetaGet(metaEnabled); err == nil && v != "" {
 		c.Enabled = v != "0"
 	}
@@ -74,7 +85,72 @@ func LoadConfig(db *store.DB) Config {
 			c.Interval = d
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("MNEMO_CAPTURE_INTERVAL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.CaptureInterval = d
+		}
+	}
 	return c
+}
+
+// CaptureLastRun 上次仅采集完成的时间（0 = 从没跑过）。
+func CaptureLastRun(db *store.DB) int64 {
+	v, err := db.MetaGet(metaCaptureLastAt)
+	if err != nil || v == "" {
+		return 0
+	}
+	ms, _ := strconv.ParseInt(v, 10, 64)
+	return ms
+}
+
+// CaptureDue 仅采集快道该不该跑：与全量维护独立计时，只受总闸 MNEMO_MAINT=0 控制。
+func CaptureDue(db *store.DB, now time.Time) (bool, string) {
+	cfg := LoadConfig(db)
+	if !cfg.Enabled {
+		return false, "自动保鲜已关闭（MNEMO_MAINT=0 或 meta.maint_enabled=0）"
+	}
+	var srcs int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sources WHERE enabled = 1`).Scan(&srcs); err != nil || srcs == 0 {
+		return false, "库里还没有采集源"
+	}
+	last := CaptureLastRun(db)
+	if last == 0 {
+		return true, "从没仅采集过"
+	}
+	elapsed := now.Sub(time.UnixMilli(last))
+	if elapsed < cfg.CaptureInterval {
+		return false, fmt.Sprintf("距上次仅采集 %s（间隔 %s）", elapsed.Round(time.Second), cfg.CaptureInterval)
+	}
+	return true, fmt.Sprintf("距上次仅采集 %s ≥ 间隔 %s", elapsed.Round(time.Second), cfg.CaptureInterval)
+}
+
+// MarkCaptureDone 记录仅采集完成（不碰全量维护的 maint_last_at，否则全量间隔永远被刷新）。
+func MarkCaptureDone(db *store.DB, at time.Time, note string) error {
+	if err := db.MetaSet(metaCaptureLastAt, strconv.FormatInt(at.UnixMilli(), 10)); err != nil {
+		return err
+	}
+	return db.MetaSet(metaCaptureNote, note)
+}
+
+// CaptureLagMinutes 最近一次记录到的“采集滞后”分钟数（--dry 回显）。
+func CaptureLagMinutes(db *store.DB) int {
+	v, err := db.MetaGet(metaCaptureLagMin)
+	if err != nil || v == "" {
+		return 0
+	}
+	n, _ := strconv.Atoi(v)
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+// RecordCaptureLag 写入本次采集滞后分钟数（>=0），供日志与 --dry 查看。
+func RecordCaptureLag(db *store.DB, min int) error {
+	if min < 0 {
+		min = 0
+	}
+	return db.MetaSet(metaCaptureLagMin, strconv.Itoa(min))
 }
 
 // LastRun 上次维护完成的时间（0 = 从没跑过）。

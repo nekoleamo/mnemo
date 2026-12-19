@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/nekoleamo/mnemo/adapters/sources"
 	"github.com/nekoleamo/mnemo/internal/digest"
 	"github.com/nekoleamo/mnemo/internal/docs"
 	"github.com/nekoleamo/mnemo/internal/extract"
@@ -31,7 +33,7 @@ import (
 // 这个命令本身是"手动跑一次"和"被触发时的实际执行体"。
 func maintainCmd() *cobra.Command {
 	var dbPath string
-	var dry, full, force bool
+	var dry, full, force, captureOnly, retitleTitles bool
 	c := &cobra.Command{
 		Use:   "maintain",
 		Short: "记忆保鲜：按需跑索引 + 派生层（inject/mcp 会自动触发）",
@@ -51,7 +53,20 @@ func maintainCmd() *cobra.Command {
 			out := cmd.OutOrStdout()
 
 			now := time.Now()
-			if !force {
+			if retitleTitles {
+				// 一次性回填：不看维护间隔，直接干活。
+			} else if captureOnly {
+				if !force {
+					due, why := maint.CaptureDue(db, now)
+					if !due && !dry {
+						fmt.Fprintf(out, "跳过仅采集：%s\n", why)
+						return nil
+					}
+					if !due {
+						fmt.Fprintf(out, "（dry）现在不该仅采集：%s\n", why)
+					}
+				}
+			} else if !force {
 				due, why := maint.Due(db, now)
 				if !due && !dry {
 					fmt.Fprintf(out, "跳过维护：%s\n", why)
@@ -76,10 +91,32 @@ func maintainCmd() *cobra.Command {
 				defer release()
 			}
 			if dry {
-				fmt.Fprintln(out, "（dry）会做：增量索引各源 → 刷新模板问 → 给过期页打标记")
+				if captureOnly {
+					fmt.Fprintln(out, "（dry）会做：只做登记源的增量索引（不碰卡片/笔记/文档派生层）")
+				} else {
+					fmt.Fprintln(out, "（dry）会做：增量索引各源 → 刷新模板问 → 给过期页打标记")
+				}
+				fmt.Fprintf(out, "采集滞后：%d 分钟\n", maint.CaptureLagMinutes(db))
 				return nil
 			}
-
+			if retitleTitles {
+				return runRetitleTitles(db, out)
+			}
+			if captureOnly {
+				doneAt, note, lag, err := runCaptureOnly(db, out)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "采集滞后：%d 分钟\n", lag)
+				if err := maint.RecordCaptureLag(db, lag); err != nil {
+					return err
+				}
+				if err := maint.MarkCaptureDone(db, doneAt, note); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "仅采集完成：%s\n", note)
+				return nil
+			}
 			t0 := time.Now()
 			var notes []string
 
@@ -106,6 +143,7 @@ func maintainCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			beforeIDs := snapshotSessionIDs(db)
 			for _, s := range srcs {
 				if s.Kind != "jsonl" {
 					continue
@@ -121,6 +159,9 @@ func maintainCmd() *cobra.Command {
 					notes = append(notes, fmt.Sprintf("%s +%d 事件", s.ID, st.Events))
 				}
 			}
+			lag := maxNewSessionLagMin(db, beforeIDs, time.Now())
+			fmt.Fprintf(out, "采集滞后：%d 分钟\n", lag)
+			_ = maint.RecordCaptureLag(db, lag)
 
 			// 2) 模板问：零模型、0.4 s。它是 base 档的"合成问"主力之一，过期会让表达类查询变差。
 			//    注意 buildTemplateQueries 的 Added 是"生成了多少条"（幂等写入，重复的不计数），
@@ -354,7 +395,157 @@ func maintainCmd() *cobra.Command {
 	f.BoolVar(&dry, "dry", false, "只看会不会跑，不执行")
 	f.BoolVar(&full, "full", false, "连派生页一起重建（较重，默认不做）")
 	f.BoolVar(&force, "force", false, "无视间隔，立刻跑")
+	f.BoolVar(&captureOnly, "capture-only", false, "只做登记源的增量索引（不碰卡片/笔记/文档派生层；inject/mcp 快道用，默认间隔 5 分钟）")
+	f.BoolVar(&retitleTitles, "retitle-titles", false, "一次性回填存量垃圾标题：把 ProbeSkipReason 判为机器形状的标题换成首个自然语言 user turn（不改派生层，下一次维护会重建）")
 	return c
+}
+
+// snapshotSessionIDs 记下索引前的会话 id 集合，用于算“本次新增会话”的采集滞后。
+func snapshotSessionIDs(db *store.DB) map[string]bool {
+	out := map[string]bool{}
+	rows, err := db.R().Query(`SELECT id FROM sessions`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// maxNewSessionLagMin 本次新增会话里 ended_at 距今的最大分钟数（>=0；没新增 = 0）。
+func maxNewSessionLagMin(db *store.DB, before map[string]bool, now time.Time) int {
+	rows, err := db.R().Query(`SELECT id, COALESCE(ended_at, started_at) FROM sessions WHERE deleted_at IS NULL`)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	max := 0
+	for rows.Next() {
+		var id string
+		var ts int64
+		if rows.Scan(&id, &ts) != nil || before[id] || ts <= 0 {
+			continue
+		}
+		min := int(now.Sub(time.UnixMilli(ts)).Minutes())
+		if min < 0 {
+			min = 0
+		}
+		if min > max {
+			max = min
+		}
+	}
+	return max
+}
+
+// runCaptureOnly 仅采集快道：只做登记源的增量索引，不碰反馈落库/模板问/卡片/笔记/文档等派生层。
+func runCaptureOnly(db *store.DB, out io.Writer) (time.Time, string, int, error) {
+	if _, err := ensureDetectedSources(db, out); err != nil {
+		return time.Time{}, "", 0, err
+	}
+	srcs, err := db.SourcesAll()
+	if err != nil {
+		return time.Time{}, "", 0, err
+	}
+	before := snapshotSessionIDs(db)
+	var notes []string
+	for _, s := range srcs {
+		if s.Kind != "jsonl" {
+			continue
+		}
+		st, err := runIndexSource(db, s.ID, s.Root)
+		if err != nil {
+			fmt.Fprintf(out, "  源 %s 索引失败：%v（继续）\n", s.ID, err)
+			continue
+		}
+		if st.Sessions > 0 || st.Events > 0 {
+			fmt.Fprintf(out, "  源 %s：文件 %d（跳过 %d）新增会话 %d 事件 %d\n",
+				s.ID, st.Files, st.Skipped, st.Sessions, st.Events)
+		}
+		if st.Events > 0 {
+			notes = append(notes, fmt.Sprintf("%s +%d 事件", s.ID, st.Events))
+		}
+	}
+	now := time.Now()
+	lag := maxNewSessionLagMin(db, before, now)
+	note := "无新增会话"
+	if len(notes) > 0 {
+		note = strings.Join(notes, " · ")
+	}
+	return now, note, lag, nil
+}
+
+// runRetitleTitles 一次性回填存量垃圾标题：把 ProbeSkipReason 判为机器形状的标题
+// 换成该会话首个自然语言 user turn（全无则不动），并重建标题伪文档。
+func runRetitleTitles(db *store.DB, out io.Writer) error {
+	type cand struct{ id, title string }
+	var list []cand
+	rows, err := db.R().Query(`SELECT id, COALESCE(title,'') FROM sessions WHERE deleted_at IS NULL AND COALESCE(title,'') <> ''`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var c cand
+		if rows.Scan(&c.id, &c.title) == nil {
+			list = append(list, c)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	changed := 0
+	for _, c := range list {
+		if store.ProbeSkipReason(c.title) == "" {
+			continue
+		}
+		var texts []string
+		evRows, err := db.R().Query(`SELECT text FROM events WHERE session_id = ? AND role = 'user' AND kind = 'turn' ORDER BY turn_idx, id`, c.id)
+		if err != nil {
+			continue
+		}
+		for evRows.Next() {
+			var t string
+			if evRows.Scan(&t) == nil {
+				texts = append(texts, t)
+				if store.ProbeSkipReason(t) == "" {
+					break
+				}
+			}
+		}
+		evRows.Close()
+		nt := sources.TitleFrom(texts)
+		if nt == "" || nt == c.title || store.ProbeSkipReason(nt) != "" {
+			continue
+		}
+		if _, err := db.W().Exec(`UPDATE sessions SET title = ? WHERE id = ?`, nt, c.id); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "重写标题 %s：%q → %q\n", c.id, clipText(c.title, 40), clipText(nt, 60))
+		changed++
+	}
+	if changed > 0 {
+		if n, err := db.RebuildSessionTitles(); err != nil {
+			return err
+		} else {
+			fmt.Fprintf(out, "标题伪文档已重建：%d 条\n", n)
+		}
+	}
+	fmt.Fprintf(out, "标题回填：检查 %d 条，改掉 %d 条\n", len(list), changed)
+	return nil
+}
+
+// clipText 按字符截断（日志里的长标题只留个开头）。
+func clipText(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
 
 // commitScanLimit 提交抽取每次扫多少条候选事件（--full 时全量）。
@@ -449,10 +640,15 @@ func maybeSpawnMaintain(db *store.DB, dbPath string) {
 	if _, err := ensureDetectedSources(db, nil); err != nil {
 		return
 	}
-	if due, _ := maint.Due(db, now); !due {
+	if due, _ := maint.Due(db, now); due {
+		spawnMaintFn(dbPath)
 		return
 	}
-	spawnMaintain(dbPath)
+	// 全量不到期时跑仅采集快道：只追登记源的增量索引（不碰派生层），
+	// 把“会话结束后到下一次 30 分钟维护”的语料丢失窗口缩到 5 分钟。
+	if due, _ := maint.CaptureDue(db, now); due {
+		spawnCaptureFn(dbPath)
+	}
 }
 
 // dbSchemaVersion 读库里的 PRAGMA user_version（读不到当 0，不当致命错误）。
@@ -469,6 +665,9 @@ func dbSchemaVersion(db *store.DB) int {
 // 那会把整套测试递归跑起来。
 var spawnMaintFn = spawnMaintain
 
+// spawnCaptureFn 仅采集快道的间接层（与 spawnMaintFn 同理，测试里可换掉）。
+var spawnCaptureFn = spawnCaptureOnly
+
 // spawnMaintain 在后台拉起一次维护（`inject` / `mcp` 顺带触发用）。
 //
 // 三条要求，缺一条就会变成一个让人讨厌的功能：
@@ -477,6 +676,15 @@ var spawnMaintFn = spawnMaintain
 //  3. **彻底脱离**：Setsid + 丢弃 stdin/输出，父进程退出/被超时杀掉都不会带走它、
 //     也不会因为管道关闭而挂住（Windows 上不设 Setsid，靠 CREATE_NO_WINDOW 等价物留待后续）。
 func spawnMaintain(dbPath string) bool {
+	return spawnMaintCmd(dbPath)
+}
+
+// spawnCaptureOnly 在后台拉起一次仅采集（与全量维护同一把锁、同一套脱离机制）。
+func spawnCaptureOnly(dbPath string) bool {
+	return spawnMaintCmd(dbPath, "--capture-only")
+}
+
+func spawnMaintCmd(dbPath string, extra ...string) bool {
 	release, ok, err := maint.Lock(dbPath)
 	if err != nil || !ok {
 		return false
@@ -488,7 +696,9 @@ func spawnMaintain(dbPath string) bool {
 		release()
 		return false
 	}
-	cmd := exec.Command(exe, "maintain", "--db", dbPath, "--force")
+	args := append([]string{"maintain"}, extra...)
+	args = append(args, "--db", dbPath, "--force")
+	cmd := exec.Command(exe, args...)
 	cmd.Env = append(os.Environ(), "MNEMO_MAINT_CHILD=1")
 	cmd.Stdin = nil
 	cmd.Stdout = nil

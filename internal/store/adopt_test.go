@@ -34,6 +34,43 @@ func TestInjectKeys(t *testing.T) {
 	}
 }
 
+// TestInjectKeysShapeFilter 2026-12-17 audit 里的机器形状片段必须被拒绝，真人短句保留。
+//
+// 四类实样逐字取自 adoption audit 的未采纳条目（§11.4 #4/#5/#17 等），
+// 它们结构上不可能在后续 assistant 回答里被复述，留着只会拉低 D1 的分母质量。
+func TestInjectKeysShapeFilter(t *testing.T) {
+	drop := []string{
+		"Error: Failed to load ex",
+		"/Users/…/.zprofi",
+		"cmd/mnemo/ui_view.go: pageRevsVM:1109,",
+		"用 write 工具把 /Users/nekol",
+	}
+	for _, s := range drop {
+		for _, rendered := range []string{
+			"- " + s + " · mnemo · 01a00005",
+			"- 某条笔记标题 · mnemo · 01a00005：" + s,
+		} {
+			for _, k := range InjectKeys(rendered, 6) {
+				if strings.Contains(k, s) || strings.Contains(s, k) {
+					t.Errorf("机器形状片段不该进判别片段：%q → %v", s, k)
+				}
+			}
+		}
+	}
+	keep := []string{
+		"怎么把 mnemo 装到远程 Linux 机器？",
+		"四个方向按价值排，先做注入采纳率",
+		"沙箱构建脚本总失败",
+		"What is the default snippet budget?",
+	}
+	for _, s := range keep {
+		got := InjectKeys("- "+s+" · mnemo · 01a00005", 6)
+		if len(got) == 0 || !strings.HasPrefix(s, got[0]) {
+			t.Errorf("真人短句被误拒：%q → %v", s, got)
+		}
+	}
+}
+
 // TestAdoptStats 采纳判定的四种形态：复述=采纳 · 没复述=不采纳 · 没会话归属=跳过 · 无后续事件=NoLater。
 func TestAdoptStats(t *testing.T) {
 	db := openTest(t)

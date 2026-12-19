@@ -163,7 +163,7 @@ func (a Adapter) indexFile(path string, sink Sink, cur FileCursor) (FileCursor, 
 	turn := startTurn
 	ring := newTailRing(8) // tail8：用最后几条消息的 ts 当 ended_at
 	var lastTS int64
-	var title string
+	var title titlePicker
 	var events []store.EventRow
 	var batchLen int
 
@@ -193,12 +193,9 @@ func (a Adapter) indexFile(path string, sink Sink, cur FileCursor) (FileCursor, 
 				lastTS = ts
 			}
 		}
-		if title == "" {
-			for _, ev := range rows {
-				if ev.Role == "user" && ev.Kind == "turn" {
-					title = titleOf(ev.Text)
-					break
-				}
+		for _, ev := range rows {
+			if ev.Role == "user" && ev.Kind == "turn" {
+				title.Add(ev.Text)
 			}
 		}
 		for _, ev := range rows {
@@ -224,7 +221,7 @@ func (a Adapter) indexFile(path string, sink Sink, cur FileCursor) (FileCursor, 
 		srow.EndedAt = lastTS
 	}
 	srow.Turns = turn
-	srow.Title = title
+	srow.Title = title.Title()
 	if err := sink.UpsertSession(srow); err != nil {
 		return cur, fst, err
 	}
