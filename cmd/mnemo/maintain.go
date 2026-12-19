@@ -107,9 +107,7 @@ func maintainCmd() *cobra.Command {
 				default:
 					fmt.Fprintln(out, "（dry）会做：增量索引各源 → 刷新模板问 → 给过期页打标记")
 				}
-				if !retitleTitles {
-					fmt.Fprintf(out, "采集滞后：%d 分钟\n", maint.CaptureLagMinutes(db))
-				}
+				fmt.Fprintf(out, "采集滞后：%d 分钟\n", maint.CaptureLagMinutes(db))
 				return nil
 			}
 			if retitleTitles {
@@ -174,7 +172,17 @@ func maintainCmd() *cobra.Command {
 			}
 			lag := maxNewSessionLagMin(db, beforeIDs, time.Now())
 			fmt.Fprintf(out, "采集滞后：%d 分钟\n", lag)
-			_ = maint.RecordCaptureLag(db, lag)
+			if err := maint.RecordCaptureLag(db, lag); err != nil {
+				return err
+			}
+			capNote := "全量维护已采集"
+			if len(notes) > 0 {
+				capNote = strings.Join(notes, " · ")
+			}
+			// 全量维护已经做过了登记源的增量索引，同步推进仅采集计时，避免下一次探测再白 pull 一轮空快道。
+			if err := maint.MarkCaptureDone(db, time.Now(), capNote); err != nil {
+				return err
+			}
 
 			// 2) 模板问：零模型、0.4 s。它是 base 档的"合成问"主力之一，过期会让表达类查询变差。
 			//    注意 buildTemplateQueries 的 Added 是"生成了多少条"（幂等写入，重复的不计数），
@@ -426,7 +434,7 @@ func countRetitleCandidates(db *store.DB) (machine, total int, err error) {
 			return 0, 0, err
 		}
 		total++
-		if store.ProbeSkipReason(t) != "" {
+		if store.TitleShapeSkip(t) != "" {
 			machine++
 		}
 	}
@@ -536,8 +544,9 @@ func runRetitleTitles(db *store.DB, out io.Writer) error {
 	}
 	changed := 0
 	machine := 0
+	var firstErr error
 	for _, c := range list {
-		if store.ProbeSkipReason(c.title) == "" {
+		if store.TitleShapeSkip(c.title) == "" {
 			continue
 		}
 		machine++
@@ -550,31 +559,36 @@ func runRetitleTitles(db *store.DB, out io.Writer) error {
 			var t string
 			if evRows.Scan(&t) == nil {
 				texts = append(texts, t)
-				if store.ProbeSkipReason(t) == "" {
+				if store.TitleShapeSkip(t) == "" {
 					break
 				}
 			}
 		}
 		evRows.Close()
 		nt := sources.TitleFrom(texts)
-		if nt == "" || nt == c.title || store.ProbeSkipReason(nt) != "" {
+		if nt == "" || nt == c.title || store.TitleShapeSkip(nt) != "" {
 			continue
 		}
 		if _, err := db.W().Exec(`UPDATE sessions SET title = ? WHERE id = ?`, nt, c.id); err != nil {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		fmt.Fprintf(out, "重写标题 %s：%q → %q\n", c.id, clipText(c.title, 40), clipText(nt, 60))
 		changed++
 	}
 	if changed > 0 {
 		if n, err := db.RebuildSessionTitles(); err != nil {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
 		} else {
 			fmt.Fprintf(out, "标题伪文档已重建：%d 条\n", n)
 		}
 	}
 	fmt.Fprintf(out, "标题回填：检查 %d 条（其中机器形状 %d 条），改掉 %d 条\n", len(list), machine, changed)
-	return nil
+	return firstErr
 }
 
 // clipText 按字符截断（日志里的长标题只留个开头）。

@@ -266,6 +266,12 @@ func LastNote(db *store.DB) string {
 // LockPath 供测试/CLI 打印。
 func LockPath(dbPath string) string { return filepath.Clean(dbPath + ".maint.lock") }
 
+// CaptureNote 上次仅采集的一句话结果（Status/doctor/UI 展示用）。
+func CaptureNote(db *store.DB) string {
+	v, _ := db.MetaGet(metaCaptureNote)
+	return v
+}
+
 // Status 一行状态（doctor / inject --verbose 用）。
 func Status(db *store.DB, now time.Time) string {
 	cfg := LoadConfig(db)
@@ -273,14 +279,29 @@ func Status(db *store.DB, now time.Time) string {
 	if !cfg.Enabled {
 		return "自动保鲜：关（MNEMO_MAINT=0）"
 	}
+	var base string
 	if last == 0 {
-		return fmt.Sprintf("自动保鲜：开（间隔 %s，从没跑过）", cfg.Interval)
+		base = fmt.Sprintf("自动保鲜：开（间隔 %s，从没跑过）", cfg.Interval)
+	} else {
+		age := now.Sub(time.UnixMilli(last)).Round(time.Second)
+		due, _ := Due(db, now)
+		state := "未到期"
+		if due {
+			state = "待运行（下次用 mnemo 时自动跑）"
+		}
+		base = fmt.Sprintf("自动保鲜：开（间隔 %s，上次 %s 前，%s）", cfg.Interval, age, state)
 	}
-	age := now.Sub(time.UnixMilli(last)).Round(time.Second)
-	due, _ := Due(db, now)
-	state := "未到期"
-	if due {
-		state = "待运行（下次用 mnemo 时自动跑）"
+	capLast := CaptureLastRun(db)
+	if capLast == 0 {
+		return base + fmt.Sprintf(" · 仅采集：从没跑过（间隔 %s）", cfg.CaptureInterval)
 	}
-	return fmt.Sprintf("自动保鲜：开（间隔 %s，上次 %s 前，%s）", cfg.Interval, age, state)
+	capAge := now.Sub(time.UnixMilli(capLast)).Round(time.Second)
+	n := []rune(CaptureNote(db))
+	if len(n) > 80 {
+		n = append(n[:80], '…')
+	}
+	if len(n) > 0 {
+		return base + fmt.Sprintf(" · 仅采集：上次 %s 前（间隔 %s，结果 %s）", capAge, cfg.CaptureInterval, string(n))
+	}
+	return base + fmt.Sprintf(" · 仅采集：上次 %s 前（间隔 %s）", capAge, cfg.CaptureInterval)
 }

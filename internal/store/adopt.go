@@ -65,18 +65,39 @@ func InjectKeys(rendered string, max int) []string {
 	return out
 }
 
+// TitleShapeSkip 标题侧的机器形状判据：比 ProbeSkipReason 窄——
+// 只拒强机器形状（纯符号/Task: 模板/代码/命令/路径引用/JSON），不把「你是/请在/请把/请按/## 」
+// 这些人类请求/普通标题前缀当模板（否则「你是什么模型？」会被误跳过，标题落到弱 turn）。
+func TitleShapeSkip(s string) string {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return "empty"
+	}
+	if r := ProbeSkipReason(t); r != "" {
+		if r == SkipTaskTemplate && !hasAnyPrefix(t, []string{"Task:", "task:"}) {
+			return ""
+		}
+		return r
+	}
+	return ""
+}
+
 // keyShapeSkip 判别片段里“结构上不可能被后续回答复述”的机器形状。
 //
 // 2026-12-17 的 20 条未采纳 audit 里 9/20 的片段本身就是路径、工具输出行、
 // 代码引用或“用 X 工具把…”这类上一轮操作的自述：它们做关键词时是纯噪声。
 // ProbeSkipReason 管探针输入那一套形状；这里补上片段侧的真样例，仍保持零模型。
 func keyShapeSkip(s string) string {
-	if r := ProbeSkipReason(s); r != "" {
-		return r
-	}
 	t := strings.TrimSpace(s)
 	if t == "" {
 		return "empty"
+	}
+	// 探针语境的模板前缀（请在/请把/请按/你是/## ）在判别片段里是正常人话，
+	// 只保留 Task:/task: 这类强模板头。
+	if r := ProbeSkipReason(t); r != "" {
+		if r != SkipTaskTemplate || hasAnyPrefix(t, []string{"Task:", "task:"}) {
+			return r
+		}
 	}
 	// ① 工具输出行：'Error: Failed to load ex'、'✓ 全部依赖就绪' 等
 	if hasAnyPrefix(t, []string{"✓", "✗", "✔", "✖"}) {

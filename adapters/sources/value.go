@@ -249,7 +249,7 @@ func (p *titlePicker) Add(s string) {
 	if p.first == "" {
 		p.first = t
 	}
-	if p.natural == "" && store.ProbeSkipReason(s) == "" {
+	if p.natural == "" && store.TitleShapeSkip(s) == "" {
 		p.natural = t
 	}
 }

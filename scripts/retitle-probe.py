@@ -41,28 +41,25 @@ def main():
         print("库里没有标题", file=sys.stderr)
         return 1
 
-    tmp = None
     try:
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-            tmp = f.name
-            json.dump([{"q": t} for _, t in rows], f, ensure_ascii=False)
-        env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "HOME": os.environ.get("HOME", tempfile.gettempdir()),
-            "MNEMO_FEEDBACK": "0",
-            "MNEMO_MAINT": "0",
-            "MNEMO_AUTODETECT": "0",
-        }
-        p = subprocess.run(
-            [args.bin, "inject", "--filter-file", tmp, "--db", os.path.join(os.path.dirname(tmp), "none.db")],
-            capture_output=True, text=True, env=env,
-        )
+        with tempfile.TemporaryDirectory(prefix="retitle-probe-") as tmpdir:
+            tmp = os.path.join(tmpdir, "titles.json")
+            with open(tmp, "w", encoding="utf-8") as f:
+                os.chmod(tmp, 0o600)
+                json.dump([{"q": t} for _, t in rows], f, ensure_ascii=False)
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": os.environ.get("HOME", tempfile.gettempdir()),
+                "MNEMO_FEEDBACK": "0",
+                "MNEMO_MAINT": "0",
+                "MNEMO_AUTODETECT": "0",
+            }
+            p = subprocess.run(
+                [args.bin, "inject", "--filter-file", tmp, "--db", os.path.join(tmpdir, "none.db")],
+                capture_output=True, text=True, env=env,
+            )
     finally:
-        if tmp:
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                pass
+        tmp = None
     if p.returncode != 0:
         print(p.stderr or p.stdout, file=sys.stderr)
         return p.returncode
