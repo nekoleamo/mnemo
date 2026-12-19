@@ -358,8 +358,22 @@ func cleanStatusText(s string) string {
 		}
 	}
 	out := strings.Join(strings.Fields(b.String()), " ")
-	if strings.TrimSpace(strings.ReplaceAll(out, "\u200d", "")) == "" {
-		return "" // 孤立 ZWJ 不构成可见内容，不能让判空失效
+	if onlyInvisible(out) {
+		return "" // 孤立的 ZWJ/变体选择符/修饰符不构成可见内容，不能让判空失效
 	}
 	return out
+}
+
+// onlyInvisible 是否只剩空白与不可见修饰字符（ZWJ/ZWNJ、Mn/Me 组合与变体选择符、Sk 修饰符）。
+func onlyInvisible(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || r == '\u200d' {
+			continue
+		}
+		if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Sk, r) {
+			continue
+		}
+		return false
+	}
+	return true
 }
