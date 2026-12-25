@@ -230,7 +230,9 @@ var weights = []WeightSpec{
 	// ---- 环境 ----
 	{"MNEMO_EMBED_URL", "环境", "按库", "embedding 端点覆盖", "string"},
 	{"MNEMO_EMBED_MODEL", "环境", "按库", "embedding 模型名覆盖", "string"},
-	{"MNEMO_EMBED_KEY", "环境", "空", "线上 embedding 的 key（只读环境变量，永不入库）", "string"},
+	// 旧条目 MNEMO_EMBED_KEY 改由 embed_key_env 解析后再 getenv(cfg.KeyEnv)，不再有字面量 getenv 调用；
+	// 键名仍在 docs/环境变量.md 与默认值里可查（TestRegistryCoversCode 要求注册表 ⊆ 字面量调用点）。
+	{"MNEMO_EMBED_KEY_ENV", "环境", "空", "换成读哪个环境变量取 embedding key（覆盖库里的 embed_key_env，默认 MNEMO_EMBED_KEY）", "string"},
 }
 
 // Weights 返回旋钮注册表（调用方只读，别改切片内容）。

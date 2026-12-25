@@ -18,7 +18,7 @@ func TestResolveEmbedPrecedence(t *testing.T) {
 
 	// 什么都没配 = 空（2026-11-28 把“作者本机 18201”这个默认值删了：
 	// 在别人的机器上它就是“pro 档开着、向量路每轮静默失败”）
-	for _, k := range []string{"MNEMO_EMBED_URL", "MNEMO_EMBED_MODEL"} {
+	for _, k := range []string{"MNEMO_EMBED_URL", "MNEMO_EMBED_MODEL", "MNEMO_EMBED_KEY_ENV"} {
 		t.Setenv(k, "")
 	}
 	cfg := ResolveEmbed(db)
@@ -54,16 +54,26 @@ func TestResolveEmbedPrecedence(t *testing.T) {
 		t.Fatal("库里不该有 key，也不该从库里读出来")
 	}
 
+	// MNEMO_EMBED_KEY_ENV 覆盖库里的 embed_key_env（与 modelcfg.Get 同源）
+	t.Setenv("MNEMO_EMBED_KEY_ENV", "OTHER_KEY")
+	t.Setenv("OTHER_KEY", "sk-other")
+	cfg = ResolveEmbed(db)
+	if cfg.KeyEnv != "OTHER_KEY" || cfg.Key != "sk-other" {
+		t.Fatalf("MNEMO_EMBED_KEY_ENV 应覆盖 embed_key_env: %+v", cfg)
+	}
+	t.Setenv("MNEMO_EMBED_KEY_ENV", "")
+	t.Setenv("OTHER_KEY", "")
+
 	// 环境变量优先（临时切服务 / CI 里指到桩服务）
 	t.Setenv("MNEMO_EMBED_URL", "http://127.0.0.1:9999")
 	t.Setenv("MNEMO_EMBED_MODEL", "桩模型")
-	t.Setenv("MNEMO_EMBED_KEY", "sk-test")
+	t.Setenv("MY_EMBED_KEY", "sk-test")
 	cfg = ResolveEmbed(db)
 	if cfg.URL != "http://127.0.0.1:9999" || cfg.Model != "桩模型" || cfg.URLFrom != "env" {
 		t.Fatalf("环境变量应优先: %+v", cfg)
 	}
 	if cfg.Key != "sk-test" {
-		t.Fatalf("key 应从环境变量读: %q", cfg.Key)
+		t.Fatalf("key 应从 embed_key_env 指定的环境变量读: %q", cfg.Key)
 	}
 	if cfg.Remote() {
 		t.Fatal("127.0.0.1 不该判成线上")
