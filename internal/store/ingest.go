@@ -24,6 +24,10 @@ import (
 var InlineMax = 2 * 1024
 
 // Source 采集源。
+//
+// Enabled 是 SourcesAll 的**只读输出**（来自 sources.enabled）：索引循环据此跳过停用源。
+// UpsertSource 是登记/更新路径，恒以 enabled=1 插入且 ON CONFLICT 不改 enabled
+// —— 不要把 Enabled 接进 ON CONFLICT 的 SET，否则 init/status 会把停用源静默复活。
 type Source struct {
 	ID      string
 	Kind    string

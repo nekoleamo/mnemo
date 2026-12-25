@@ -105,7 +105,11 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 			}
 			fmt.Fprintf(out, "近 %d 天%s零命中 %d 条（该换说法 %d · 该补语料 %d）\n", days, entranceText(entrance), len(items), lex, fresh)
 			if otherEntrance > 0 {
-				fmt.Fprintf(out, "  另一侧另有 %d 行零命中未列出（`--entrance all` 一起看）\n", otherEntrance)
+				if store.NormalizeEntrance(entrance) == store.EntranceAll {
+					fmt.Fprintf(out, "  另有 %d 行是 inject_skip（从未发出的注入），已按口径排除\n", otherEntrance)
+				} else {
+					fmt.Fprintf(out, "  另一侧另有 %d 行零命中未列出（`--entrance all` 一起看）\n", otherEntrance)
+				}
 			}
 			if skippedPrompts > 0 {
 				fmt.Fprintf(out, "  另有 %d 条是机器灌进来的指令体（长文本/JSON/`Task:`），已排除 —— `--include-prompts` 带上\n", skippedPrompts)

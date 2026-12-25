@@ -37,6 +37,13 @@ func TestQueryLogAndBrief(t *testing.T) {
 	if len(rows) != 4 {
 		t.Fatalf("应有 4 条（query_log 3 条非 inject_skip + inject_log 1），实际 %d", len(rows))
 	}
+	modes := map[string]int{}
+	for _, r := range rows {
+		modes[r.Mode]++
+	}
+	if modes["recall"] != 1 || modes["context"] != 1 || modes["inject"] != 2 || modes["inject_skip"] != 0 {
+		t.Fatalf("rows 的 mode 集合应为 recall×1/context×1/inject×2 且不含 inject_skip，得 %v", modes)
+	}
 	if rows[0].Mode != "inject" || rows[0].TS != now {
 		t.Fatalf("应按时间倒序、inject 排最前：%+v", rows[0])
 	}

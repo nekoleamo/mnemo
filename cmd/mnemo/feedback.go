@@ -346,7 +346,13 @@ func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook
 	}
 	var events, sessions int
 	for _, s := range srcs {
-		if s.Kind != "jsonl" || !s.Enabled {
+		if s.Kind != "jsonl" {
+			continue
+		}
+		if !s.Enabled {
+			if !asJSON {
+				fmt.Fprintf(out, "  源 %s 已停用，跳过\n", s.ID)
+			}
 			continue
 		}
 		st, err := runIndexSource(db, s.ID, s.Root)
@@ -371,7 +377,7 @@ func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook
 	if !asJSON {
 		fmt.Fprintf(out, "预索引完成：新增会话 %d / 事件 %d · 未索引 %d → %d（救回 %d 个会话）\n",
 			sessions, events, len(before), len(after), len(before)-len(after))
-		fmt.Fprintln(out, "　　还留在「未索引」的那些，是 transcript 不在任何登记源根里（被清理或在别的机器上）—— 补采救不回来。")
+		fmt.Fprintln(out, "　　还留在「未索引」的那些，是 transcript 不在任何登记源根里（被清理、在别的机器上，或所在源已停用——启用后可救回）。")
 	}
 }
 
