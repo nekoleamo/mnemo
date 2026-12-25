@@ -71,7 +71,7 @@ def main():
     args = ap.parse_args()
 
     excludes = load_excludes(args.exclude_file)
-    db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    db = sqlite3.connect("file:" + __import__("urllib.parse").parse.quote(os.path.abspath(args.db), safe="/") + "?mode=ro", uri=True)
     # 截断是**按字节**做的（为了不拖整段文本进内存），可能切在 UTF-8 中间：
     # 用 replace 兜底，别让一条被截坏的片段废掉整个生成器。
     db.text_factory = lambda b: b.decode("utf-8", "replace")

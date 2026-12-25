@@ -117,7 +117,7 @@ def main():
     ap.add_argument("--concurrency", type=int, default=8)
     args = ap.parse_args()
 
-    db = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    db = sqlite3.connect("file:" + __import__("urllib.parse").parse.quote(os.path.abspath(args.db), safe="/") + "?mode=ro", uri=True)
     db.text_factory = lambda b: b.decode("utf-8", "replace")
     rows = [json.loads(l) for l in open(args.src, encoding="utf-8") if l.strip()]
 

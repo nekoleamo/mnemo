@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -44,6 +45,10 @@ func setupCmd() *cobra.Command {
                                                    #  之后维护会自动增量，不再需要人管）`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
+			tx := out
+			if asJSON {
+				tx = io.Discard
+			}
 			// 索引是一次性重活：与小页缓存一起压峰值 RSS（与 index 命令同一套）
 			debug.SetMemoryLimit(64 << 20)
 			store.WriteCacheKB = 8192
@@ -74,19 +79,19 @@ func setupCmd() *cobra.Command {
 					continue
 				}
 				if dry {
-					fmt.Fprintf(out, "（dry）会登记采集源 %s（%s）\n", h.Label, h.Root)
+					fmt.Fprintf(tx, "（dry）会登记采集源 %s（%s）\n", h.Label, h.Root)
 					rep.Sources = append(rep.Sources, h.ID)
 					continue
 				}
 				if err := db.UpsertSource(store.Source{ID: h.ID, Kind: h.Kind, Root: h.Root}); err != nil {
 					return err
 				}
-				fmt.Fprintf(out, "登记采集源：%s（%s）\n", h.Label, h.Root)
+				fmt.Fprintf(tx, "登记采集源：%s（%s）\n", h.Label, h.Root)
 				rep.Sources = append(rep.Sources, h.ID)
 			}
 			if len(rep.Sources) == 0 {
-				fmt.Fprintln(out, "⚠ 没探测到任何已知 harness 的会话目录。")
-				fmt.Fprintln(out, "  可用 mnemo init --pi-root <目录> / --claude-root <目录> 显式指定。")
+				fmt.Fprintln(tx, "⚠ 没探测到任何已知 harness 的会话目录。")
+				fmt.Fprintln(tx, "  可用 mnemo init --pi-root <目录> / --claude-root <目录> 显式指定。")
 			}
 
 			// 2) 首索引（增量语义：重复跑不会重复写）
@@ -101,18 +106,18 @@ func setupCmd() *cobra.Command {
 					}
 					if !s.Enabled {
 						if !asJSON {
-							fmt.Fprintf(out, "  源 %s 已停用，跳过\n", s.ID)
+							fmt.Fprintf(tx, "  源 %s 已停用，跳过\n", s.ID)
 						}
 						rep.Warnings = append(rep.Warnings, fmt.Sprintf("源 %s 已停用，跳过", s.ID))
 						continue
 					}
 					st, err := runIndexSource(db, s.ID, s.Root)
 					if err != nil {
-						fmt.Fprintf(out, "  源 %s 索引失败：%v（继续）\n", s.ID, err)
+						fmt.Fprintf(tx, "  源 %s 索引失败：%v（继续）\n", s.ID, err)
 						rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s 索引失败: %v", s.ID, err))
 						continue
 					}
-					fmt.Fprintf(out, "  源 %s：文件 %d（跳过 %d）会话 %d 事件 %d\n",
+					fmt.Fprintf(tx, "  源 %s：文件 %d（跳过 %d）会话 %d 事件 %d\n",
 						s.ID, st.Files, st.Skipped, st.Sessions, st.Events)
 					rep.Indexed += st.Events
 				}
@@ -152,7 +157,7 @@ func setupCmd() *cobra.Command {
 			if herr != nil {
 				// 家目录读不到时后面的钩子/技能/安装位全都会写到错地方，不能当没事：
 				// 以前这里是 `home, _ :=`，守卫被丢掉了（2026-12-08 审查）。
-				fmt.Fprintf(out, "⚠ 读不到家目录（%v）：钩子/技能/安装位的路径可能不对，建议显式给 MNEMO_HOME 后重跑\n", herr)
+				fmt.Fprintf(tx, "⚠ 读不到家目录（%v）：钩子/技能/安装位的路径可能不对，建议显式给 MNEMO_HOME 后重跑\n", herr)
 			}
 			exe := resolveInstallBin(home)
 			switch self, err := os.Executable(); {
@@ -162,47 +167,47 @@ func setupCmd() *cobra.Command {
 				// 但调用方**显式指定**安装位时要跳过这条：`install.sh` 就是
 				// `MNEMO_SETUP_BIN=$PREFIX/mnemo $PREFIX/mnemo setup`，此时 self == exe 是预期
 				// （2026-12-09 实测：v0.5.5 安装时每次都会打这条假警告）。
-				fmt.Fprintf(out, "⚠ 找不到安装位（PATH 与 %s/.local/bin 都没有 mnemo），MCP 配置与钩子会指向当前进程 %s\n"+
+				fmt.Fprintf(tx, "⚠ 找不到安装位（PATH 与 %s/.local/bin 都没有 mnemo），MCP 配置与钩子会指向当前进程 %s\n"+
 					"  在用开发构建时请显式指定：`MNEMO_SETUP_BIN=<安装位> mnemo setup`（或先把 mnemo 装进 PATH）\n", home, exe)
 			case err == nil && self != "" && !sameFile(self, exe):
-				fmt.Fprintf(out, "入口：MCP 配置与钩子写安装位 %s（当前进程 %s 是开发构建，不进真机链路）\n", exe, self)
+				fmt.Fprintf(tx, "入口：MCP 配置与钩子写安装位 %s（当前进程 %s 是开发构建，不进真机链路）\n", exe, self)
 			}
 			if noMCP {
-				fmt.Fprintln(out, "跳过 MCP 配置（--no-mcp）")
+				fmt.Fprintln(tx, "跳过 MCP 配置（--no-mcp）")
 			} else {
 				for _, p := range registry() {
 					res := mergeMCPConfig(p, exe, dbPath, dry)
 					switch {
 					case res.Err != nil:
 						rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s: %v", p.Label, res.Err))
-						fmt.Fprintf(out, "⚠ MCP 配置 %s 未改：%v\n", p.Path, res.Err)
+						fmt.Fprintf(tx, "⚠ MCP 配置 %s 未改：%v\n", p.Path, res.Err)
 					case res.Changed:
 						if dry {
-							fmt.Fprintf(out, "（dry）会向 %s 写入 mnemo 条目\n", p.Path)
+							fmt.Fprintf(tx, "（dry）会向 %s 写入 mnemo 条目\n", p.Path)
 							break
 						}
-						fmt.Fprintf(out, "MCP 配置 %s：写入 mnemo（备份 %s）\n", p.Path, res.Backup)
+						fmt.Fprintf(tx, "MCP 配置 %s：写入 mnemo（备份 %s）\n", p.Path, res.Backup)
 						rep.MCP = append(rep.MCP, p.Path)
 					default:
-						fmt.Fprintf(out, "MCP 配置 %s：%s\n", p.Path, res.Note)
+						fmt.Fprintf(tx, "MCP 配置 %s：%s\n", p.Path, res.Note)
 					}
 				}
 			}
 
 			// 3.5) 注入钩子（pi）：“不叫也会来”的形态，必须随二进制走而不是手工搬
 			if noHook {
-				fmt.Fprintln(out, "跳过注入钩子（--no-hook）")
+				fmt.Fprintln(tx, "跳过注入钩子（--no-hook）")
 			} else {
 				if err := installInjectHook(out, home, dbPath, dry, forceHook); err != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("注入钩子: %v", err))
-					fmt.Fprintf(out, "⚠ 注入钩子未安装：%v\n", err)
+					fmt.Fprintf(tx, "⚠ 注入钩子未安装：%v\n", err)
 				}
 				// 3.6) Claude Code 的钩子：那一边没有 extensions 目录，只有 settings.json 里的
 				//      hooks（shell 命令 + stdin JSON）。早先那套系统退役后这里一直是空的 ——
 				//      也就是“在 Claude Code 里记忆不会自动来”。
 				if err := installClaudeHook(out, home, dbPath, exe, dry); err != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("Claude Code 钩子: %v", err))
-					fmt.Fprintf(out, "⚠ Claude Code 注入钩子未安装：%v\n", err)
+					fmt.Fprintf(tx, "⚠ Claude Code 注入钩子未安装：%v\n", err)
 				}
 			}
 
@@ -212,7 +217,7 @@ func setupCmd() *cobra.Command {
 			//      “什么时候该查历史”的说明也不装（2026-11-29：技能升级因此跑不动）。
 			if err := installSkill(out, home, dry, forceHook); err != nil {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("技能: %v", err))
-				fmt.Fprintf(out, "⚠ mnemo 技能未安装：%v\n", err)
+				fmt.Fprintf(tx, "⚠ mnemo 技能未安装：%v\n", err)
 			}
 
 			// 4) 体检结论（与 doctor 口径一致：数一遍库里的东西）
@@ -224,17 +229,17 @@ func setupCmd() *cobra.Command {
 			if asJSON {
 				return json.NewEncoder(out).Encode(rep)
 			}
-			fmt.Fprintf(out, "\n库：%s（schema v%d，tier=%s）\n", db.Path(), store.SchemaVersion, tierOf(db))
-			fmt.Fprintf(out, "会话 %d · 事件 %d · 笔记 %d · 模板问 %d\n", rep.Sessions, rep.Events, rep.Notes, rep.Templates)
+			fmt.Fprintf(tx, "\n库：%s（schema v%d，tier=%s）\n", db.Path(), store.SchemaVersion, tierOf(db))
+			fmt.Fprintf(tx, "会话 %d · 事件 %d · 笔记 %d · 模板问 %d\n", rep.Sessions, rep.Events, rep.Notes, rep.Templates)
 			if rep.Sessions == 0 {
-				fmt.Fprintln(out, "⚠ 还是没有会话：确认 harness 的会话目录存在，或用 mnemo init --pi-root 指过去。")
+				fmt.Fprintln(tx, "⚠ 还是没有会话：确认 harness 的会话目录存在，或用 mnemo init --pi-root 指过去。")
 			}
-			fmt.Fprintln(out, "下一步：")
-			fmt.Fprintln(out, "  mnemo inject \"你的问题\"   # 手动看一眼召回")
-			fmt.Fprintln(out, "  ⤷ 每轮自动注入：pi 的钩子由本命令安装（--no-hook 可跳过；doctor 会检查版本）")
-			fmt.Fprintln(out, "  ⤷ 其它 harness 用 MCP 工具 mnemo(mode=recall) 主动查")
+			fmt.Fprintln(tx, "下一步：")
+			fmt.Fprintln(tx, "  mnemo inject \"你的问题\"   # 手动看一眼召回")
+			fmt.Fprintln(tx, "  ⤷ 每轮自动注入：pi 的钩子由本命令安装（--no-hook 可跳过；doctor 会检查版本）")
+			fmt.Fprintln(tx, "  ⤷ 其它 harness 用 MCP 工具 mnemo(mode=recall) 主动查")
 			if embedNote != "" {
-				fmt.Fprint(out, embedNote)
+				fmt.Fprint(tx, embedNote)
 			}
 			return nil
 		},

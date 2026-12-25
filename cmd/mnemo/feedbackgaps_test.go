@@ -98,3 +98,46 @@ func TestDraftGapsDedupesByKey(t *testing.T) {
 		t.Fatalf("要点变了应再写一张，实际 %d 张", n)
 	}
 }
+
+// TestZeroHitGapsEntranceBuckets entrance=active/inject/all 三种口径：all 不含 inject_skip，
+// 且各自 otherN 计数正确。
+func TestZeroHitGapsEntranceBuckets(t *testing.T) {
+	db := gapsDraftDB(t)
+	now := store.NowMS()
+	ins := func(mode, q string) {
+		if _, err := db.W().Exec(`INSERT INTO query_log(ts, mode, q, result_n, bytes, latency_ms, picked_ids) VALUES(?,?,?,?,0,1,'')`,
+			now, mode, q, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ins("recall", "主动查询一")
+	ins("inject", "注入空块一")
+	ins("inject_skip", "被拦下的注入")
+	cases := []struct {
+		entrance string
+		items    int
+		other    int
+	}{
+		{"active", 1, 1},
+		{"inject", 1, 1},
+		{"all", 2, 1},
+	}
+	for _, c := range cases {
+		items, _, other, err := zeroHitGaps(db, 14, 20, 1, "", false, c.entrance)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != c.items || other != c.other {
+			t.Fatalf("entrance=%s: items=%d other=%d（期望 %d/%d）", c.entrance, len(items), other, c.items, c.other)
+		}
+	}
+	items, _, _, err := zeroHitGaps(db, 14, 20, 1, "", false, "all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range items {
+		if it.Query == "被拦下的注入" {
+			t.Fatal("entrance=all 不应把 inject_skip 列进零命中清单")
+		}
+	}
+}

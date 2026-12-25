@@ -44,7 +44,7 @@ def load(path: str) -> list[dict]:
 
 
 def indexed_rels(db_path: str) -> set[str]:
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con = sqlite3.connect("file:" + __import__("urllib.parse").parse.quote(os.path.abspath(db_path), safe="/") + "?mode=ro", uri=True)
     try:
         return {r[0] for r in con.execute("SELECT DISTINCT rel FROM docs")}
     finally:
