@@ -31,7 +31,10 @@ AUTO_WHERE = "(COALESCE(s.harness,'')='wf' OR COALESCE(s.source_id,'')='wf' OR C
 def open_ro(path):
     if not os.path.exists(path):
         sys.exit(f"库不存在：{path}（先跑 ./bin/mnemo db backup --out {path}）")
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    # SQLite URI 里路径要百分号编码，否则路径中的 ?/# 等字符会改写 URI 参数
+    from urllib.parse import quote
+    uri = "file:" + quote(os.path.abspath(path), safe="/") + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True)
     db.row_factory = sqlite3.Row
     return db
 

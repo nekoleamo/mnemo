@@ -85,7 +85,11 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 			if len(items) == 0 {
 				fmt.Fprintf(out, "近 %d 天%s没有零命中（`mnemo feedback --drain` 先把日志落库？）\n", days, entranceText(entrance))
 				if otherEntrance > 0 {
-					fmt.Fprintf(out, "  但另一侧有 %d 次零命中 —— 换 `--entrance` 再看\n", otherEntrance)
+					if store.NormalizeEntrance(entrance) == store.EntranceAll {
+						fmt.Fprintf(out, "  另有 %d 行是 inject_skip（从未发出的注入），已按口径排除\n", otherEntrance)
+					} else {
+						fmt.Fprintf(out, "  但另一侧有 %d 次零命中 —— 换 `--entrance` 再看\n", otherEntrance)
+					}
 				}
 				return nil
 			}
@@ -158,7 +162,7 @@ func feedbackGapsCmd(dbPath *string) *cobra.Command {
 	c.Flags().BoolVar(&includePrompts, "include-prompts", false, "连机器灌进来的指令体（长文本/JSON）一起列")
 	c.Flags().BoolVar(&replay, "replay", false, "用当前实现重跑每条，区分“闸门吃掉”与“说法太偏”（不写反馈日志）")
 	c.Flags().IntVar(&draft, "draft", 0, "按重放判定把 top N 条写成一张 pending 待办草稿（周任务用；同内容的草稿不重复写）")
-	c.Flags().StringVar(&entrance, "entrance", "active", "看哪一侧：active（主动查询，默认）/ inject（注入空块）/ all")
+	c.Flags().StringVar(&entrance, "entrance", "active", "看哪一侧：active（主动查询，默认）/ inject（注入空块）/ all（全部，不含 inject_skip）")
 	return c
 }
 

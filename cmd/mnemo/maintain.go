@@ -155,12 +155,14 @@ func maintainCmd() *cobra.Command {
 				return err
 			}
 			beforeIDs := snapshotSessionIDs(db)
+			var disabled []string
 			for _, s := range srcs {
 				if s.Kind != "jsonl" {
 					continue
 				}
 				if !s.Enabled {
 					fmt.Fprintf(out, "  源 %s 已停用，跳过\n", s.ID)
+					disabled = append(disabled, s.ID)
 					continue
 				}
 				st, err := runIndexSource(db, s.ID, s.Root)
@@ -182,6 +184,9 @@ func maintainCmd() *cobra.Command {
 			capNote := "全量维护已采集"
 			if len(notes) > 0 {
 				capNote = strings.Join(notes, " · ")
+			}
+			if len(disabled) > 0 {
+				capNote += fmt.Sprintf("（跳过停用源 %d 个：%s）", len(disabled), strings.Join(disabled, "、"))
 			}
 			// 全量维护已经做过了登记源的增量索引，同步推进仅采集计时，避免下一次探测再白 pull 一轮空快道。
 			if err := maint.MarkCaptureDone(db, time.Now(), capNote); err != nil {
@@ -501,12 +506,14 @@ func runCaptureOnly(db *store.DB, out io.Writer) (time.Time, string, int, error)
 	}
 	before := snapshotSessionIDs(db)
 	var notes []string
+	var disabled []string
 	for _, s := range srcs {
 		if s.Kind != "jsonl" {
 			continue
 		}
 		if !s.Enabled {
 			fmt.Fprintf(out, "  源 %s 已停用，跳过\n", s.ID)
+			disabled = append(disabled, s.ID)
 			continue
 		}
 		st, err := runIndexSource(db, s.ID, s.Root)
@@ -527,6 +534,9 @@ func runCaptureOnly(db *store.DB, out io.Writer) (time.Time, string, int, error)
 	note := "无新增会话"
 	if len(notes) > 0 {
 		note = strings.Join(notes, " · ")
+	}
+	if len(disabled) > 0 {
+		note += fmt.Sprintf("（跳过停用源 %d 个：%s）", len(disabled), strings.Join(disabled, "、"))
 	}
 	return now, note, lag, nil
 }

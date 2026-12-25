@@ -100,7 +100,10 @@ func setupCmd() *cobra.Command {
 						continue
 					}
 					if !s.Enabled {
-						fmt.Fprintf(out, "  源 %s 已停用，跳过\n", s.ID)
+						if !asJSON {
+							fmt.Fprintf(out, "  源 %s 已停用，跳过\n", s.ID)
+						}
+						rep.Warnings = append(rep.Warnings, fmt.Sprintf("源 %s 已停用，跳过", s.ID))
 						continue
 					}
 					st, err := runIndexSource(db, s.ID, s.Root)
