@@ -186,8 +186,20 @@ func TestSetupJSONStdoutClean(t *testing.T) {
 		t.Fatalf("stdout 不是纯 JSON（有 prose 混进来）：%v\n%s", err, outBuf.String())
 	}
 	// --json 下告警不能跟着 io.Discard 被吞：文档让 agent 用 warnings 字段判 setup 成败
-	if len(rep.Warnings) == 0 {
-		t.Fatalf("--json 下 ⚠ 告警应进 warnings 字段：%+v", rep)
+	// 且每条告警只应出现一次（曾因直接 append + warnTee 捕获双重计入重复）
+	if len(rep.Warnings) < 2 {
+		t.Fatalf("--json 下 ⚠ 告警应进 warnings 字段（至少 2 条）：%+v", rep.Warnings)
+	}
+	seen := map[string]bool{}
+	for _, w := range rep.Warnings {
+		if w == "" || seen[w] {
+			t.Fatalf("warnings 出现空串或重复条目：%v", rep.Warnings)
+		}
+		seen[w] = true
+	}
+	joined := strings.Join(rep.Warnings, " | ")
+	if !strings.Contains(joined, "没探测到任何已知 harness") || !strings.Contains(joined, "还是没有会话") {
+		t.Fatalf("warnings 应包含探测/会话两条告警：%s", joined)
 	}
 }
 

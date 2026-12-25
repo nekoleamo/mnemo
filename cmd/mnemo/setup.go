@@ -179,7 +179,6 @@ func setupCmd() *cobra.Command {
 					res := mergeMCPConfig(p, exe, dbPath, dry)
 					switch {
 					case res.Err != nil:
-						rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s: %v", p.Label, res.Err))
 						fmt.Fprintf(tx, "⚠ MCP 配置 %s 未改：%v\n", p.Path, res.Err)
 					case res.Changed:
 						if dry {
@@ -199,14 +198,12 @@ func setupCmd() *cobra.Command {
 				fmt.Fprintln(tx, "跳过注入钩子（--no-hook）")
 			} else {
 				if err := installInjectHook(tx, home, dbPath, dry, forceHook); err != nil {
-					rep.Warnings = append(rep.Warnings, fmt.Sprintf("注入钩子: %v", err))
 					fmt.Fprintf(tx, "⚠ 注入钩子未安装：%v\n", err)
 				}
 				// 3.6) Claude Code 的钩子：那一边没有 extensions 目录，只有 settings.json 里的
 				//      hooks（shell 命令 + stdin JSON）。早先那套系统退役后这里一直是空的 ——
 				//      也就是“在 Claude Code 里记忆不会自动来”。
 				if err := installClaudeHook(tx, home, dbPath, exe, dry); err != nil {
-					rep.Warnings = append(rep.Warnings, fmt.Sprintf("Claude Code 钩子: %v", err))
 					fmt.Fprintf(tx, "⚠ Claude Code 注入钩子未安装：%v\n", err)
 				}
 			}
@@ -216,7 +213,6 @@ func setupCmd() *cobra.Command {
 			//      它与钩子**不是一回事**：`--no-hook` 只该跳过“每轮自动注入”，不该连
 			//      “什么时候该查历史”的说明也不装（2026-11-29：技能升级因此跑不动）。
 			if err := installSkill(tx, home, dry, forceHook); err != nil {
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("技能: %v", err))
 				fmt.Fprintf(tx, "⚠ mnemo 技能未安装：%v\n", err)
 			}
 
@@ -226,9 +222,6 @@ func setupCmd() *cobra.Command {
 				return err
 			}
 			rep.Sessions, rep.Events, rep.Notes = int(counts.Sessions), int(counts.Events), int(counts.Notes)
-			if asJSON {
-				return json.NewEncoder(out).Encode(rep)
-			}
 			fmt.Fprintf(tx, "\n库：%s（schema v%d，tier=%s）\n", db.Path(), store.SchemaVersion, tierOf(db))
 			fmt.Fprintf(tx, "会话 %d · 事件 %d · 笔记 %d · 模板问 %d\n", rep.Sessions, rep.Events, rep.Notes, rep.Templates)
 			if rep.Sessions == 0 {
@@ -240,6 +233,9 @@ func setupCmd() *cobra.Command {
 			fmt.Fprintln(tx, "  ⤷ 其它 harness 用 MCP 工具 mnemo(mode=recall) 主动查")
 			if embedNote != "" {
 				fmt.Fprint(tx, embedNote)
+			}
+			if asJSON {
+				return json.NewEncoder(out).Encode(rep)
 			}
 			return nil
 		},
