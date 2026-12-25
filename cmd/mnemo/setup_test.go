@@ -185,6 +185,10 @@ func TestSetupJSONStdoutClean(t *testing.T) {
 	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
 		t.Fatalf("stdout 不是纯 JSON（有 prose 混进来）：%v\n%s", err, outBuf.String())
 	}
+	// --json 下告警不能跟着 io.Discard 被吞：文档让 agent 用 warnings 字段判 setup 成败
+	if len(rep.Warnings) == 0 {
+		t.Fatalf("--json 下 ⚠ 告警应进 warnings 字段：%+v", rep)
+	}
 }
 
 // TestSetupProEmbeddingFlags pro 档的 embedding 目标必须能由 setup 一条命令配完。

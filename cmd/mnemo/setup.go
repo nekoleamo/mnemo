@@ -45,10 +45,12 @@ func setupCmd() *cobra.Command {
                                                    #  之后维护会自动增量，不再需要人管）`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
+			rep := setupReport{DB: dbPath}
 			tx := out
 			if asJSON {
 				tx = io.Discard
 			}
+			tx = &warnTee{w: tx, rep: &rep}
 			// 索引是一次性重活：与小页缓存一起压峰值 RSS（与 index 命令同一套）
 			debug.SetMemoryLimit(64 << 20)
 			store.WriteCacheKB = 8192
@@ -61,8 +63,6 @@ func setupCmd() *cobra.Command {
 				return err
 			}
 			defer db.Close()
-
-			rep := setupReport{DB: dbPath}
 
 			// 1) 探测 + 登记（幂等：已登记的源不重复写，也不改用户指定的 root）
 			before, err := db.SourcesAll()
@@ -295,6 +295,34 @@ func setupEmbedNote(db *store.DB, dry bool) string {
 	}
 	b.WriteString("提示：mnemo doctor 会 ping 一次 embedding 服务，确认“档位说好的能力真能用上”\n")
 	return b.String()
+}
+
+// warnTee 把写出的告警行（⚠ 开头）收进 rep.Warnings，其余原样透传。
+// --json 时底层是 io.Discard：告警不能跟着被吞——文档让 agent 用 warnings 字段判 setup 成败。
+type warnTee struct {
+	w   io.Writer
+	rep *setupReport
+	buf string
+}
+
+func (t *warnTee) Write(p []byte) (int, error) {
+	t.buf += string(p)
+	for {
+		i := strings.IndexByte(t.buf, '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimRight(t.buf[:i], "\r")
+		t.buf = t.buf[i+1:]
+		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "⚠") {
+			t.rep.Warnings = append(t.rep.Warnings, strings.TrimSpace(strings.TrimPrefix(s, "⚠")))
+		}
+	}
+	if t.w != nil {
+		_, _ = t.w.Write(p)
+	}
+	return len(p), nil
 }
 
 // setupReport setup 的结构化结果（--json）。
