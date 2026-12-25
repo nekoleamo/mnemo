@@ -60,7 +60,7 @@ func (c *Client) Unconfigured() bool {
 func (c *Client) Model() string { return c.model }
 
 // WithKey 设置 Bearer 令牌（链式，保持 New 的签名不变）。
-// 只从环境变量读（MNEMO_EMBED_KEY），绝不写进库、不打印。
+// 只从环境变量读（变量名由 embed_key_env 指定，默认 MNEMO_EMBED_KEY），绝不写进库、不打印。
 func (c *Client) WithKey(key string) *Client {
 	c.key = strings.TrimSpace(key)
 	return c

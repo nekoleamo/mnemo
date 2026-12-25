@@ -439,6 +439,31 @@ func TestSetupProEmbeddingFlags(t *testing.T) {
 	if strings.Contains(strings.Join(rep3.Warnings, " | "), "key **未设置**") {
 		t.Fatalf("自定义 --embed-key-env 已设 key 时不该报未设置：%v", rep3.Warnings)
 	}
+
+	// 6) 环境变量 MNEMO_EMBED_KEY_ENV 覆盖变量名（与 modelcfg 同源）
+	home6 := t.TempDir()
+	t.Setenv("HOME", home6)
+	t.Setenv("MNEMO_EMBED_KEY", "")
+	t.Setenv("MNEMO_EMBED_KEY_ENV", "MY_EMBED_KEY")
+	t.Setenv("MY_EMBED_KEY", "sk-custom")
+	cmd4 := rootCmd()
+	var outBuf4, errBuf4 bytes.Buffer
+	cmd4.SetOut(&outBuf4)
+	cmd4.SetErr(&errBuf4)
+	cmd4.SetArgs([]string{"setup", "--db", filepath.Join(home6, "db", "mnemo.db"), "--json",
+		"--no-mcp", "--no-hook", "--tier", "pro",
+		"--embed-url", "https://api.example.com/v1", "--embed-model", "bge-m3"})
+	if err := cmd4.Execute(); err != nil {
+		t.Fatalf("setup --json(env key env): %v\n%s", err, errBuf4.String())
+	}
+	var rep4 setupReport
+	if err := json.Unmarshal(outBuf4.Bytes(), &rep4); err != nil {
+		t.Fatalf("stdout 不是纯 JSON：%v\n%s", err, outBuf4.String())
+	}
+	if strings.Contains(strings.Join(rep4.Warnings, " | "), "key **未设置**") {
+		t.Fatalf("MNEMO_EMBED_KEY_ENV 覆盖后已设 key 不该报未设置：%v", rep4.Warnings)
+	}
+	t.Setenv("MNEMO_EMBED_KEY_ENV", "")
 }
 
 // TestDoctorWarnsProEmbeddingUnreachable pro 档但服务连不通 = 召回静默退化，doctor 必须报。
