@@ -156,7 +156,7 @@ func maintainCmd() *cobra.Command {
 			}
 			beforeIDs := snapshotSessionIDs(db)
 			for _, s := range srcs {
-				if s.Kind != "jsonl" {
+				if s.Kind != "jsonl" || !s.Enabled {
 					continue
 				}
 				st, err := runIndexSource(db, s.ID, s.Root)
@@ -498,7 +498,7 @@ func runCaptureOnly(db *store.DB, out io.Writer) (time.Time, string, int, error)
 	before := snapshotSessionIDs(db)
 	var notes []string
 	for _, s := range srcs {
-		if s.Kind != "jsonl" {
+		if s.Kind != "jsonl" || !s.Enabled {
 			continue
 		}
 		st, err := runIndexSource(db, s.ID, s.Root)

@@ -25,9 +25,10 @@ var InlineMax = 2 * 1024
 
 // Source 采集源。
 type Source struct {
-	ID   string
-	Kind string
-	Root string
+	ID      string
+	Kind    string
+	Root    string
+	Enabled bool
 }
 
 // SessionRow 会话索引行。

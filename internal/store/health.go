@@ -118,7 +118,7 @@ func (d *DB) MetaSet(key, value string) error {
 
 // SourcesAll 列出全部采集源（维护入口用：它需要 kind/root，而 SourceHealth 只带健康度）。
 func (d *DB) SourcesAll() ([]Source, error) {
-	rows, err := d.r[0].Query(`SELECT id, kind, root FROM sources ORDER BY id`)
+	rows, err := d.r[0].Query(`SELECT id, kind, root, enabled FROM sources ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -126,9 +126,11 @@ func (d *DB) SourcesAll() ([]Source, error) {
 	var out []Source
 	for rows.Next() {
 		var s Source
-		if err := rows.Scan(&s.ID, &s.Kind, &s.Root); err != nil {
+		var enabled int
+		if err := rows.Scan(&s.ID, &s.Kind, &s.Root, &enabled); err != nil {
 			return nil, err
 		}
+		s.Enabled = enabled == 1
 		out = append(out, s)
 	}
 	return out, rows.Err()

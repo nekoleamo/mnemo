@@ -73,3 +73,33 @@ func TestHealthSnapshot(t *testing.T) {
 type errStatusForTest struct{}
 
 func (errStatusForTest) Error() string { return "模拟索引失败" }
+
+// TestSourcesAllReportsEnabled 批 3（2026-12-25）：SourcesAll 要带 enabled，
+// 索引循环靠它跳过停用源（否则停用源游标仍被推进，重新启用后静默漏索引）。
+func TestSourcesAllReportsEnabled(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.UpsertSource(Source{ID: "pi", Kind: "jsonl", Root: "/tmp/x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertSource(Source{ID: "claude", Kind: "jsonl", Root: "/tmp/y"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.SetSourceEnabled("claude", false); err != nil || !ok {
+		t.Fatalf("停用失败：%v ok=%v", err, ok)
+	}
+	srcs, err := db.SourcesAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, s := range srcs {
+		got[s.ID] = s.Enabled
+	}
+	if !got["pi"] || got["claude"] {
+		t.Fatalf("Enabled 不对：%+v", got)
+	}
+}

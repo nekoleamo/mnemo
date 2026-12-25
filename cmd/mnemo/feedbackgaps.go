@@ -204,6 +204,10 @@ func zeroHitGaps(db *store.DB, days, top, minTimes int, project string, includeP
 		where, other = `mode = 'inject'`, `mode NOT IN ('inject','inject_skip','doc','ent')`
 	case store.EntranceActive:
 		where, other = `mode NOT IN ('inject','inject_skip','doc','ent')`, `mode = 'inject'`
+	case store.EntranceAll:
+		// 批 3（2026-12-25）：entrance=all 以前落入默认不分支 → 1=1，把从未发送的 inject_skip
+		// 也当成了零命中查询；这里显式排除，并在 other 里报出被排掉的行数。
+		where, other = `mode NOT IN ('inject_skip')`, `mode = 'inject_skip'`
 	}
 	q := `SELECT COALESCE(q,''), COUNT(*), COALESCE(MAX(project),''), MAX(ts), COALESCE(MAX(mode),'')
 		FROM query_log WHERE result_n = 0 AND ts >= ?1 AND COALESCE(q,'') <> '' AND ` + where

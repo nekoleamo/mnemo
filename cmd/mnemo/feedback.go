@@ -346,7 +346,7 @@ func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook
 	}
 	var events, sessions int
 	for _, s := range srcs {
-		if s.Kind != "jsonl" {
+		if s.Kind != "jsonl" || !s.Enabled {
 			continue
 		}
 		st, err := runIndexSource(db, s.ID, s.Root)
@@ -366,6 +366,7 @@ func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook
 	after, err := db.NotIndexedSessions(since, hook)
 	if err != nil {
 		after = before
+		fmt.Fprintf(os.Stderr, "预索引：统计未索引会话失败（%v），「救回」数字不可信\n", err)
 	}
 	if !asJSON {
 		fmt.Fprintf(out, "预索引完成：新增会话 %d / 事件 %d · 未索引 %d → %d（救回 %d 个会话）\n",

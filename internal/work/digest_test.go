@@ -19,7 +19,7 @@ func TestQueryLogAndBrief(t *testing.T) {
 	for _, q := range []struct {
 		ts   int64
 		mode string
-	}{{now - 3000, "recall"}, {now - 2000, "context"}, {now - 1000, "inject"}} {
+	}{{now - 3000, "recall"}, {now - 2000, "context"}, {now - 1000, "inject"}, {now - 500, "inject_skip"}} {
 		if _, err := db.W().Exec(`INSERT INTO query_log(ts, mode, q, result_n, bytes, latency_ms)
 			VALUES (?,?,?,?,?,?)`, q.ts, q.mode, "查询原文", 3, 800, 12); err != nil {
 			t.Fatal(err)
@@ -35,7 +35,7 @@ func TestQueryLogAndBrief(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(rows) != 4 {
-		t.Fatalf("应有 4 条（query_log 3 + inject_log 1），实际 %d", len(rows))
+		t.Fatalf("应有 4 条（query_log 3 条非 inject_skip + inject_log 1），实际 %d", len(rows))
 	}
 	if rows[0].Mode != "inject" || rows[0].TS != now {
 		t.Fatalf("应按时间倒序、inject 排最前：%+v", rows[0])

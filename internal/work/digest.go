@@ -45,6 +45,7 @@ func QueryLog(db *store.DB, limit int) ([]LogRow, error) {
 	rows, err := db.R().Query(`
 		SELECT ts, mode, COALESCE(bytes,0), COALESCE(result_n,0), COALESCE(latency_ms,0), COALESCE(q,'')
 		FROM query_log
+		WHERE COALESCE(mode,'') <> 'inject_skip'
 		UNION ALL
 		SELECT ts, 'inject' AS mode, COALESCE(bytes,0), 0 AS result_n, 0 AS latency_ms, '' AS q
 		FROM inject_log

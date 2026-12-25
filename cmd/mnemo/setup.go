@@ -96,7 +96,7 @@ func setupCmd() *cobra.Command {
 					return err
 				}
 				for _, s := range srcs {
-					if s.Kind != "jsonl" {
+					if s.Kind != "jsonl" || !s.Enabled {
 						continue
 					}
 					st, err := runIndexSource(db, s.ID, s.Root)
