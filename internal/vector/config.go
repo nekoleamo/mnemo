@@ -42,11 +42,12 @@ func ResolveConfig(db *store.DB) Config {
 		}
 		return strings.TrimSpace(v)
 	}
-	cfg := Config{Key: strings.TrimSpace(getenv("MNEMO_EMBED_KEY"))}
+	cfg := Config{}
 	cfg.KeyEnv = meta("embed_key_env")
 	if cfg.KeyEnv == "" {
 		cfg.KeyEnv = "MNEMO_EMBED_KEY"
 	}
+	cfg.Key = strings.TrimSpace(getenv(cfg.KeyEnv))
 
 	if v := strings.TrimSpace(getenv("MNEMO_EMBED_URL")); v != "" {
 		cfg.URL, cfg.URLFrom = v, "env"

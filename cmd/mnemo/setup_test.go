@@ -392,6 +392,53 @@ func TestSetupProEmbeddingFlags(t *testing.T) {
 	if !strings.Contains(joined, "key **未设置**") {
 		t.Fatalf("--json warnings 应含 key 未设置告警：%s", joined)
 	}
+
+	// 4) --json + key 已设置：同级缩进的「key 已设置」不能混进任何 warning
+	home4 := t.TempDir()
+	t.Setenv("HOME", home4)
+	t.Setenv("MNEMO_EMBED_KEY", "sk-test-set")
+	cmd2 := rootCmd()
+	var outBuf2, errBuf2 bytes.Buffer
+	cmd2.SetOut(&outBuf2)
+	cmd2.SetErr(&errBuf2)
+	cmd2.SetArgs([]string{"setup", "--db", filepath.Join(home4, "db", "mnemo.db"), "--json",
+		"--no-mcp", "--no-hook", "--tier", "pro",
+		"--embed-url", "https://api.example.com/v1", "--embed-model", "bge-m3"})
+	if err := cmd2.Execute(); err != nil {
+		t.Fatalf("setup --json(key set): %v\n%s", err, errBuf2.String())
+	}
+	var rep2 setupReport
+	if err := json.Unmarshal(outBuf2.Bytes(), &rep2); err != nil {
+		t.Fatalf("stdout 不是纯 JSON：%v\n%s", err, outBuf2.String())
+	}
+	joined2 := strings.Join(rep2.Warnings, " | ")
+	if strings.Contains(joined2, "key 已设置") || strings.Contains(joined2, "key **未设置**") {
+		t.Fatalf("key 已设置时不该出现 key 相关告警：%s", joined2)
+	}
+
+	// 5) 自定义 --embed-key-env：key 从解析出的环境变量名读（不是写死 MNEMO_EMBED_KEY）
+	home5 := t.TempDir()
+	t.Setenv("HOME", home5)
+	t.Setenv("MNEMO_EMBED_KEY", "")
+	t.Setenv("MY_EMBED_KEY", "sk-custom")
+	cmd3 := rootCmd()
+	var outBuf3, errBuf3 bytes.Buffer
+	cmd3.SetOut(&outBuf3)
+	cmd3.SetErr(&errBuf3)
+	cmd3.SetArgs([]string{"setup", "--db", filepath.Join(home5, "db", "mnemo.db"), "--json",
+		"--no-mcp", "--no-hook", "--tier", "pro",
+		"--embed-url", "https://api.example.com/v1", "--embed-model", "bge-m3",
+		"--embed-key-env", "MY_EMBED_KEY"})
+	if err := cmd3.Execute(); err != nil {
+		t.Fatalf("setup --json(custom key env): %v\n%s", err, errBuf3.String())
+	}
+	var rep3 setupReport
+	if err := json.Unmarshal(outBuf3.Bytes(), &rep3); err != nil {
+		t.Fatalf("stdout 不是纯 JSON：%v\n%s", err, outBuf3.String())
+	}
+	if strings.Contains(strings.Join(rep3.Warnings, " | "), "key **未设置**") {
+		t.Fatalf("自定义 --embed-key-env 已设 key 时不该报未设置：%v", rep3.Warnings)
+	}
 }
 
 // TestDoctorWarnsProEmbeddingUnreachable pro 档但服务连不通 = 召回静默退化，doctor 必须报。
