@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -154,6 +155,35 @@ func TestSetupNoMCP(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "mcp-adapter.json")); !os.IsNotExist(err) {
 		t.Fatalf("--no-mcp 不该写配置：%v", err)
+	}
+}
+
+// TestSetupJSONStdoutClean --json 时 stdout 只能有一份可解析 JSON：
+// 钩子/技能安装输出（installInjectHook/installClaudeHook/installSkill）以前直接传 out，
+// 会打在 JSON 前面把 stdout 污染掉（2026-12-25 审查 high）。
+func TestSetupJSONStdoutClean(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_AUTODETECT", "0")
+	// 让三条安装分支都真的打印（pi + Claude Code 目录都在）
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(home, "db", "mnemo.db")
+	cmd := rootCmd()
+	var outBuf, errBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetErr(&errBuf)
+	cmd.SetArgs([]string{"setup", "--db", dbPath, "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("setup --json: %v\n%s", err, errBuf.String())
+	}
+	var rep setupReport
+	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
+		t.Fatalf("stdout 不是纯 JSON（有 prose 混进来）：%v\n%s", err, outBuf.String())
 	}
 }
 

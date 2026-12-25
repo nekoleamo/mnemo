@@ -198,14 +198,14 @@ func setupCmd() *cobra.Command {
 			if noHook {
 				fmt.Fprintln(tx, "跳过注入钩子（--no-hook）")
 			} else {
-				if err := installInjectHook(out, home, dbPath, dry, forceHook); err != nil {
+				if err := installInjectHook(tx, home, dbPath, dry, forceHook); err != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("注入钩子: %v", err))
 					fmt.Fprintf(tx, "⚠ 注入钩子未安装：%v\n", err)
 				}
 				// 3.6) Claude Code 的钩子：那一边没有 extensions 目录，只有 settings.json 里的
 				//      hooks（shell 命令 + stdin JSON）。早先那套系统退役后这里一直是空的 ——
 				//      也就是“在 Claude Code 里记忆不会自动来”。
-				if err := installClaudeHook(out, home, dbPath, exe, dry); err != nil {
+				if err := installClaudeHook(tx, home, dbPath, exe, dry); err != nil {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("Claude Code 钩子: %v", err))
 					fmt.Fprintf(tx, "⚠ Claude Code 注入钩子未安装：%v\n", err)
 				}
@@ -215,7 +215,7 @@ func setupCmd() *cobra.Command {
 			//      早先那套记忆系统靠两个技能补这一块，退役时一起删了 —— 现在随二进制发布。
 			//      它与钩子**不是一回事**：`--no-hook` 只该跳过“每轮自动注入”，不该连
 			//      “什么时候该查历史”的说明也不装（2026-11-29：技能升级因此跑不动）。
-			if err := installSkill(out, home, dry, forceHook); err != nil {
+			if err := installSkill(tx, home, dry, forceHook); err != nil {
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("技能: %v", err))
 				fmt.Fprintf(tx, "⚠ mnemo 技能未安装：%v\n", err)
 			}
