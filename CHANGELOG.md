@@ -7,6 +7,17 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## v0.5.17 · 2026-12-26
+
+发布说明：`docs/releases/v0.5.17.md`。**schema 仍为 v24**（无需迁移）。这一版修配置/输出与采集口径：
+
+- `setup`：embedding key 按 `embed_key_env` 指定的变量名读取（`MNEMO_EMBED_KEY_ENV` 环境覆盖，与 `modelcfg.Get` 同源）；
+  key 未设置告警只在 `cfg.Remote() && Configured()` 时报，带 `⚠` 前缀并入 warnings；`--json` 时输出纯 JSON（告警进 `warnings` 字段并去重）；
+  探测尊重 `MNEMO_AUTODETECT`；`warnTee` 续行并入与 `Flush` 补齐
+- 采集/反馈：`--entrance all` 与非空分支同口径说明（`inject_skip` 排除）；索引循环跳过停用源（`SourcesAll` 带 `Enabled`）；
+  `maintain` 停用源写 `capNote`；`--entrance` 帮助补注
+- 诊断/脚本：三处脚本 SQLite URI 路径编码；`docs/命令参考.md` 注明 `all` 不含 `inject_skip`
+
 ## v0.5.16 · 2026-12-19
 
 发布说明：`docs/releases/v0.5.16.md`。**schema 仍为 v24**（无需迁移）。这一版补齐注入判别片段/标题测量质量，
@@ -61,57 +72,6 @@
 **地板**：发版后已用发布产物重钉（2026-12-17 20:52，`mnemo v0.5.15 / 95f3d00`，快照 `bench-auto-20261217-203757-27061.db`，
 9 套 × 2 档 52 行）——与 12-17 02:33 那份（dirty 构建）逐格相同，详见 `docs/实测与基线.md`。
 
-## v0.5.14 · 2026-12-16
-
-发布说明：`docs/releases/v0.5.14.md`。这一版**没有 Go 代码改动**（检索算法、库结构、产物形态与
-v0.5.13 逐字相同，schema 仍 v23）：只把发布链的一批真缺陷放出来 —— 上一版实发时国内镜像
-建出的 tag 落在旧提交上、Gitee 令牌两次以不该有的形态出现在 URL/argv 里、refs 镜像会把
-远端独有 tag（连同它的 Release 与附件）静默删掉。
-
-**发布链（维护者用，2026-12-15 补跑 v0.5.13 的四渠道时现场踩出来的）**
-
-- **CI 里两个镜像 job 不再抢跑**：`mirror-gitee` 现在依赖 `mirror-repos` —— 以前两个都只
-  `needs: release`，于是并行：附件 job 建 Gitee Release 时，Gitee 会把 tag 造在它当时的默认
-  分支头上，1 秒后 refs 镜像推同名 tag 被 `reference already exists` 拒掉（Gitee 不接受 force
-  覆盖已存在的 tag）→ 清单步不跑，而国内用户按 tag 取到的是上一版代码（v0.5.13 实发就是这样）。
-  refs 步还加了一道守卫：本地有同名 tag 而对象不同时先删再推（远端独有的 tag 不碰）。
-- **`$name` 紧跟全角标点在 `set -u` 下会直接挂掉**：UTF-8 locale 里 bash 允许多字节字节进标识符，
-  `echo "…：$shown_url（GitHub 侧…"` 不是打印文案而是 `dst▯: unbound variable` —— 错误分支自己先炸，
-  把要给人看的那句话吞掉。四例已改花括号（`mirror-manifests.sh` 的无写权限与 --dry 分支、
-  `gen-packaging.sh` 的 `--mirror` 报错、`mirror-gitee.sh` 的清理日志），并在 ci.yml 里按形状
-  扫一遗（shellcheck 与 `bash -n` 看不出来）。
-- **`mirror-manifests.sh` 不带 `--dir` 时拿不到 release**：从 `origin` 推导仓坐标的正则里
-  `\.git` 会被贪婪捕获组吃掉（`[^/]+` 能吃 `mnemo.git`），于是本地跑的是
-  `gh release download <tag> --repo owner/name.git` → `release not found`（CI 有 `GITHUB_REPOSITORY`
-  所以看不出来）。现在显式剥后缀。
-- **refs 镜像不再剪远端独有的 tag**（真 git 2.54 本地裸仓实测）：上面那句「远端独有的 tag 不碰」
-  在一条 push 同时带 heads+tags 两个 refspec 加 `--prune` 时并不成立 —— `--prune` 按 refspec 的
-  **目标**匹配，于是远端独有的 tag 被静默 `[deleted]`；在 Gitee 上这等于连带删掉它的 Release
-  与全部附件，而且整条路径绕过「API 确认没挂 Release 才允许删」的守卫。现在分两条 push，`--prune`
-  只跟 heads（分支照旧对齐）。代价：Gitee 上退休的 tag 不再自动清理，要删得手工
-  `git push <gitee-remote> :refs/tags/<t>`。顺手补两个口径：① 鉴权失败也可能被伪装成「没有
-  Release」，所以首次要删之前先 GET `/user` 确认令牌可用（常规路径不产生额外调用）；② 真令牌
-  实测 Gitee 对没有 Release 的 tag 返回的是 **200 + body `null`**（不是 404），判据改成「200 且
-  `null` 或 404」才视为无 Release，其余（401/5xx/000/200 带对象）一律拒删。
-- **Gitee API 令牌不再进 URL query**：`release.yml` 的 refs 步与 `mirror-gitee.sh` 改用
-  `Authorization: Bearer`（真令牌实测 200/401），令牌经 curl `--config -` 从 stdin 下发（既不落
-  服务端/代理访问日志，也不进 `ps` 可见的 argv）；`mirror-manifests.sh` 的 Basic 串改成
-  `gitee_git` 内 `local` 现算，不再常驻 shell 变量。
-- **发版镜像的 Gitee 令牌不再进 URL、也不再进 argv**：`release.yml` 的 refs 步与
-  `mirror-manifests.sh` 改经 `GIT_CONFIG_COUNT/KEY_0/VALUE_0` 下发 `Authorization: Basic`
-  （`git -c` 会把含令牌的 key=value 曝在进程命令行里）；缺令牌的报错文案改成如实说
-  「三仓代码/清单镜像与附件镜像均未跑」（mirror-gitee 已依赖 mirror-repos）。
-- **`mirror-gitee.sh` 令牌与外部输入的加固**：令牌格式守卫改成白名单（只认 `[0-9A-Za-z]`，
-  tab 等其余元字符一并拒）并下沉到 `api_curl` 这个唯一出口（此前只在 `need_token`，新增带令牌的
-  调用路径会静默漏防）；`prune_foreign` 拿到非数字 release id 时从「告警后跳过」改为 fail-closed
-  退出；`safe_echo` 剔除控制字符、截断并中和 `::`（Actions runner 会解析 `::word::` 工作流命令），
-  所有外部返回的 id / tag / 附件名在告警与日志里回显都走它。
-
-**地板**：发版当日已重钉（2026-12-16 02:16，`v0.5.14 / a78662b`，快照
-`bench-auto-20261216-020208-68608.db`，9 套 × 2 档 52 行）。Go 代码与 v0.5.13 逐字相同，
-差异全归语料增长：`en-80` base `@1` 39→38、`en-holdout` base `@8` 41→43 / pro `@8` 48→49、
-`needles-950` 两档 `@3/@8` 635/637→639/641、`multi-pages` 两档 `R@8` 各 +0.01、
-`paraphrase-60` base `@8` 14→15；其余逐位不动。详见 `docs/实测与基线.md`。
 ## 差账：别拿错数当基线
 
 - **LoCoMo `@1 323→482` 是假的**。v0.4.4 记的那笔外部集收益来自**覆盖率跨查询串味 bug**
@@ -120,10 +80,11 @@ v0.5.13 逐字相同，schema 仍 v23）：只把发布链的一批真缺陷放�
 - 同一批里 LME raw `27→30` 同样被证伪（v0.5.0 已就地标注）。两笔都在 v0.5.0 的「把 v0.4.4 的
   两笔外部集收益证伪并写回去」里结清。
 
-## 历史版本一览（v0.5.13 及更早）
+## 历史版本一览（v0.5.14 及更早）
 
 | 版本 | 日期 | 一句话 |
 |---|---|---|
+| v0.5.14 | 2026-12-16 | 发布链修复（无 Go 代码改动）：CI 两个镜像 job 串行、`$name` 全角标点下 `set -u` 崩、`mirror-manifests.sh` 剥 `.git` 后缀、refs 镜像不再剪远端独有 tag；详见 `docs/releases/v0.5.14.md` |
 | v0.5.13 | 2026-12-15 | 文档修正与发布链安全修复：README/英文页 MCP 绝对路径示例、`mirror-manifests.sh` 六处修（Gitee 令牌不串仓、镜像基址分离、authority 精确判据、去凭据 URL、临时仓清理、空仓库预检）、GitHub tap/bucket 补跑入口与四渠道矩阵；详见 `docs/releases/v0.5.13.md` |
 | v0.5.12 | 2026-12-13 | 评测口径与排除表的安全护栏：`--exclude-since` 配 `--mode` 必须 `since-` 开头（破坏性）、体检/趋势/文档表只认默认 mode、`bench verify --append-excludes` 与 `--archive-excludes`、`SlimIndex()` 触发器自修；详见 `docs/releases/v0.5.12.md` |
 | v0.5.11 | 2026-12-12 | `mnemoapi` 薄门面 + `SlimIndex()` 可选瘦身；`--exclude-since` 不污染地板、排除表与真值护栏、`doctor` 污染体检窗口修复、备份不互相覆盖 |
