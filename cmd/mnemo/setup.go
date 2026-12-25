@@ -50,7 +50,7 @@ func setupCmd() *cobra.Command {
 			if asJSON {
 				tx = io.Discard
 			}
-			tx = &warnTee{w: tx, rep: &rep}
+			iw := &warnTee{w: tx, rep: &rep}
 			// 索引是一次性重活：与小页缓存一起压峰值 RSS（与 index 命令同一套）
 			debug.SetMemoryLimit(64 << 20)
 			store.WriteCacheKB = 8192
@@ -72,6 +72,7 @@ func setupCmd() *cobra.Command {
 			have := map[string]bool{}
 			for _, s := range before {
 				have[s.ID] = true
+				rep.Sources = append(rep.Sources, s.ID+"（已登记）")
 			}
 			var harnesses []detect.Harness
 			if !autodetectOff() {
@@ -79,7 +80,6 @@ func setupCmd() *cobra.Command {
 			}
 			for _, h := range harnesses {
 				if have[h.ID] {
-					rep.Sources = append(rep.Sources, h.ID+"（已登记）")
 					continue
 				}
 				if dry {
@@ -93,9 +93,8 @@ func setupCmd() *cobra.Command {
 				fmt.Fprintf(tx, "登记采集源：%s（%s）\n", h.Label, h.Root)
 				rep.Sources = append(rep.Sources, h.ID)
 			}
-			if len(rep.Sources) == 0 {
-				fmt.Fprintln(tx, "⚠ 没探测到任何已知 harness 的会话目录。")
-				fmt.Fprintln(tx, "  可用 mnemo init --pi-root <目录> / --claude-root <目录> 显式指定。")
+			if len(rep.Sources) == 0 && !autodetectOff() {
+				warnf(&rep, tx, "没探测到任何已知 harness 的会话目录。可用 mnemo init --pi-root <目录> / --claude-root <目录> 显式指定。")
 			}
 
 			// 2) 首索引（增量语义：重复跑不会重复写）
@@ -151,6 +150,7 @@ func setupCmd() *cobra.Command {
 				}
 			}
 			embedNote := setupEmbedNote(db, dry)
+			rep.Warnings = append(rep.Warnings, embedNoteWarnings(embedNote)...)
 
 			// 3) MCP 配置（幂等合并 + 备份）
 			//
@@ -161,7 +161,7 @@ func setupCmd() *cobra.Command {
 			if herr != nil {
 				// 家目录读不到时后面的钩子/技能/安装位全都会写到错地方，不能当没事：
 				// 以前这里是 `home, _ :=`，守卫被丢掉了（2026-12-08 审查）。
-				fmt.Fprintf(tx, "⚠ 读不到家目录（%v）：钩子/技能/安装位的路径可能不对，建议显式给 MNEMO_HOME 后重跑\n", herr)
+				warnf(&rep, tx, "读不到家目录（%v）：钩子/技能/安装位的路径可能不对，建议显式给 MNEMO_HOME 后重跑", herr)
 			}
 			exe := resolveInstallBin(home)
 			switch self, err := os.Executable(); {
@@ -171,8 +171,7 @@ func setupCmd() *cobra.Command {
 				// 但调用方**显式指定**安装位时要跳过这条：`install.sh` 就是
 				// `MNEMO_SETUP_BIN=$PREFIX/mnemo $PREFIX/mnemo setup`，此时 self == exe 是预期
 				// （2026-12-09 实测：v0.5.5 安装时每次都会打这条假警告）。
-				fmt.Fprintf(tx, "⚠ 找不到安装位（PATH 与 %s/.local/bin 都没有 mnemo），MCP 配置与钩子会指向当前进程 %s\n"+
-					"  在用开发构建时请显式指定：`MNEMO_SETUP_BIN=<安装位> mnemo setup`（或先把 mnemo 装进 PATH）\n", home, exe)
+				warnf(&rep, tx, "找不到安装位（PATH 与 %s/.local/bin 都没有 mnemo），MCP 配置与钩子会指向当前进程 %s；在用开发构建时请显式指定：MNEMO_SETUP_BIN=<安装位> mnemo setup（或先把 mnemo 装进 PATH）", home, exe)
 			case err == nil && self != "" && !sameFile(self, exe):
 				fmt.Fprintf(tx, "入口：MCP 配置与钩子写安装位 %s（当前进程 %s 是开发构建，不进真机链路）\n", exe, self)
 			}
@@ -183,7 +182,7 @@ func setupCmd() *cobra.Command {
 					res := mergeMCPConfig(p, exe, dbPath, dry)
 					switch {
 					case res.Err != nil:
-						fmt.Fprintf(tx, "⚠ MCP 配置 %s 未改：%v\n", p.Path, res.Err)
+						warnf(&rep, tx, "MCP 配置 %s 未改：%v", p.Path, res.Err)
 					case res.Changed:
 						if dry {
 							fmt.Fprintf(tx, "（dry）会向 %s 写入 mnemo 条目\n", p.Path)
@@ -201,14 +200,14 @@ func setupCmd() *cobra.Command {
 			if noHook {
 				fmt.Fprintln(tx, "跳过注入钩子（--no-hook）")
 			} else {
-				if err := installInjectHook(tx, home, dbPath, dry, forceHook); err != nil {
-					fmt.Fprintf(tx, "⚠ 注入钩子未安装：%v\n", err)
+				if err := installInjectHook(iw, home, dbPath, dry, forceHook); err != nil {
+					warnf(&rep, tx, "注入钩子未安装：%v", err)
 				}
 				// 3.6) Claude Code 的钩子：那一边没有 extensions 目录，只有 settings.json 里的
 				//      hooks（shell 命令 + stdin JSON）。早先那套系统退役后这里一直是空的 ——
 				//      也就是“在 Claude Code 里记忆不会自动来”。
-				if err := installClaudeHook(tx, home, dbPath, exe, dry); err != nil {
-					fmt.Fprintf(tx, "⚠ Claude Code 注入钩子未安装：%v\n", err)
+				if err := installClaudeHook(iw, home, dbPath, exe, dry); err != nil {
+					warnf(&rep, tx, "Claude Code 注入钩子未安装：%v", err)
 				}
 			}
 
@@ -216,8 +215,8 @@ func setupCmd() *cobra.Command {
 			//      早先那套记忆系统靠两个技能补这一块，退役时一起删了 —— 现在随二进制发布。
 			//      它与钩子**不是一回事**：`--no-hook` 只该跳过“每轮自动注入”，不该连
 			//      “什么时候该查历史”的说明也不装（2026-11-29：技能升级因此跑不动）。
-			if err := installSkill(tx, home, dry, forceHook); err != nil {
-				fmt.Fprintf(tx, "⚠ mnemo 技能未安装：%v\n", err)
+			if err := installSkill(iw, home, dry, forceHook); err != nil {
+				warnf(&rep, tx, "mnemo 技能未安装：%v", err)
 			}
 
 			// 4) 体检结论（与 doctor 口径一致：数一遍库里的东西）
@@ -229,7 +228,7 @@ func setupCmd() *cobra.Command {
 			fmt.Fprintf(tx, "\n库：%s（schema v%d，tier=%s）\n", db.Path(), store.SchemaVersion, tierOf(db))
 			fmt.Fprintf(tx, "会话 %d · 事件 %d · 笔记 %d · 模板问 %d\n", rep.Sessions, rep.Events, rep.Notes, rep.Templates)
 			if rep.Sessions == 0 {
-				fmt.Fprintln(tx, "⚠ 还是没有会话：确认 harness 的会话目录存在，或用 mnemo init --pi-root 指过去。")
+				warnf(&rep, tx, "还是没有会话：确认 harness 的会话目录存在，或用 mnemo init --pi-root 指过去。")
 			}
 			fmt.Fprintln(tx, "下一步：")
 			fmt.Fprintln(tx, "  mnemo inject \"你的问题\"   # 手动看一眼召回")
@@ -239,6 +238,7 @@ func setupCmd() *cobra.Command {
 				fmt.Fprint(tx, embedNote)
 			}
 			if asJSON {
+				iw.Flush()
 				return json.NewEncoder(out).Encode(rep)
 			}
 			return nil
@@ -297,23 +297,54 @@ func setupEmbedNote(db *store.DB, dry bool) string {
 	return b.String()
 }
 
-// warnTee 把写出的告警行（⚠ 开头）收进 rep.Warnings，其余原样透传。
-// --json 时底层是 io.Discard：告警不能跟着被吞——文档让 agent 用 warnings 字段判 setup 成败。
-type warnTee struct {
-	w       io.Writer
-	rep     *setupReport
-	buf     string
-	cur     string
-	curOpen bool
+// warnf 把一条告警同时写给人看（⚠ 前缀）并记入 rep.Warnings（--json 的 warnings 字段）。
+// 多行提示要自己拼成一条再传——别指望从输出流里猜续行（会把进度行误并进告警）。
+func warnf(rep *setupReport, tx io.Writer, format string, args ...any) {
+	msg := strings.TrimSpace(fmt.Sprintf(format, args...))
+	if rep != nil {
+		rep.Warnings = append(rep.Warnings, msg)
+	}
+	if tx != nil {
+		_, _ = fmt.Fprintf(tx, "⚠ %s\n", msg)
+	}
 }
 
-func (t *warnTee) flushCur() {
-	if t.curOpen {
-		if s := strings.TrimSpace(t.cur); s != "" {
-			t.rep.Warnings = append(t.rep.Warnings, s)
+// embedNoteWarnings 从 setupEmbedNote 的说明文本里抽出以 ⚠ 开头的块（连同缩进续行）作为 warnings。
+func embedNoteWarnings(note string) []string {
+	var out []string
+	lines := strings.Split(note, "\n")
+	for i := 0; i < len(lines); i++ {
+		s := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(s, "⚠") {
+			continue
 		}
-		t.cur = ""
-		t.curOpen = false
+		parts := []string{strings.TrimSpace(strings.TrimPrefix(s, "⚠"))}
+		for j := i + 1; j < len(lines); j++ {
+			if lines[j] == "" || !strings.HasPrefix(lines[j], " ") {
+				break
+			}
+			if t := strings.TrimSpace(lines[j]); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		out = append(out, strings.Join(parts, " "))
+	}
+	return out
+}
+
+// warnTee 把以 ⚠ 开头的整行收进 rep.Warnings，其余原样透传。
+// --json 时底层是 io.Discard：告警不能跟着被吞——文档让 agent 用 warnings 字段判 setup 成败。
+// 只做整行捕获，不猜续行（普通进度行也带缩进，误并会把 warnings 弄脏）。
+type warnTee struct {
+	w   io.Writer
+	rep *setupReport
+	buf string
+}
+
+func (t *warnTee) capture(line string) {
+	s := strings.TrimSpace(line)
+	if strings.HasPrefix(s, "⚠") {
+		t.rep.Warnings = append(t.rep.Warnings, strings.TrimSpace(strings.TrimPrefix(s, "⚠")))
 	}
 }
 
@@ -326,27 +357,20 @@ func (t *warnTee) Write(p []byte) (int, error) {
 		}
 		line := strings.TrimRight(t.buf[:i], "\r")
 		t.buf = t.buf[i+1:]
-		s := strings.TrimSpace(line)
-		indented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
-		switch {
-		case strings.HasPrefix(s, "⚠"):
-			t.flushCur()
-			t.cur = strings.TrimSpace(strings.TrimPrefix(s, "⚠"))
-			t.curOpen = true
-		case s == "":
-			t.flushCur()
-		case t.curOpen && indented:
-			// 缩进续行并入当前告警（如「mnemo model set embed_url …」这类修复命令），
-			// 否则 agent 按 warnings 行动时拿不到可执行的改法
-			t.cur += " " + s
-		default:
-			t.flushCur()
-		}
+		t.capture(line)
 	}
 	if t.w != nil {
 		_, _ = t.w.Write(p)
 	}
 	return len(p), nil
+}
+
+// Flush 处理末尾没有换行的残余缓冲；编码 JSON 前调用，避免最后一条告警被丢。
+func (t *warnTee) Flush() {
+	if t.buf != "" {
+		t.capture(t.buf)
+		t.buf = ""
+	}
 }
 
 // setupReport setup 的结构化结果（--json）。

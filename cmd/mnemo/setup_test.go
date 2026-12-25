@@ -164,10 +164,10 @@ func TestSetupNoMCP(t *testing.T) {
 func TestSetupJSONStdoutClean(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("MNEMO_AUTODETECT", "0")
-	// 清掉会绕过 autodetectOff 的环境变量（sources 的 RootDir 优先取它们）
+	t.Setenv("MNEMO_AUTODETECT", "1")
+	// 环境变量覆盖的根目录指到不存在的路径（空串会回落默认 ~/.pi，隔离不了开发机）
 	for _, k := range []string{"MNEMO_PI_ROOT", "MNEMO_CLAUDE_ROOT", "MNEMO_CODEX_ROOT", "CODEX_HOME"} {
-		t.Setenv(k, "")
+		t.Setenv(k, filepath.Join(home, "no-such-"+k))
 	}
 	// 让三条安装分支都真的打印（pi + Claude Code 目录都在）
 	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
@@ -205,9 +205,9 @@ func TestSetupJSONStdoutClean(t *testing.T) {
 	if !strings.Contains(joined, "没探测到任何已知 harness") || !strings.Contains(joined, "还是没有会话") {
 		t.Fatalf("warnings 应包含探测/会话两条告警：%s", joined)
 	}
-	// 多行告警的缩进续行要并入同一条（修复命令不能丢）
+	// 探测告警自带的修复提示要保留在同一条里
 	if !strings.Contains(joined, "可用 mnemo init") {
-		t.Fatalf("告警续行应并入对应 warning：%s", joined)
+		t.Fatalf("告警应带可用 mnemo init 的提示：%s", joined)
 	}
 }
 
@@ -216,9 +216,9 @@ func TestSetupJSONStdoutClean(t *testing.T) {
 func TestSetupJSONWarningNoDuplicate(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("MNEMO_AUTODETECT", "0")
+	t.Setenv("MNEMO_AUTODETECT", "1")
 	for _, k := range []string{"MNEMO_PI_ROOT", "MNEMO_CLAUDE_ROOT", "MNEMO_CODEX_ROOT", "CODEX_HOME"} {
-		t.Setenv(k, "")
+		t.Setenv(k, filepath.Join(home, "no-such-"+k))
 	}
 	// 让 pi 的 MCP 配置文件读不出来 → mergeMCPConfig 走 Err 分支
 	adapter := filepath.Join(home, ".pi", "agent", "mcp-adapter.json")
@@ -252,6 +252,40 @@ func TestSetupJSONWarningNoDuplicate(t *testing.T) {
 	}
 	if nMCP != 1 {
 		t.Fatalf("MCP 失败告警应恰好 1 条，得到 %d 条：%v", nMCP, rep.Warnings)
+	}
+}
+
+// TestSetupJSONPrefixedSourceNoFalseWarn 库里有已登记源时（即使关掉自动探测）不该误报
+// 「没探测到任何已知 harness」，sources 里要如实列出已登记源。
+func TestSetupJSONPrefixedSourceNoFalseWarn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_AUTODETECT", "0")
+	dbPath := filepath.Join(home, "db", "mnemo.db")
+	sess := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(sess, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", sess); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	cmd := rootCmd()
+	var outBuf, errBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetErr(&errBuf)
+	cmd.SetArgs([]string{"setup", "--db", dbPath, "--json", "--no-mcp", "--no-hook"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("setup --json: %v\n%s", err, errBuf.String())
+	}
+	var rep setupReport
+	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
+		t.Fatalf("stdout 不是纯 JSON：%v\n%s", err, outBuf.String())
+	}
+	if len(rep.Sources) == 0 || !strings.Contains(strings.Join(rep.Sources, ","), "（已登记）") {
+		t.Fatalf("已登记源应列进 sources：%v", rep.Sources)
+	}
+	if strings.Contains(strings.Join(rep.Warnings, "|"), "没探测到任何已知 harness") {
+		t.Fatalf("已有登记源时不该误报没探测到 harness：%v", rep.Warnings)
 	}
 }
 
