@@ -18,7 +18,7 @@ func TestResolveEmbedPrecedence(t *testing.T) {
 
 	// 什么都没配 = 空（2026-11-28 把“作者本机 18201”这个默认值删了：
 	// 在别人的机器上它就是“pro 档开着、向量路每轮静默失败”）
-	for _, k := range []string{"MNEMO_EMBED_URL", "MNEMO_EMBED_MODEL", "MNEMO_EMBED_KEY_ENV"} {
+	for _, k := range []string{"MNEMO_EMBED_URL", "MNEMO_EMBED_MODEL", "MNEMO_EMBED_KEY_ENV", "MNEMO_EMBED_KEY"} {
 		t.Setenv(k, "")
 	}
 	cfg := ResolveEmbed(db)
@@ -27,6 +27,10 @@ func TestResolveEmbedPrecedence(t *testing.T) {
 	}
 	if cfg.URL != "" || cfg.Model != "" || cfg.URLFrom != "未配置" || cfg.ModelFrom != "未配置" {
 		t.Fatalf("未配置时的字段不对: %+v", cfg)
+	}
+	// KeyEnv 默认回退分支：没配 embed_key_env / MNEMO_EMBED_KEY_ENV 时用 MNEMO_EMBED_KEY，key 为空
+	if cfg.KeyEnv != "MNEMO_EMBED_KEY" || cfg.Key != "" {
+		t.Fatalf("未配置时 KeyEnv 应回退默认 MNEMO_EMBED_KEY 且 key 为空: %+v", cfg)
 	}
 
 	// 库里配了线上服务：跟着走
