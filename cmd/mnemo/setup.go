@@ -73,7 +73,11 @@ func setupCmd() *cobra.Command {
 			for _, s := range before {
 				have[s.ID] = true
 			}
-			for _, h := range detect.Existing() {
+			var harnesses []detect.Harness
+			if !autodetectOff() {
+				harnesses = detect.Existing()
+			}
+			for _, h := range harnesses {
 				if have[h.ID] {
 					rep.Sources = append(rep.Sources, h.ID+"（已登记）")
 					continue
@@ -296,9 +300,21 @@ func setupEmbedNote(db *store.DB, dry bool) string {
 // warnTee 把写出的告警行（⚠ 开头）收进 rep.Warnings，其余原样透传。
 // --json 时底层是 io.Discard：告警不能跟着被吞——文档让 agent 用 warnings 字段判 setup 成败。
 type warnTee struct {
-	w   io.Writer
-	rep *setupReport
-	buf string
+	w       io.Writer
+	rep     *setupReport
+	buf     string
+	cur     string
+	curOpen bool
+}
+
+func (t *warnTee) flushCur() {
+	if t.curOpen {
+		if s := strings.TrimSpace(t.cur); s != "" {
+			t.rep.Warnings = append(t.rep.Warnings, s)
+		}
+		t.cur = ""
+		t.curOpen = false
+	}
 }
 
 func (t *warnTee) Write(p []byte) (int, error) {
@@ -311,8 +327,20 @@ func (t *warnTee) Write(p []byte) (int, error) {
 		line := strings.TrimRight(t.buf[:i], "\r")
 		t.buf = t.buf[i+1:]
 		s := strings.TrimSpace(line)
-		if strings.HasPrefix(s, "⚠") {
-			t.rep.Warnings = append(t.rep.Warnings, strings.TrimSpace(strings.TrimPrefix(s, "⚠")))
+		indented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+		switch {
+		case strings.HasPrefix(s, "⚠"):
+			t.flushCur()
+			t.cur = strings.TrimSpace(strings.TrimPrefix(s, "⚠"))
+			t.curOpen = true
+		case s == "":
+			t.flushCur()
+		case t.curOpen && indented:
+			// 缩进续行并入当前告警（如「mnemo model set embed_url …」这类修复命令），
+			// 否则 agent 按 warnings 行动时拿不到可执行的改法
+			t.cur += " " + s
+		default:
+			t.flushCur()
 		}
 	}
 	if t.w != nil {

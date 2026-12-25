@@ -165,6 +165,10 @@ func TestSetupJSONStdoutClean(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("MNEMO_AUTODETECT", "0")
+	// 清掉会绕过 autodetectOff 的环境变量（sources 的 RootDir 优先取它们）
+	for _, k := range []string{"MNEMO_PI_ROOT", "MNEMO_CLAUDE_ROOT", "MNEMO_CODEX_ROOT", "CODEX_HOME"} {
+		t.Setenv(k, "")
+	}
 	// 让三条安装分支都真的打印（pi + Claude Code 目录都在）
 	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
 		t.Fatal(err)
@@ -200,6 +204,54 @@ func TestSetupJSONStdoutClean(t *testing.T) {
 	joined := strings.Join(rep.Warnings, " | ")
 	if !strings.Contains(joined, "没探测到任何已知 harness") || !strings.Contains(joined, "还是没有会话") {
 		t.Fatalf("warnings 应包含探测/会话两条告警：%s", joined)
+	}
+	// 多行告警的缩进续行要并入同一条（修复命令不能丢）
+	if !strings.Contains(joined, "可用 mnemo init") {
+		t.Fatalf("告警续行应并入对应 warning：%s", joined)
+	}
+}
+
+// TestSetupJSONWarningNoDuplicate 强制一条 MCP 失败分支：旧代码同时直接 append 与
+// warnTee 捕获会产生两条文案不同的告警；现在只应有一条（且不带旧前缀格式）。
+func TestSetupJSONWarningNoDuplicate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_AUTODETECT", "0")
+	for _, k := range []string{"MNEMO_PI_ROOT", "MNEMO_CLAUDE_ROOT", "MNEMO_CODEX_ROOT", "CODEX_HOME"} {
+		t.Setenv(k, "")
+	}
+	// 让 pi 的 MCP 配置文件读不出来 → mergeMCPConfig 走 Err 分支
+	adapter := filepath.Join(home, ".pi", "agent", "mcp-adapter.json")
+	if err := os.MkdirAll(adapter, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(home, "db", "mnemo.db")
+	cmd := rootCmd()
+	var outBuf, errBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetErr(&errBuf)
+	cmd.SetArgs([]string{"setup", "--db", dbPath, "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("setup --json: %v\n%s", err, errBuf.String())
+	}
+	var rep setupReport
+	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
+		t.Fatalf("stdout 不是纯 JSON：%v\n%s", err, outBuf.String())
+	}
+	nMCP := 0
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "MCP 配置") && strings.Contains(w, "未改") {
+			nMCP++
+		}
+		// 旧代码手工 append 的格式（"<Label>: <err>" / "注入钩子: <err>" …）不能再出现
+		for _, pre := range []string{"pi: ", "Claude Code: ", "注入钩子: ", "技能: "} {
+			if strings.HasPrefix(w, pre) {
+				t.Fatalf("出现旧的重复告警格式 %q：%v", pre, rep.Warnings)
+			}
+		}
+	}
+	if nMCP != 1 {
+		t.Fatalf("MCP 失败告警应恰好 1 条，得到 %d 条：%v", nMCP, rep.Warnings)
 	}
 }
 
