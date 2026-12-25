@@ -283,7 +283,7 @@ func setupEmbedNote(db *store.DB, dry bool) string {
 		b.WriteString("    mnemo model set embed_url http://127.0.0.1:18201   # 本地 llama.cpp / TEI / 任意 OpenAI 兼容\n")
 		b.WriteString("    mnemo model set embed_model <模型名>                # 必须与服务实际加载的一致\n")
 	}
-	if cfg.Remote() {
+	if cfg.Remote() && cfg.Configured() {
 		if cfg.Key == "" {
 			fmt.Fprintf(&b, "  ⚠ key **未设置**：线上服务会 401 → export %s=…（key 永不入库）\n", cfg.KeyEnv)
 		} else {

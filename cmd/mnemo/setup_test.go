@@ -289,6 +289,27 @@ func TestSetupJSONPrefixedSourceNoFalseWarn(t *testing.T) {
 	}
 }
 
+// TestEmbedNoteWarningsContinuationBoundary 续行只并「比 ⚠ 行缩进更深」的行：
+// 修复命令（4 空格）并入，同级缩进的「key 已设置」（2 空格）不能混进告警。
+func TestEmbedNoteWarningsContinuationBoundary(t *testing.T) {
+	note := "\nembedding：线上 http://x · m\n" +
+		"  ⚠ 还没配（没有内置默认值）—— 不配就不会有向量路：\n" +
+		"    mnemo model set embed_url http://127.0.0.1:18201\n" +
+		"    mnemo model set embed_model foo\n" +
+		"  key 已设置\n" +
+		"提示：doctor something\n"
+	ws := embedNoteWarnings(note)
+	if len(ws) != 1 {
+		t.Fatalf("应抽出 1 条告警：%v", ws)
+	}
+	if !strings.Contains(ws[0], "mnemo model set embed_url") || !strings.Contains(ws[0], "mnemo model set embed_model") {
+		t.Fatalf("修复命令续行应并入告警：%q", ws[0])
+	}
+	if strings.Contains(ws[0], "key 已设置") || strings.Contains(ws[0], "doctor something") {
+		t.Fatalf("同级/更浅缩进行不该混进告警：%q", ws[0])
+	}
+}
+
 // TestSetupProEmbeddingFlags pro 档的 embedding 目标必须能由 setup 一条命令配完。
 //
 // 2026-11-28 修的两件事：
@@ -313,8 +334,8 @@ func TestSetupProEmbeddingFlags(t *testing.T) {
 	if !strings.Contains(out, "embedding：线上 https://api.example.com/v1 · bge-m3") {
 		t.Fatalf("输出里应回显 embedding 目标：\n%s", out)
 	}
-	if !strings.Contains(out, "key **未设置**") {
-		t.Fatalf("线上服务缺 key 要提示：\n%s", out)
+	if !strings.Contains(out, "⚠ key **未设置**") {
+		t.Fatalf("已配线上服务且缺 key 时要带 ⚠ 提示：\n%s", out)
 	}
 	db, err := store.Open(dbPath)
 	if err != nil {
@@ -345,8 +366,8 @@ func TestSetupProEmbeddingFlags(t *testing.T) {
 	if !strings.Contains(out, "mnemo vector build") {
 		t.Fatalf("要给出建向量的下一步：\n%s", out)
 	}
-	if !strings.Contains(out, "key **未设置**") {
-		t.Fatalf("线上服务缺 key 要带 ⚠ 提示：\n%s", out)
+	if strings.Contains(out, "key **未设置**") {
+		t.Fatalf("没配任何目标时不该误报线上 key 缺失：\n%s", out)
 	}
 
 	// 3) --json：key 未设置的告警也要进 warnings（且同级缩进的「key 已设置」不混进告警）
