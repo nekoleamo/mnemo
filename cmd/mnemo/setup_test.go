@@ -370,7 +370,7 @@ func TestSetupProEmbeddingFlags(t *testing.T) {
 		t.Fatalf("没配任何目标时不该误报线上 key 缺失：\n%s", out)
 	}
 
-	// 3) --json：key 未设置的告警也要进 warnings（且同级缩进的「key 已设置」不混进告警）
+	// 3) --json：key 未设置的告警也要进 warnings
 	home3 := t.TempDir()
 	t.Setenv("HOME", home3)
 	t.Setenv("MNEMO_EMBED_KEY", "")
