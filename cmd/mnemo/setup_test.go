@@ -345,6 +345,32 @@ func TestSetupProEmbeddingFlags(t *testing.T) {
 	if !strings.Contains(out, "mnemo vector build") {
 		t.Fatalf("要给出建向量的下一步：\n%s", out)
 	}
+	if !strings.Contains(out, "key **未设置**") {
+		t.Fatalf("线上服务缺 key 要带 ⚠ 提示：\n%s", out)
+	}
+
+	// 3) --json：key 未设置的告警也要进 warnings（且同级缩进的「key 已设置」不混进告警）
+	home3 := t.TempDir()
+	t.Setenv("HOME", home3)
+	t.Setenv("MNEMO_EMBED_KEY", "")
+	cmd := rootCmd()
+	var outBuf, errBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetErr(&errBuf)
+	cmd.SetArgs([]string{"setup", "--db", filepath.Join(home3, "db", "mnemo.db"), "--json",
+		"--no-mcp", "--no-hook", "--tier", "pro",
+		"--embed-url", "https://api.example.com/v1", "--embed-model", "bge-m3"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("setup --json: %v\n%s", err, errBuf.String())
+	}
+	var rep setupReport
+	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
+		t.Fatalf("stdout 不是纯 JSON：%v\n%s", err, outBuf.String())
+	}
+	joined := strings.Join(rep.Warnings, " | ")
+	if !strings.Contains(joined, "key **未设置**") {
+		t.Fatalf("--json warnings 应含 key 未设置告警：%s", joined)
+	}
 }
 
 // TestDoctorWarnsProEmbeddingUnreachable pro 档但服务连不通 = 召回静默退化，doctor 必须报。

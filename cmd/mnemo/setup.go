@@ -285,7 +285,7 @@ func setupEmbedNote(db *store.DB, dry bool) string {
 	}
 	if cfg.Remote() {
 		if cfg.Key == "" {
-			fmt.Fprintf(&b, "  key **未设置**：线上服务会 401 → export %s=…（key 永不入库）\n", cfg.KeyEnv)
+			fmt.Fprintf(&b, "  ⚠ key **未设置**：线上服务会 401 → export %s=…（key 永不入库）\n", cfg.KeyEnv)
 		} else {
 			b.WriteString("  key 已设置\n")
 		}
@@ -319,13 +319,16 @@ func embedNoteWarnings(note string) []string {
 			continue
 		}
 		parts := []string{strings.TrimSpace(strings.TrimPrefix(s, "⚠"))}
+		lead := len(lines[i]) - len(strings.TrimLeft(lines[i], " \t"))
 		for j := i + 1; j < len(lines); j++ {
-			if lines[j] == "" || !strings.HasPrefix(lines[j], " ") {
+			if strings.TrimSpace(lines[j]) == "" {
 				break
 			}
-			if t := strings.TrimSpace(lines[j]); t != "" {
-				parts = append(parts, t)
+			jl := len(lines[j]) - len(strings.TrimLeft(lines[j], " \t"))
+			if jl <= lead { // 续行必须严格更深缩进（同级缩进是另一行提示，不是续行）
+				break
 			}
+			parts = append(parts, strings.TrimSpace(lines[j]))
 		}
 		out = append(out, strings.Join(parts, " "))
 	}
