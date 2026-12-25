@@ -18,7 +18,8 @@ func TestResolveEmbedPrecedence(t *testing.T) {
 
 	// 什么都没配 = 空（2026-11-28 把“作者本机 18201”这个默认值删了：
 	// 在别人的机器上它就是“pro 档开着、向量路每轮静默失败”）
-	for _, k := range []string{"MNEMO_EMBED_URL", "MNEMO_EMBED_MODEL", "MNEMO_EMBED_KEY_ENV", "MNEMO_EMBED_KEY"} {
+	for _, k := range []string{"MNEMO_EMBED_URL", "MNEMO_EMBED_MODEL", "MNEMO_EMBED_KEY_ENV", "MNEMO_EMBED_KEY",
+		"MY_EMBED_KEY", "OTHER_KEY"} {
 		t.Setenv(k, "")
 	}
 	cfg := ResolveEmbed(db)
