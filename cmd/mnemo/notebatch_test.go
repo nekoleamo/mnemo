@@ -1,0 +1,207 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
+
+// seedBatchNotes 造一批 pending 笔记：good（引文对得上）、bad（引文对不上）、nosrc（无来源会话）。
+func seedBatchNotes(t *testing.T, dbPath string) (good, bad, nosrc int64) {
+	t.Helper()
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var sid, quote string
+	if err := db.R().QueryRow(`SELECT id FROM sessions LIMIT 1`).Scan(&sid); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.R().QueryRow(`SELECT text FROM events WHERE session_id = ?1 AND length(text) > 20 LIMIT 1`, sid).Scan(&quote); err != nil {
+		t.Fatal(err)
+	}
+	good, err = db.AddNote(store.Note{Kind: "decision", State: "pending", Text: "沙箱里构建必失败",
+		SourceSession: sid, Quote: quote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, err = db.AddNote(store.Note{Kind: "decision", State: "pending", Text: "沙箱里可以直接跑构建",
+		SourceSession: sid, Quote: "这条原话根本不存在于会话里"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nosrc, err = db.AddNote(store.Note{Kind: "decision", State: "pending", Text: "手写结论不需要引文"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+// TestNoteAcceptBatchDryRunRollbackForce 批量 accept：dry-run 不写库；
+// 有引文对不上的条目时整批回滚；--force 才能接受并记未核验；重复跑幂等。
+func TestNoteAcceptBatchDryRunRollbackForce(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	good, bad, nosrc := seedBatchNotes(t, dbPath)
+	stateOf := func(id int64) (string, int64) {
+		db, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		n, err := db.NoteByID(id)
+		if err != nil || n == nil {
+			t.Fatalf("读笔记 #%d: %v", id, err)
+		}
+		return n.State, n.VerifiedAt
+	}
+
+	// dry-run（默认）：只打印预演，不写库
+	out, err := runCLI(t, "note", "accept", "--batch", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("batch dry-run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "dry-run") || !strings.Contains(out, "引文对不上来源会话") {
+		t.Fatalf("dry-run 应预演出每条的判定：\n%s", out)
+	}
+	for _, id := range []int64{good, bad, nosrc} {
+		if st, _ := stateOf(id); st != "pending" {
+			t.Fatalf("dry-run 不该写库：#%d 状态变成 %s", id, st)
+		}
+	}
+
+	// --apply：bad 引文对不上 → 整批回滚，全部仍 pending
+	out, err = runCLI(t, "note", "accept", "--batch", "--apply", "--db", dbPath)
+	if err == nil {
+		t.Fatalf("有引文对不上的条目时批量应失败：\n%s", out)
+	}
+	if !strings.Contains(out, "已回滚") {
+		t.Fatalf("失败要说明整批回滚：\n%s", out)
+	}
+	for _, id := range []int64{good, bad, nosrc} {
+		if st, _ := stateOf(id); st != "pending" {
+			t.Fatalf("回滚后 #%d 应仍 pending，得到 %s", id, st)
+		}
+	}
+
+	// --force：全部接受，bad 记为未核验（verified_at=0）
+	out, err = runCLI(t, "note", "accept", "--batch", "--apply", "--force", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("batch apply --force: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已接受 3 条") {
+		t.Fatalf("应接受 3 条：\n%s", out)
+	}
+	if st, v := stateOf(bad); st != "accepted" || v != 0 {
+		t.Fatalf("--force 接受应 accepted 且未核验：state=%s verified=%d", st, v)
+	}
+	if st, v := stateOf(good); st != "accepted" || v == 0 {
+		t.Fatalf("引文对得上的应 accepted 且写 verified_at：state=%s verified=%d", st, v)
+	}
+
+	// 幂等：再跑一次没有 pending，空操作成功
+	out, err = runCLI(t, "note", "accept", "--batch", "--apply", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("重复批量应幂等成功：%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "没有 pending 笔记") {
+		t.Fatalf("重复跑应提示没有 pending：\n%s", out)
+	}
+}
+
+// TestNoteRejectBatchDryRunAndApply 批量 reject：dry-run 不写库，--apply 写；重复跑幂等。
+func TestNoteRejectBatchDryRunAndApply(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	good, bad, nosrc := seedBatchNotes(t, dbPath)
+	out, err := runCLI(t, "note", "reject", "--batch", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("reject dry-run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "dry-run") {
+		t.Fatalf("reject 批量默认应 dry-run：\n%s", out)
+	}
+	db, _ := store.Open(dbPath)
+	defer db.Close()
+	for _, id := range []int64{good, bad, nosrc} {
+		if n, _ := db.NoteByID(id); n.State != "pending" {
+			t.Fatalf("dry-run 不该写库：#%d → %s", id, n.State)
+		}
+	}
+	out, err = runCLI(t, "note", "reject", "--batch", "--apply", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("reject apply: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已拒绝 3 条") {
+		t.Fatalf("应拒绝 3 条：\n%s", out)
+	}
+	for _, id := range []int64{good, bad, nosrc} {
+		if n, _ := db.NoteByID(id); n.State != "rejected" {
+			t.Fatalf("#%d 应 rejected，得到 %s", id, n.State)
+		}
+	}
+	out, err = runCLI(t, "note", "reject", "--batch", "--apply", "--db", dbPath)
+	if err != nil || !strings.Contains(out, "没有 pending 笔记") {
+		t.Fatalf("重复 reject 应幂等：%v\n%s", err, out)
+	}
+}
+
+// TestNoteBatchLimitEnv MNEMO_BATCH_LIMIT 限制一次批量的条数。
+func TestNoteBatchLimitEnv(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	seedBatchNotes(t, dbPath)
+	t.Setenv("MNEMO_BATCH_LIMIT", "1")
+	out, err := runCLI(t, "note", "reject", "--batch", "--apply", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("batch limit: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已拒绝 1 条") {
+		t.Fatalf("MNEMO_BATCH_LIMIT=1 应只处理 1 条：\n%s", out)
+	}
+}
+
+// TestNoteBatchQuoteAndRecheckDryRun quote / recheck 的 --batch 入口也默认 dry-run，
+// 并且受 MNEMO_BATCH_LIMIT 限制。
+func TestNoteBatchQuoteAndRecheckDryRun(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	seedBatchNotes(t, dbPath)
+	t.Setenv("MNEMO_BATCH_LIMIT", "5")
+	if out, err := runCLI(t, "note", "quote", "--batch", "--db", dbPath); err != nil {
+		t.Fatalf("quote --batch: %v\n%s", err, out)
+	}
+	out, err := runCLI(t, "note", "verify", "--recheck", "--batch", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("verify recheck --batch dry-run: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "dry-run") {
+		t.Fatalf("recheck --batch 默认应 dry-run：\n%s", out)
+	}
+}
+
+// TestNoteBatchWithConcurrentWriter 批量写入与并发写（维护进程）共存：
+// WAL + busy_timeout 下批量 accept 不应报错或丢条目。
+func TestNoteBatchWithConcurrentWriter(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	seedBatchNotes(t, dbPath)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// 模拟维护进程持续写库（新增笔记/更新）
+		for i := 0; i < 20; i++ {
+			_, _ = db.AddNote(store.Note{Kind: "decision", State: "pending", Text: "并发维护写入的笔记"})
+		}
+	}()
+	out, err := runCLI(t, "note", "reject", "--batch", "--apply", "--db", dbPath)
+	<-done
+	db.Close()
+	if err != nil {
+		t.Fatalf("并发写入下批量应成功：%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已拒绝") {
+		t.Fatalf("应报出处理条数：\n%s", out)
+	}
+}

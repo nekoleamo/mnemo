@@ -298,7 +298,7 @@ func rejectNotes(db *store.DB, ids []int64) (int, error) {
 // noteAcceptCmd 接受 pending 笔记（`--all` 接受全部 pending）。
 func noteAcceptCmd() *cobra.Command {
 	var dbPath string
-	var all bool
+	var all, batch, apply bool
 	var rels []string
 	var evidence, why string
 	var force bool
@@ -327,6 +327,51 @@ func noteAcceptCmd() *cobra.Command {
 					return fmt.Errorf("笔记 id 必须是数字：%s", a)
 				}
 				ids = append(ids, id)
+			}
+			// P4 批量入口：默认 dry-run，写入仍走 acceptNotes 同一核验路径；失败全批回滚。
+			if batch {
+				if len(args) > 0 {
+					return errors.New("--batch 不接受 id 参数（批量按 pending 队列选；单条请去掉 --batch）")
+				}
+				if len(rels) > 0 {
+					return errors.New("--batch 不能配 --rel（关系只能对单条声明）")
+				}
+				ids, err = pendingIDs(db, batchLimit())
+				if err != nil {
+					return err
+				}
+				out := cmd.OutOrStdout()
+				if len(ids) == 0 {
+					fmt.Fprintln(out, "没有 pending 笔记（批量幂等：重复跑是空操作）")
+					return nil
+				}
+				if !apply {
+					for _, id := range ids {
+						msg, _ := previewAccept(db, id, force)
+						fmt.Fprintln(out, "  "+msg)
+					}
+					fmt.Fprintf(out, "批量预演 %d 条（dry-run，未写库）；确认后加 --apply\n", len(ids))
+					return nil
+				}
+				snaps := snapshotNotes(db, ids)
+				res, err := acceptNotes(db, ids, force)
+				if err != nil {
+					rb := rollbackNotes(db, snaps, ids)
+					return fmt.Errorf("%v（批量已回滚，恢复 %d 条）", err, rb)
+				}
+				if len(res.Rejected) > 0 {
+					rb := rollbackNotes(db, snaps, ids)
+					for _, why := range res.Rejected {
+						fmt.Fprintf(out, "✗ %s\n", why)
+					}
+					fmt.Fprintf(out, "已回滚 %d 条（整批不留半成品）\n", rb)
+					return fmt.Errorf("%d 条没通过引文核验，批量已回滚（恢复 %d 条）", len(res.Rejected), rb)
+				}
+				fmt.Fprintf(out, "已接受 %d 条\n", res.Accepted)
+				for _, id := range res.Unverified {
+					fmt.Fprintf(out, "· #%d 已接受，但引文没核对过（--force）：mnemo note verify 会把它列进 unverified\n", id)
+				}
+				return nil
 			}
 			if all {
 				pend, err := db.ListNotes("", "", "pending", 5000)
@@ -391,6 +436,8 @@ func noteAcceptCmd() *cobra.Command {
 	}
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().BoolVar(&all, "all", false, "接受全部 pending")
+	c.Flags().BoolVar(&batch, "batch", false, "批量处理 pending（默认 dry-run；加 --apply 才写库；上限 MNEMO_BATCH_LIMIT）")
+	c.Flags().BoolVar(&apply, "apply", false, "批量模式下真的写库（默认只预演）")
 	c.Flags().StringArrayVar(&rels, "rel", nil, "声明关系 kind:id（只能配单个 id）")
 	c.Flags().StringVar(&evidence, "evidence", "", "关系证据（给 --rel 时必填）")
 	c.Flags().StringVar(&why, "why", "", "关系理由（显示用）")
@@ -401,10 +448,11 @@ func noteAcceptCmd() *cobra.Command {
 // noteRejectCmd 拒绝 pending 笔记（→ rejected，保留记录但不参与召回）。
 func noteRejectCmd() *cobra.Command {
 	var dbPath string
+	var batch, apply bool
 	c := &cobra.Command{
-		Use:   "reject <id...>",
+		Use:   "reject [id...]",
 		Short: "拒绝 pending 笔记（→ rejected，保留但不参与召回）",
-		Args:  cobra.MinimumNArgs(1),
+		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			db, err := store.Open(dbPath)
 			if err != nil {
@@ -419,6 +467,39 @@ func noteRejectCmd() *cobra.Command {
 				}
 				ids = append(ids, id)
 			}
+			// P4 批量入口：默认 dry-run，--apply 才写库；失败回滚。
+			if batch {
+				if len(args) > 0 {
+					return errors.New("--batch 不接受 id 参数（批量按 pending 队列选；单条请去掉 --batch）")
+				}
+				ids, err = pendingIDs(db, batchLimit())
+				if err != nil {
+					return err
+				}
+				out := cmd.OutOrStdout()
+				if len(ids) == 0 {
+					fmt.Fprintln(out, "没有 pending 笔记（批量幂等：重复跑是空操作）")
+					return nil
+				}
+				if !apply {
+					for _, id := range ids {
+						fmt.Fprintf(out, "  #%d 将被拒绝\n", id)
+					}
+					fmt.Fprintf(out, "批量预演 %d 条（dry-run，未写库）；确认后加 --apply\n", len(ids))
+					return nil
+				}
+				snaps := snapshotNotes(db, ids)
+				n, err := rejectNotes(db, ids)
+				if err != nil {
+					rb := rollbackNotes(db, snaps, ids)
+					return fmt.Errorf("%v（批量已回滚，恢复 %d 条）", err, rb)
+				}
+				fmt.Fprintf(out, "已拒绝 %d 条\n", n)
+				return nil
+			}
+			if len(ids) == 0 {
+				return errors.New("没有指定笔记 id（批量请用 --batch）")
+			}
 			n, err := rejectNotes(db, ids)
 			if err != nil {
 				return err
@@ -428,6 +509,8 @@ func noteRejectCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
+	c.Flags().BoolVar(&batch, "batch", false, "批量拒绝 pending（默认 dry-run；加 --apply 才写库；上限 MNEMO_BATCH_LIMIT）")
+	c.Flags().BoolVar(&apply, "apply", false, "批量模式下真的写库（默认只预演）")
 	return c
 }
 

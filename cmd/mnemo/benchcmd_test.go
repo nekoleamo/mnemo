@@ -1259,3 +1259,32 @@ func TestVerifyAppendExcludesRefusesWithoutTruth(t *testing.T) {
 		t.Fatalf("显式允许后应把脏会话追加进排除表：\n%s", raw)
 	}
 }
+
+// TestClassifyMissThreeClasses 漏召归因三条分支（beyond_k / dropped_gate / semantic_gap）
+// 是 `bench eval --diagnose` 的输出契约：判据改了这里先红，别让归因和实际闸门口径漂移。
+func TestClassifyMissThreeClasses(t *testing.T) {
+	cases := []struct {
+		name    string
+		rank    int
+		inPool  bool
+		pseudo  bool
+		cov     float64
+		wantCls string
+		wantHas string
+	}{
+		{"池里排后面", 7, true, false, 0, "beyond_k", "rank@40=7"},
+		{"覆盖够却没进池", 0, false, false, 0.62, "dropped_gate", "覆盖 0.62"},
+		{"覆盖不够", 0, false, false, 0.21, "semantic_gap", "覆盖 0.21"},
+		{"边界 0.5 算闸门", 0, false, false, 0.5, "dropped_gate", "覆盖 0.50"},
+		{"伪会话无覆盖度", 0, false, true, 0, "semantic_gap", "伪会话"},
+	}
+	for _, c := range cases {
+		cls, detail := classifyMiss(c.rank, c.inPool, c.pseudo, c.cov)
+		if cls != c.wantCls {
+			t.Errorf("%s: class=%q want %q (detail=%q)", c.name, cls, c.wantCls, detail)
+		}
+		if !strings.Contains(detail, c.wantHas) {
+			t.Errorf("%s: detail=%q 应包含 %q", c.name, detail, c.wantHas)
+		}
+	}
+}

@@ -22,7 +22,7 @@ func noteQuoteCmd() *cobra.Command {
 	var dbPath string
 	var limit, show int
 	var minCov float64
-	var apply, jsonOut bool
+	var apply, jsonOut, batch bool
 	c := &cobra.Command{
 		Use:   "quote [--apply] [--min 0.7]",
 		Short: "给没有引文的结论找回来源原话（含 pending；默认只建议）",
@@ -46,6 +46,10 @@ func noteQuoteCmd() *cobra.Command {
 				return err
 			}
 			defer db.Close()
+			// P4 批量入口：--batch 用 MNEMO_BATCH_LIMIT 限制扫描条数（默认仍是 dry-run，--apply 才写）。
+			if batch && !cmd.Flags().Changed("limit") {
+				limit = batchLimit()
+			}
 			sugs, err := db.SuggestQuotes(limit, minCov)
 			if err != nil {
 				return err
@@ -100,6 +104,7 @@ func noteQuoteCmd() *cobra.Command {
 	c.Flags().Float64Var(&minCov, "min", 0.7, "正文 bigram 覆盖率下限（不够就不给引文）")
 	c.Flags().IntVar(&show, "show", 40, "最多列出几条（0 = 全列）")
 	c.Flags().BoolVar(&apply, "apply", false, "真的写回 quote（默认只建议）")
+	c.Flags().BoolVar(&batch, "batch", false, "批量模式：扫描条数受 MNEMO_BATCH_LIMIT 限制（仍默认 dry-run，加 --apply 才写）")
 	c.Flags().BoolVar(&jsonOut, "json", false, "JSON 输出")
 	return c
 }

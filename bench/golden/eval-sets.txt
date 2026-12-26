@@ -42,3 +42,10 @@ wf-multihop
 # 注：`doc rm --all` 会连 doc 段向量一起清空，重建需 `mnemo vector build --kind doc`
 # （本机 8650 段 / 530 文件用时 17m44s，2026-12-09 实测），否则跨语言类会假摔到 1/1/1。
 doc-30
+
+# beam-long-30：P6 BEAM 风格长程子集（Supermemory BEAM 风格，本地语料造的 30 条）。
+# 真值只取最老的一半会话（离最新会话最远），查询词是只在该会话出现过的稀有标识符 →
+# `bench verify` 的唯一真值判据同样适用；exclude-sessions 规则照旧。
+# 生成：python3 scripts/gen-beam-long.py --db <snapshot.db> --out bench/golden/beam-long-30.jsonl
+# 基线（两档）见 docs/实测与基线.md「beam-long-30」段；外部 BEAM 数据用 scripts/eval-ext.py --dataset beam。
+beam-long-30

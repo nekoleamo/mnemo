@@ -131,6 +131,9 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 	if ageHalfDays <= 0 {
 		ageHalfDays = 180
 	}
+	// 衰减锚点（P2，`MNEMO_DECAY_ANCHOR`）：默认 updated_at（与历史一致）；
+	// verified_at = 拿"上次核验通过的时间"当年龄（verified_at = 0 未核验时回退 updated_at）。
+	decayAnchor := envStr("MNEMO_DECAY_ANCHOR", "updated_at")
 	nowMS := store.NowMS()
 	// 先算全候选的分数（**不过滤**）：关系通道要拿“过了 FTS 但没过 minCos”的那些当源，
 	// 否则“源在候选里但分数很低”的场景全都被过滤掉了（那正是关系该救的一类）。
@@ -151,11 +154,14 @@ func (r *Recaller) noteHits(ctx context.Context, norm, project string, lexicalCa
 		if n.State == "provisional" {
 			score *= noteProvisionalW
 		}
-		if ageW > 0 && ageW <= 1 && !n.Pinned && n.UpdatedAt > 0 {
-			ageDays := float64(nowMS-n.UpdatedAt) / 86400000
-			if ageDays > 0 {
-				fresh := math.Pow(0.5, ageDays/ageHalfDays) // 半衰期：过 ageHalfDays 天剩一半
-				score *= (1 - ageW) + ageW*fresh
+		if ageW > 0 && ageW <= 1 && !n.Pinned {
+			anchor := decayAnchorMS(n, decayAnchor)
+			if anchor > 0 {
+				ageDays := float64(nowMS-anchor) / 86400000
+				if ageDays > 0 {
+					fresh := math.Pow(0.5, ageDays/ageHalfDays) // 半衰期：过 ageHalfDays 天剩一半
+					score *= (1 - ageW) + ageW*fresh
+				}
 			}
 		}
 		if project != "" && !proj.Same(n.Project, project) && n.Project != "*" && off != 1 {
@@ -511,4 +517,16 @@ func (r *Recaller) isOrphanNote(id int64) bool {
 		}
 	})
 	return r.orphan[id]
+}
+
+// decayAnchorMS 时间衰减的年龄锚点（P2，`MNEMO_DECAY_ANCHOR`）。
+//
+// 默认 updated_at（与历史口径一致：改写/复核会刷新它）；
+// verified_at 模式优先用上次核验通过的时间，**未核验（0）回退 updated_at** ——
+// 这样"没核验过"的结论不会被当成"很久以前核验过"而误淘汰。
+func decayAnchorMS(n store.Note, mode string) int64 {
+	if mode == "verified_at" && n.VerifiedAt > 0 {
+		return n.VerifiedAt
+	}
+	return n.UpdatedAt
 }

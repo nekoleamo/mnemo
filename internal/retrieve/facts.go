@@ -24,6 +24,11 @@ import (
 //
 // 旋钮 `MNEMO_PRIOR_FACT` 默认 0.3（开），设 0 = 完全回滚（连 embedding 都不发）。
 func (r *Recaller) FactLines(ctx context.Context, query string, hits []Hit) map[string]string {
+	return r.FactLinesAt(ctx, query, hits, 0)
+}
+
+// FactLinesAt 同 FactLines，但 asOf > 0 时只取那一刻为真的事实（P5，与 `fact ls --at` 同口径）。
+func (r *Recaller) FactLinesAt(ctx context.Context, query string, hits []Hit, asOf int64) map[string]string {
 	if envFloat("MNEMO_PRIOR_FACT", 0.3) == 0 || len(hits) == 0 {
 		return nil
 	}
@@ -43,6 +48,9 @@ func (r *Recaller) FactLines(ctx context.Context, query string, hits []Hit) map[
 		return nil
 	}
 	facts, err := r.db.ActiveFactsOfSessions(sids)
+	if asOf > 0 {
+		facts, err = r.db.FactsOfSessionsAt(sids, asOf)
+	}
 	if err != nil || len(facts) == 0 {
 		return nil // 这几条会话没有结论：不付 embedding 的钱
 	}

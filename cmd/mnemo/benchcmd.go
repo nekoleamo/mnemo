@@ -1296,22 +1296,33 @@ func diagnoseMiss(ctx context.Context, rc *retrieve.Recaller, nd needle, since i
 		}
 	}
 	if rank > 0 {
-		return "beyond_k", fmt.Sprintf("rank@40=%d", rank)
+		return classifyMiss(rank, true, false, 0)
 	}
 	// 伪会话（笔记/页/文档）没有 events 文本，覆盖度无从计算 → 直接按语义缺口记，
 	// 并在详情里标明，避免把"笔记没进池"误读成"库里没这词"。
 	if strings.Contains(nd.Expect, ":") {
-		return "semantic_gap", "伪会话（笔记/页/文档）不在池里"
+		return classifyMiss(0, false, true, 0)
 	}
 	cov, err := rc.Coverage(ctx, store.Normalize(nd.Q), []string{nd.Expect})
 	if err != nil {
 		return "semantic_gap", "覆盖度算不出来: " + err.Error()
 	}
-	c := cov[nd.Expect]
-	if c >= 0.5 {
-		return "dropped_gate", fmt.Sprintf("覆盖 %.2f 却没进池", c)
+	return classifyMiss(0, false, false, cov[nd.Expect])
+}
+
+// classifyMiss 三类归因的**纯函数**部分（inPool = 进了候选池；pseudo = 伪会话没给覆盖度）。
+// 抽出来是为了能用表驱动测试把三条分支钉死：归因判据变了，测试会先红。
+func classifyMiss(rank int, inPool, pseudo bool, cov float64) (string, string) {
+	if inPool {
+		return "beyond_k", fmt.Sprintf("rank@40=%d", rank)
 	}
-	return "semantic_gap", fmt.Sprintf("覆盖 %.2f", c)
+	if pseudo {
+		return "semantic_gap", "伪会话（笔记/页/文档）不在池里"
+	}
+	if cov >= 0.5 {
+		return "dropped_gate", fmt.Sprintf("覆盖 %.2f 却没进池", cov)
+	}
+	return "semantic_gap", fmt.Sprintf("覆盖 %.2f", cov)
 }
 
 // containsStr 字符串切片里有没有这一项（小集合，线性扫足够）。

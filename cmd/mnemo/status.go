@@ -401,6 +401,15 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 			}
 		}
 	}
+	// 2.6 体积归档候选（P7）：只报告，不动库（`mnemo archive --apply` 才写）。
+	if cands, aerr := db.ArchiveCandidates(archiveDays(), archiveKeep()); aerr == nil && len(cands) > 0 {
+		var reclaim int
+		for _, n := range cands {
+			reclaim += len(n.Text) + 256
+		}
+		fmt.Fprintf(w, "· 归档候选 %d 条（过期失效结论，预留最近 %d 条）· 预计回收 %d B：`mnemo archive` 默认 dry-run 可看详情\n",
+			len(cands), archiveKeep(), reclaim)
+	}
 
 	// 3. 各源健康度
 	srcs, err := db.SourceHealthAll()
@@ -1396,9 +1405,13 @@ func checkEntryChain(out io.Writer, warn func(string, ...any), ok func(string, .
 			rows[i].label += "/" + label
 			return
 		}
-		ver := binVersionLine(bin)
+		// 先判自指再探版本：自指时去 exec 自己会把测试二进制递归跑起来
+		// （2026-12-26 实测：go test 里 source 一个 doctor 用例就能把 load avg 拉到 500）。
+		ver := ""
 		if self != "" && sameFile(bin, self) {
 			ver = selfVersionLine()
+		} else {
+			ver = binVersionLine(bin)
 		}
 		idx[bin] = len(rows)
 		rows = append(rows, row{label, bin, ver})

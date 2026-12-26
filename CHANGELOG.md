@@ -13,10 +13,12 @@
 
 - `setup`：embedding key 按 `embed_key_env` 指定的变量名读取（`MNEMO_EMBED_KEY_ENV` 环境覆盖，与 `modelcfg.Get` 同源）；
   key 未设置告警只在 `cfg.Remote() && Configured()` 时报，带 `⚠` 前缀并入 warnings；`--json` 时输出纯 JSON（告警进 `warnings` 字段并去重）；
-  探测尊重 `MNEMO_AUTODETECT`；`warnTee` 续行并入与 `Flush` 补齐
+  探测尊重 `MNEMO_AUTODETECT`；`warnTee` 只收 ⚠ 整行 + `Flush` 补齐（续行并入只在 `embedNoteWarnings`）
 - 采集/反馈：`--entrance all` 与非空分支同口径说明（`inject_skip` 排除）；索引循环跳过停用源（`SourcesAll` 带 `Enabled`）；
   `maintain` 停用源写 `capNote`；`--entrance` 帮助补注
 - 诊断/脚本：三处脚本 SQLite URI 路径编码；`docs/命令参考.md` 注明 `all` 不含 `inject_skip`
+- **地板**：本轮不改召回打分/注入渲染主链；发版后已用发布产物重钉（2026-12-26 05:04，`mnemo v0.5.17 / 4f29907`，
+  快照 `bench-auto-20261226-044651-66952.db`，9 套 × 2 档 52 行），与 v0.5.16 表的 ±1 差异见 `docs/实测与基线.md`。
 
 ## v0.5.16 · 2026-12-19
 

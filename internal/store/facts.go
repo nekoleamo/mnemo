@@ -663,3 +663,41 @@ func (d *DB) ActiveFactsOfSessions(sids []string) (map[string][]Fact, error) {
 	}
 	return out, rows.Err()
 }
+
+// FactsOfSessionsAt 这些会话在某个时刻（ms）为真的事实（P5 as-of 口径）。
+//
+// 与 ListFactsAt 同一条时间轴：valid_at <= at 且（invalid_at = 0 或 invalid_at > at）——
+// 口径必须一致，否则 `fact ls --at` 与 `recall --as-of` 会给出两套答案。
+// 不限制 state：双时间轴回答的是"那一刻什么为真"，与现在是不是 active 无关。
+func (d *DB) FactsOfSessionsAt(sids []string, at int64) (map[string][]Fact, error) {
+	out := make(map[string][]Fact, len(sids))
+	if len(sids) == 0 {
+		return out, nil
+	}
+	q := `SELECT id, COALESCE(project,''), COALESCE(subject,''), COALESCE(subject_raw,''), claim,
+		COALESCE(state,''), session_id, COALESCE(built_at,0), COALESCE(event_ids,''),
+		COALESCE(valid_at,0), COALESCE(invalid_at,0)
+		FROM facts
+		WHERE session_id IN (` + placeholdersN(len(sids)) + `)
+		  AND COALESCE(valid_at,0) <= ? AND (COALESCE(invalid_at,0) = 0 OR COALESCE(invalid_at,0) > ?)
+		ORDER BY id`
+	args := make([]any, 0, len(sids)+2)
+	for _, s := range sids {
+		args = append(args, s)
+	}
+	args = append(args, at, at)
+	rows, err := d.R().Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var f Fact
+		if err := rows.Scan(&f.ID, &f.Project, &f.Subject, &f.SubjectRaw, &f.Claim, &f.State,
+			&f.SessionID, &f.BuiltAt, &f.EventIDs, &f.ValidAt, &f.InvalidAt); err != nil {
+			return nil, err
+		}
+		out[f.SessionID] = append(out[f.SessionID], f)
+	}
+	return out, rows.Err()
+}

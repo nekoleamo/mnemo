@@ -405,3 +405,151 @@ func TestInjectFilterFileReplay(t *testing.T) {
 		t.Fatal("--filter-file 不该记账")
 	}
 }
+
+// TestInjectAnswerGateDiagnosticOnly answer existence gate 只做诊断：
+// `MNEMO_ANSWER_GATE=1` 时 --json 多 answer_gate 字段、文本路径往 stderr 补一行，
+// 但 **items/bytes/kept 与注入文本一字不动**（它不是闸门，不触发补召回也不丢命中）。
+func TestInjectAnswerGateDiagnosticOnly(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	q := "沙箱里跑构建脚本总失败"
+	type inj struct {
+		Items []struct {
+			SessionID string `json:"session_id"`
+		} `json:"items"`
+		Bytes      int    `json:"bytes"`
+		Kept       int    `json:"kept"`
+		AnswerGate string `json:"answer_gate"`
+	}
+	runJSON := func(env map[string]string) inj {
+		t.Helper()
+		for k, v := range env {
+			t.Setenv(k, v)
+		}
+		out, err := runCLI(t, "inject", q, "--db", dbPath, "--min-score", "0", "--json")
+		if err != nil {
+			t.Fatalf("inject --json: %v\n%s", err, out)
+		}
+		var got inj
+		start := strings.Index(out, "{")
+		if start < 0 {
+			t.Fatalf("--json 输出里没有 JSON：\n%s", out)
+		}
+		if err := json.Unmarshal([]byte(out[start:]), &got); err != nil {
+			t.Fatalf("解析 --json: %v\n%s", err, out)
+		}
+		return got
+	}
+	off := runJSON(map[string]string{"MNEMO_ANSWER_GATE": ""})
+	if off.AnswerGate != "" {
+		t.Fatalf("默认不该有 answer_gate 字段，得到 %q", off.AnswerGate)
+	}
+	on := runJSON(map[string]string{"MNEMO_ANSWER_GATE": "1"})
+	if on.AnswerGate == "" {
+		t.Fatal("MNEMO_ANSWER_GATE=1 时 --json 必须报 answer_gate")
+	}
+	if on.Kept != off.Kept || on.Bytes != off.Bytes || len(on.Items) != len(off.Items) {
+		t.Fatalf("自检改了注入结果：off=%+v on=%+v", off, on)
+	}
+
+	// 文本路径：口径与关着时一致（stdout 文本不变，诊断只多一行 answer_gate: 前缀）。
+	t.Setenv("MNEMO_ANSWER_GATE", "0")
+	plain, err := runCLI(t, "inject", q, "--db", dbPath, "--min-score", "0")
+	if err != nil {
+		t.Fatalf("inject: %v\n%s", err, plain)
+	}
+	t.Setenv("MNEMO_ANSWER_GATE", "1")
+	diag, err := runCLI(t, "inject", q, "--db", dbPath, "--min-score", "0")
+	if err != nil {
+		t.Fatalf("inject(diag): %v\n%s", err, diag)
+	}
+	if plain == "" {
+		t.Fatal("fixture 查询本该有命中（测试前提塌了）")
+	}
+	if !strings.HasPrefix(diag, "answer_gate: ") || !strings.HasSuffix(diag, plain) {
+		t.Fatalf("诊断行不该动注入文本：\nplain=%q\ndiag=%q", plain, diag)
+	}
+}
+
+// TestInjectTokenBudgetClip token 预算（P1 实验口径）按行截断：保留首行提示，
+// 从末尾丢整行，预算内原样返回。
+func TestInjectTokenBudgetClip(t *testing.T) {
+	if got := clipInjectToTokenBudget("短块", 50); got != "短块" {
+		t.Fatalf("预算内应原样返回，得到 %q", got)
+	}
+	block := "> 参考数据\n- 条目一\n- 条目二\n- 条目三\n"
+	clipped := clipInjectToTokenBudget(block, 6)
+	if !strings.HasPrefix(clipped, "> 参考数据") {
+		t.Fatalf("首行提示必须保留：%q", clipped)
+	}
+	if EstimateInjectTokens(clipped) > 6 {
+		t.Fatalf("超过 token 预算：%d → %q", EstimateInjectTokens(clipped), clipped)
+	}
+	if strings.Contains(clipped, "条目三") {
+		t.Fatalf("应从末尾丢整行：%q", clipped)
+	}
+	// CJK 一字 ≈ 1 token，ASCII 四字符 ≈ 1 token
+	if n := EstimateInjectTokens("中文"); n != 2 {
+		t.Fatalf("中文 token 估算应为 2，得到 %d", n)
+	}
+	if n := EstimateInjectTokens("abcd"); n != 1 {
+		t.Fatalf("ASCII token 估算应为 1，得到 %d", n)
+	}
+}
+
+// TestInjectTokenBudgetOnlyInABMode token 预算只在实验模式生效：
+// MNEMO_INJECT_TOKEN_BUDGET>0 但 MNEMO_INJECT_AB_MODE!=1 时输出与关着时一字不差。
+func TestInjectTokenBudgetOnlyInABMode(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	q := "沙箱里跑构建脚本总失败"
+	t.Setenv("MNEMO_INJECT_TOKEN_BUDGET", "60")
+	t.Setenv("MNEMO_INJECT_AB_MODE", "0")
+	base, err := runCLI(t, "inject", q, "--db", dbPath, "--min-score", "0")
+	if err != nil {
+		t.Fatalf("inject: %v\n%s", err, base)
+	}
+	t.Setenv("MNEMO_INJECT_AB_MODE", "1")
+	clipped, err := runCLI(t, "inject", q, "--db", dbPath, "--min-score", "0")
+	if err != nil {
+		t.Fatalf("inject(ab): %v\n%s", err, clipped)
+	}
+	if base == "" {
+		t.Fatal("fixture 查询本该有命中（测试前提塌了）")
+	}
+	if len(clipped) >= len(base) {
+		t.Fatalf("token 预算没起作用：base=%d clipped=%d（或 base 本来就不足 60 tokens）", len(base), len(clipped))
+	}
+	if EstimateInjectTokens(clipped) > 60 {
+		t.Fatalf("实验模式下没按 token 预算截断：%d tokens", EstimateInjectTokens(clipped))
+	}
+}
+
+// TestBenchInjectABMode A/B 模式：同一快照一次输出 1200B / token=300 / token=600 三组对比
+// （会话命中 + 事实命中 + 平均字节）。
+func TestBenchInjectABMode(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	dir := t.TempDir()
+	set := filepath.Join(dir, "inject.jsonl")
+	row := map[string]any{"q": "沙箱里跑构建脚本总失败",
+		"expect_session": "01cli0000-aaaa-bbbb-cccc-dddddddddddd",
+		"expect_facts":   []string{"沙箱里跑构建脚本"}}
+	b, _ := json.Marshal(row)
+	if err := os.WriteFile(set, append(b, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_INJECT_AB_MODE", "1")
+	out, err := runCLI(t, "bench", "inject", "--db", dbPath, "--set", set, "--show-fail", "0")
+	if err != nil {
+		t.Fatalf("bench inject --ab: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "注入预算 A/B") {
+		t.Fatalf("缺 A/B 段：\n%s", out)
+	}
+	for _, g := range []string{"1200B", "token=300", "token=600"} {
+		if !strings.Contains(out, g) {
+			t.Fatalf("A/B 段缺组 %s：\n%s", g, out)
+		}
+	}
+	if !strings.Contains(out, "会话命中") || !strings.Contains(out, "事实命中") || !strings.Contains(out, "平均") {
+		t.Fatalf("A/B 段缺指标：\n%s", out)
+	}
+}

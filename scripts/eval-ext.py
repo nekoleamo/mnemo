@@ -12,6 +12,7 @@
 
 数据集（约 280 MB）不随仓库发布，需要自备：
   longmemeval_s_cleaned.json / locomo10.json → $MNEMO_EVAL_DATA（默认 ~/Documents/Working/mnemo-bench-data/）
+  BEAM 风格 JSON（见 load_beam 注释里的形状）→ --dataset beam --set <文件>
 
 mode:
   raw  原句直接查（诊断：暴露查询侧缺口）
@@ -104,6 +105,49 @@ def load_locomo(path):
             out.append({
                 "id": f"{c['sample_id']}_{i}", "group": c["sample_id"], "type": f"cat{qa['category']}",
                 "question": qa["question"], "gold": gold, "abs": not gold,
+                "answer": qa.get("answer"), "sessions": sessions,
+            })
+    return out
+
+
+def load_beam(path):
+    """Supermemory BEAM 风格长程子集 → 统一 rows（P6，2026-12-26）。
+
+    期望 JSON：数组，每条一个对话样本（字段与 BEAM/beam-dev 同形，缺字段时降级）：
+      [{"id": "beam-0",
+        "sessions": [{"id": "s1", "timestamp": "2024-01-01T00:00:00Z",
+                      "turns": [{"role": "user", "content": "..."}]}],
+        "qa": [{"question": "...", "evidence": ["s1"], "type": "long-range", "answer": "..."}]}]
+    兼容别名：dialogue/conversation → sessions，messages → turns，questions → qa，
+    evidence_session_ids / gold_sessions → evidence。evidence 为空 = 应弃答（abs=True）。
+    """
+    out = []
+    data = json.load(open(path))
+    for i, sample in enumerate(data):
+        gid = str(sample.get("id") or sample.get("sample_id") or f"beam_{i}")
+        sess_raw = (sample.get("sessions") or sample.get("conversation")
+                    or sample.get("dialogue") or [])
+        sessions = []
+        for j, s in enumerate(sess_raw):
+            sid = str(s.get("id") or s.get("session_id") or f"{gid}_s{j}")
+            ts = s.get("timestamp") or s.get("date") or s.get("date_time") or "2024-01-01T00:00:00Z"
+            turns_raw = s.get("turns") or s.get("messages") or []
+            turns = []
+            for t in turns_raw:
+                text = t.get("content") or t.get("text") or ""
+                if isinstance(text, list):  # content blocks
+                    text = " ".join(str(b.get("text", "")) for b in text if isinstance(b, dict))
+                turns.append((t.get("role") or "user", str(text)))
+            sessions.append((sid, ts, turns))
+        for k, qa in enumerate(sample.get("qa") or sample.get("questions") or []):
+            gold = list(qa.get("evidence") or qa.get("evidence_session_ids")
+                        or qa.get("gold_sessions") or [])
+            gold = [str(g) for g in gold]
+            out.append({
+                "id": f"{gid}_{k}", "group": gid,
+                "type": str(qa.get("type") or qa.get("category") or "beam"),
+                "question": qa.get("question") or qa.get("q") or "",
+                "gold": gold, "abs": not gold,
                 "answer": qa.get("answer"), "sessions": sessions,
             })
     return out
@@ -313,7 +357,7 @@ def summarize(res, k):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset", choices=["lme", "locomo"], default="lme")
+    ap.add_argument("--dataset", choices=["lme", "locomo", "beam"], default="lme")
     ap.add_argument("--set", required=True)
     ap.add_argument("--n", type=int, default=60)
     ap.add_argument("--type", default="")
@@ -334,7 +378,12 @@ def main():
     ap.add_argument("--summary-json", default="", help="把摘要写成一行 JSON（run-eval-ext.sh 用）")
     args = ap.parse_args()
 
-    rows = load_lme(args.set) if args.dataset == "lme" else load_locomo(args.set)
+    if args.dataset == "lme":
+        rows = load_lme(args.set)
+    elif args.dataset == "beam":
+        rows = load_beam(args.set)
+    else:
+        rows = load_locomo(args.set)
     if args.abs_only:
         pool = [r for r in rows if r["abs"]]
     elif args.abs:

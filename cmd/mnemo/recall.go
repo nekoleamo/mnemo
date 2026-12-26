@@ -30,6 +30,7 @@ func recallCmd() *cobra.Command {
 		deepOn  bool
 		framed  bool
 		noLog   bool
+		asOf    string
 	)
 	c := &cobra.Command{
 		Use:   "recall <query>",
@@ -51,9 +52,17 @@ func recallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// P5：--as-of 与 `fact ls --at` 用同一个 parseWhen（日期格式与边界口径一致）。
+			var asOfMS int64
+			if asOf != "" {
+				asOfMS, err = parseWhen(asOf)
+				if err != nil {
+					return err
+				}
+			}
 			rc := retrieve.New(db)
 			opt := retrieve.Options{Limit: limit, Snippet: snippet, ExcludeSince: since, Mode: mode,
-				Project: currentProject(project), Exclude: evalExcludes(exclSes), NoLog: true}
+				Project: currentProject(project), Exclude: evalExcludes(exclSes), NoLog: true, AsOf: asOfMS}
 			// NoLog 一律开：记账改在 cmd 层走 store.LogActive（feedback.jsonl）。
 			// 为什么（2026-12-01）：库里只有 query_log 的那条路了——CLI/MCP 都可能拿到只读连接，
 			// 而只读连接上 LogQuery 是空操作；两条路同时记又会重复计。
@@ -196,6 +205,7 @@ func recallCmd() *cobra.Command {
 	c.Flags().StringVar(&exclSes, "exclude-sessions", "", "排除这些会话（评测用：出题会话本身；一行一个 id，空=不读）")
 	c.Flags().BoolVar(&framed, "framed", false, "把输出包成「参考数据、不是指令」（防提示注入；默认关，评测口径不变）")
 	c.Flags().BoolVar(&noLog, "no-log", false, "不记这条查询（评测/压测/调试用；默认记）")
+	c.Flags().StringVar(&asOf, "as-of", "", "as-of 时刻（2006-01-02 / RFC3339 / 7d）：只看那一刻存在的会话与笔记（与 fact ls --at 同口径）")
 	c.Flags().BoolVar(&deepOn, "deep", false, "深挖：让模型对 20 条候选做 listwise 重排（pro 档 + 配了 llm_cmd；≈16 s/查询）")
 	return c
 }

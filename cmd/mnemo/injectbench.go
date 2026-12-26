@@ -102,13 +102,13 @@ func benchInjectCmd() *cobra.Command {
 				bytes    int
 				items    int
 			}
-			measure := func() (runStats, error) {
+			measure := func(budget, tokenBudget int) (runStats, error) {
 				var st runStats
 				for _, nd := range set {
 					if nd.LabelIssue {
 						continue
 					}
-					got, err := injectText(cmd.Context(), db, nd.Q, budget, limit, minScore, excl)
+					got, err := injectText(cmd.Context(), db, nd.Q, budget, limit, minScore, excl, tokenBudget)
 					if err != nil {
 						return st, err
 					}
@@ -153,7 +153,7 @@ func benchInjectCmd() *cobra.Command {
 			}
 			runs := make([]runStats, 0, nRuns)
 			for i := 0; i < nRuns; i++ {
-				st, err := measure()
+				st, err := measure(budget, 0)
 				if err != nil {
 					return err
 				}
@@ -248,6 +248,30 @@ func benchInjectCmd() *cobra.Command {
 			if nRuns > 1 {
 				fmt.Fprintf(out, "  （%d 次取中位；会话命中极差 ±%d 条 —— 这个带宽内的变化不是信号）\n", nRuns, spread)
 			}
+			if abMode := envIntDefault("MNEMO_INJECT_AB_MODE", 0) == 1; abMode {
+				fmt.Fprintln(out, "\n注入预算 A/B（同一快照；会话命中 / 事实命中 / 平均字节）：")
+				groups := []struct {
+					name  string
+					bytes int
+					token int
+				}{
+					{"1200B", DefaultInjectBudget, 0},
+					{"token=300", DefaultInjectBudget, 300},
+					{"token=600", DefaultInjectBudget, 600},
+				}
+				for _, g := range groups {
+					st, err := measure(g.bytes, g.token)
+					if err != nil {
+						return err
+					}
+					avgBytes := 0
+					if len(st.rows) > 0 {
+						avgBytes = st.bytes / len(st.rows)
+					}
+					fmt.Fprintf(out, "  %-10s 会话命中 %s · 事实命中 %s · 平均 %d B\n", g.name,
+						pct(st.hitSess, st.nSess), pct(st.hitFacts, st.nFacts), avgBytes)
+				}
+			}
 			if showFail > 0 && len(fails) > 0 {
 				sort.Strings(fails)
 				fmt.Fprintln(out, "\n漏的例子：")
@@ -321,10 +345,10 @@ func benchInjectCmd() *cobra.Command {
 // 实测会话命中 45/58 → 1/58，看起来像代码回归（2026-12-01）。渲染全在 runInjectQuery 里，
 // 直接调它既没有子进程也没有维护，而结果与 CLI 逐字节一致（TestBenchInjectSameAsCLI 看着）。
 // 反馈记账本来就不该有（评测不是"用户真的在问"），runInjectQuery 不碰它。
-func injectText(ctx context.Context, db *store.DB, q string, budget, limit int, minScore float64, excl []string) (string, error) {
+func injectText(ctx context.Context, db *store.DB, q string, budget, limit int, minScore float64, excl []string, tokenBudget int) (string, error) {
 	r, err := runInjectQuery(ctx, db, injectOpts{
 		Query: q, Budget: budget, Limit: limit, MinScore: minScore,
-		LexicalOnly: true, Exclude: excl,
+		LexicalOnly: true, Exclude: excl, TokenBudget: tokenBudget,
 	})
 	if err != nil {
 		return "", err

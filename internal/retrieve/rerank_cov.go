@@ -213,6 +213,18 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 		return hits, nil
 	}
 	terms := contentTerms(norm)
+	// 多跳词频闸门（P3，`MNEMO_MULTIHOP_TERM_MIN_DF` > 0 才开；默认关 = 不查全库、不改排序）。
+	var termW map[string]float64
+	if multihopGateActive() && len(terms) > 0 {
+		df, derr := r.corpusDF(ctx, terms)
+		if derr != nil {
+			return hits, nil // 统计失败就不重排（增强位不能拖垮召回）
+		}
+		termW = termWeights(terms, df, multihopMinDF(), multihopTermW())
+		if termW == nil {
+			return hits, nil // 全部实词都是泛词 → 没可用信号，不重排
+		}
+	}
 	sids := make([]string, 0, top)
 	for _, h := range hits[:top] {
 		if strings.Contains(h.SessionID, ":") {
@@ -269,6 +281,12 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 		}
 		for _, sid := range sids {
 			cov[sid] = idfCoverage(seen[sid], terms, df, len(sids))
+		}
+	}
+	// 词频闸门：用加权覆盖率覆盖上面算好的 cov（泛词权重 = MNEMO_MULTIHOP_TERM_W）。
+	if termW != nil {
+		for _, sid := range sids {
+			cov[sid] = weightedCoverage(seen[sid], termW)
 		}
 	}
 	// 第一名覆盖闸（`MNEMO_COV_RERANK_TOP1_MAX_COV`，默认 0 = 不设闸）：**只有当第一名自己

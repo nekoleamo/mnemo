@@ -21,7 +21,7 @@ import (
 func noteVerifyCmd() *cobra.Command {
 	var dbPath, root string
 	var limit int
-	var jsonOut, recheck, listSoft bool
+	var jsonOut, recheck, listSoft, batch, apply bool
 	c := &cobra.Command{
 		Use:   "verify",
 		Short: "核验 accepted 笔迹还对不对得上现实（来源会话/路径），列出可疑清单",
@@ -49,6 +49,14 @@ func noteVerifyCmd() *cobra.Command {
 			}
 			defer db.Close()
 			out := cmd.OutOrStdout()
+			// P4 批量入口：--batch 用 MNEMO_BATCH_LIMIT 限制条数；--recheck --batch 默认 dry-run（--apply 才写）。
+			if batch && !cmd.Flags().Changed("limit") {
+				limit = batchLimit()
+			}
+			if recheck && batch && !apply {
+				fmt.Fprintf(out, "批量预演：将重跑引文核验（上限 %d 条，dry-run，未写库）；确认后加 --apply\n", limit)
+				return nil
+			}
 			if recheck {
 				// 只把"引文对得上"的标成已核验：不改正文、不改状态 —— 核验是记一笔，不是篡改结论。
 				n, _, err := db.RecheckQuotes(limit)
@@ -119,6 +127,8 @@ func noteVerifyCmd() *cobra.Command {
 	c.Flags().BoolVar(&jsonOut, "json", false, "JSON 输出（给 GUI / 脚本）")
 	c.Flags().BoolVar(&listSoft, "unverified", false, "列出没核验过的笔记（提示级，不影响退出码）")
 	c.Flags().BoolVar(&recheck, "recheck", false, "重跑引文核验并把通过的标成已核验（写 verified_at；不改正文与状态）")
+	c.Flags().BoolVar(&batch, "batch", false, "批量模式：条数受 MNEMO_BATCH_LIMIT 限制；--recheck --batch 默认 dry-run（加 --apply 才写）")
+	c.Flags().BoolVar(&apply, "apply", false, "配合 --batch --recheck 真的写 verified_at（默认只预演）")
 	return c
 }
 
