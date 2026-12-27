@@ -359,7 +359,7 @@ func TestArchiveRestoreDanglingSuperseded(t *testing.T) {
 }
 
 // TestArchiveRestoreChecksumIntegrity 归档完整性校验与旧格式放行的回归：
-//   - 新格式归档文件被篡改（正文被改/校验行被动过）→ --restore 直接拒绝且不写库
+//   - 新格式归档文件被篡改（正文被改/校验行值被改/校验行被挪离末尾）→ --restore 直接拒绝且不写库
 //   - 无校验行的旧归档默认拒绝；--allow-legacy 显式放行后恢复，并给文件补写
 //     可再次校验通过的校验行（之后不再需要 --allow-legacy）
 func TestArchiveRestoreChecksumIntegrity(t *testing.T) {
@@ -397,6 +397,41 @@ func TestArchiveRestoreChecksumIntegrity(t *testing.T) {
 	var cnt int
 	if err := db.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE text = ?1`, "被偷换的结论").Scan(&cnt); err != nil || cnt != 0 {
 		t.Fatalf("拒绝恢复后不该写库：%d %v", cnt, err)
+	}
+
+	// ①b 校验行值被改 → 拒绝，不写库
+	rawLines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	var goodCS archiveChecksum
+	if err := json.Unmarshal([]byte(rawLines[len(rawLines)-1]), &goodCS); err != nil || goodCS.SHA256 == "" {
+		t.Fatalf("归档末行应是 sha256 校验行：%q %v", rawLines[len(rawLines)-1], err)
+	}
+	badCS := archiveChecksum{SHA256: strings.Repeat("0", len(goodCS.SHA256))}
+	badLine, err := json.Marshal(badCS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cf := filepath.Join(t.TempDir(), "badsum.jsonl")
+	badLines := append(append([]string{}, rawLines[:len(rawLines)-1]...), string(badLine))
+	if err := os.WriteFile(cf, []byte(strings.Join(badLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, "archive", "--db", dbPath, "--restore", cf); err == nil {
+		t.Fatal("校验行值被改的新格式归档应被拒绝恢复")
+	}
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE text = ?1`, "很久以前的被拒结论").Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("校验行不符拒绝恢复后不该写库：%d %v", cnt, err)
+	}
+
+	// ①c 校验行不在末尾（末尾追加尾行）→ 拒绝，不写库
+	tl := filepath.Join(t.TempDir(), "tail.jsonl")
+	if err := os.WriteFile(tl, append(append([]byte{}, raw...), []byte("{\"x\":1}\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, "archive", "--db", dbPath, "--restore", tl); err == nil {
+		t.Fatal("校验行不在末尾的归档应被拒绝恢复")
+	}
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE text = ?1`, "很久以前的被拒结论").Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("校验行不在末尾拒绝恢复后不该写库：%d %v", cnt, err)
 	}
 
 	// ② 手写无校验行的旧归档（剥掉末行校验行）：默认拒绝、放行后恢复并补写校验行
@@ -477,7 +512,7 @@ func TestArchiveRestoreExternalIdentityMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("archive --restore: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "引用接回 1 处") || !strings.Contains(out, "声明边 1 条") {
+	if !strings.Contains(out, "/ 引用接回 1 处") || !strings.Contains(out, "/ 声明边 1 条 ←") {
 		t.Fatalf("外部身份不符应计入引用/声明边失败数：\n%s", out)
 	}
 	n, err := db.NoteByID(keep)
@@ -488,7 +523,10 @@ func TestArchiveRestoreExternalIdentityMismatch(t *testing.T) {
 		t.Fatalf("身份不符不该把 superseded_by 写回（指到正文对不上的行）：%+v", n)
 	}
 	var stale int
-	if err := db.R().QueryRow(`SELECT stale FROM note_links WHERE src = ?1 AND dst = ?2 AND kind = 'contradicts' AND origin = 'declared'`, oldA, keep).Scan(&stale); err == nil && stale != 1 {
+	if err := db.R().QueryRow(`SELECT stale FROM note_links WHERE src = ?1 AND dst = ?2 AND kind = 'contradicts' AND origin = 'declared'`, oldA, keep).Scan(&stale); err != nil {
+		t.Fatalf("声明边应仍在库里（stale 保持 1）：%v", err)
+	}
+	if stale != 1 {
 		t.Fatalf("身份不符不该恢复声明边（stale 应保持 1）：%d", stale)
 	}
 }
@@ -522,7 +560,49 @@ func TestArchiveRestoreDupEdgeFailCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("archive --restore: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "声明边 1 条") || strings.Contains(out, "声明边 2 条") {
+	if !strings.Contains(out, "（声明边 0 条）") || !strings.Contains(out, "/ 声明边 1 条 ←") {
 		t.Fatalf("重复边应只计一次失败：\n%s", out)
+	}
+}
+
+// TestArchiveRestoreMixedEdgeFailCount 同一条声明边既挂在已恢复笔记下又挂在未恢复
+// 笔记下（旧格式跨笔记重复写）：解析失败与未恢复去重不能各计一次，只能算一次失败。
+func TestArchiveRestoreMixedEdgeFailCount(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	n1 := archiveMkNote(t, db, "rejected", "会被恢复的笔记", 400)
+	n2 := archiveMkNote(t, db, "rejected", "留在归档外的笔记", 400)
+	rel := store.NoteRel{Src: n1, Dst: n2, Kind: "contradicts"}
+	// 手写旧格式归档：只写 n1 的笔记行（n1 恢复，n2 不恢复），同一条边在两边各写一份
+	noteLine, err := json.Marshal(store.Note{ID: n1, Kind: "decision", State: "rejected", Text: "会被恢复的笔记"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 两条都先从主表清掉，n2 不在归档文件里也没留在主表 → 解析失败
+	if _, err := db.W().Exec(`DELETE FROM notes WHERE id IN (?1, ?2)`, n1, n2); err != nil {
+		t.Fatal(err)
+	}
+	b1, err := json.Marshal(archiveRels{NoteID: n1, Rels: []store.NoteRel{rel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := json.Marshal(archiveRels{NoteID: n2, Rels: []store.NoteRel{rel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf := filepath.Join(t.TempDir(), "legacy-mixed.jsonl")
+	if err := os.WriteFile(lf, []byte(string(noteLine)+"\n"+string(b1)+"\n"+string(b2)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "archive", "--db", dbPath, "--restore", lf, "--allow-legacy")
+	if err != nil {
+		t.Fatalf("archive --restore: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已恢复 1 条笔记") || !strings.Contains(out, "/ 声明边 1 条 ←") {
+		t.Fatalf("混合场景下同一条边只应计一次失败：\n%s", out)
 	}
 }

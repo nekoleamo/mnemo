@@ -590,6 +590,9 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 	// 只恢复 Note 不恢复边的话 `note rels` 永久显示 ×。
 	// 端点身份：本文件里恢复过的按 idMap；不在本文件里的必须确认那行仍是归档时那条（同 resolveRef）。
 	seen := map[archiveRelKey]bool{}
+	// attempted 按原始三元组记录已处理过的边（无论成功还是跳过）：所属笔记没恢复那边
+	// 再写同一份时不再重复计入失败。
+	attempted := map[archiveRelKey]bool{}
 	failedRels := map[archiveRelKey]bool{}
 	for _, ar := range pending {
 		if _, ok := idMap[ar.NoteID]; !ok {
@@ -601,7 +604,7 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 			}
 			continue
 		}
-		n, skipped, err := restoreArchiveRels(db, ar, resolveRef, seen)
+		n, skipped, err := restoreArchiveRels(db, ar, resolveRef, seen, attempted)
 		if err != nil {
 			return err
 		}
@@ -609,6 +612,10 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 		edgeFailed += skipped
 	}
 	for k := range failedRels {
+		if attempted[k] {
+			// 恢复笔记那边已处理过这条原始边（写回成功或已按跳过计数）
+			continue
+		}
 		mk := k
 		if src, ok := resolveRef(k.SRC); ok {
 			mk.SRC = src
@@ -639,9 +646,14 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 // 边还在就只改 stale，边不在了（归档后又被删过）就按归档记录重插。
 // seen 按改写后的 (src,dst,kind) 去重：旧归档文件里两端都在的边可能写了两遍，
 // 恢复时只处理/计数一次。
-func restoreArchiveRels(db *store.DB, ar archiveRels, resolveEnd func(int64) (int64, bool), seen map[archiveRelKey]bool) (int, int, error) {
+func restoreArchiveRels(db *store.DB, ar archiveRels, resolveEnd func(int64) (int64, bool), seen, attempted map[archiveRelKey]bool) (int, int, error) {
 	n, skipped := 0, 0
 	for _, rel := range ar.Rels {
+		raw := archiveRelKey{rel.Src, rel.Dst, rel.Kind}
+		if attempted[raw] {
+			continue
+		}
+		attempted[raw] = true
 		src, ok := resolveEnd(rel.Src)
 		if !ok {
 			skipped++
