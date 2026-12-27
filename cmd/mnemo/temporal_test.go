@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -86,18 +89,49 @@ func TestRecallAsOfMatchesFactLsAt(t *testing.T) {
 // TestRecallTemporalRerankDefaultOff 时间方向重排默认关闭：
 // 不带旋钮时带时间词的查询顺序与不带时间词时一致（八套/在册集无回归的前提）。
 func TestRecallTemporalRerankDefaultOff(t *testing.T) {
-	dbPath, _ := fixtureDB(t)
+	dbPath, sessionsRoot := fixtureDB(t)
+	// 再补一个同项目的会话，让召回命中 ≥2 条，顺序断言才有意义（单条命中下顺序断言是空转）。
+	root := filepath.Join(sessionsRoot, "--tmp-proj--")
+	second := strings.Replace(cliFixture, "01cli0000-aaaa-bbbb-cccc-dddddddddddd", "02cli0000-aaaa-bbbb-cccc-dddddddddddd", 1)
+	second = strings.ReplaceAll(second, "178900000", "178910000")
+	if err := os.WriteFile(filepath.Join(root, "2026-09-02T00-00-00-000Z_02cli0000-aaaa-bbbb-cccc-dddddddddddd.jsonl"), []byte(second), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCLI(t, "index", "--db", dbPath, "--source", "pi", "--root", sessionsRoot); err != nil {
+		t.Fatalf("index 第二个会话: %v\n%s", err, out)
+	}
 	t.Setenv("MNEMO_TEMPORAL_RERANK", "")
-	outA, err := runCLI(t, "recall", "最早 沙箱里跑构建脚本总失败", "--db", dbPath, "--json")
-	if err != nil {
-		t.Fatalf("recall: %v\n%s", err, outA)
+	hitIDs := func(q string) []string {
+		t.Helper()
+		out, err := runCLI(t, "recall", q, "--db", dbPath, "--json")
+		if err != nil {
+			t.Fatalf("recall %q: %v\n%s", q, err, out)
+		}
+		start := strings.Index(out, "{")
+		if start < 0 {
+			t.Fatalf("recall --json 没输出 JSON：\n%s", out)
+		}
+		var got struct {
+			Hits []struct {
+				SessionID string `json:"session_id"`
+			} `json:"hits"`
+		}
+		if err := json.Unmarshal([]byte(out[start:]), &got); err != nil {
+			t.Fatalf("解析 recall --json: %v\n%s", err, out)
+		}
+		ids := make([]string, 0, len(got.Hits))
+		for _, h := range got.Hits {
+			ids = append(ids, h.SessionID)
+		}
+		return ids
 	}
-	outB, err := runCLI(t, "recall", "最近 沙箱里跑构建脚本总失败", "--db", dbPath, "--json")
-	if err != nil {
-		t.Fatalf("recall: %v\n%s", err, outB)
+	base := hitIDs("沙箱里跑构建脚本总失败")
+	if len(base) < 2 {
+		t.Fatalf("fixture 应命中 ≥2 个会话，得到 %v", base)
 	}
-	// 只要求命令正常执行、默认不引入错误；顺序是否变化由 retrieve 单测钉住
-	if !strings.Contains(outA, "{") || !strings.Contains(outB, "{") {
-		t.Fatalf("recall --json 输出异常：\n%s\n%s", outA, outB)
+	for _, q := range []string{"最早 沙箱里跑构建脚本总失败", "最近 沙箱里跑构建脚本总失败"} {
+		if got := hitIDs(q); !reflect.DeepEqual(got, base) {
+			t.Fatalf("默认关闭时 %q 的命中顺序应与基线一致：got=%v base=%v", q, got, base)
+		}
 	}
 }

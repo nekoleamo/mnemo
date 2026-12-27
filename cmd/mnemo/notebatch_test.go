@@ -121,10 +121,17 @@ func TestNoteRejectBatchDryRunAndApply(t *testing.T) {
 	if !strings.Contains(out, "dry-run") {
 		t.Fatalf("reject 批量默认应 dry-run：\n%s", out)
 	}
-	db, _ := store.Open(dbPath)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer db.Close()
 	for _, id := range []int64{good, bad, nosrc} {
-		if n, _ := db.NoteByID(id); n.State != "pending" {
+		n, err := db.NoteByID(id)
+		if err != nil || n == nil {
+			t.Fatalf("dry-run 后查询 #%d 失败：%v", id, err)
+		}
+		if n.State != "pending" {
 			t.Fatalf("dry-run 不该写库：#%d → %s", id, n.State)
 		}
 	}
@@ -136,7 +143,11 @@ func TestNoteRejectBatchDryRunAndApply(t *testing.T) {
 		t.Fatalf("应拒绝 3 条：\n%s", out)
 	}
 	for _, id := range []int64{good, bad, nosrc} {
-		if n, _ := db.NoteByID(id); n.State != "rejected" {
+		n, err := db.NoteByID(id)
+		if err != nil || n == nil {
+			t.Fatalf("apply 后查询 #%d 失败：%v", id, err)
+		}
+		if n.State != "rejected" {
 			t.Fatalf("#%d 应 rejected，得到 %s", id, n.State)
 		}
 	}

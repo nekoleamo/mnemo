@@ -246,6 +246,9 @@ func TestArchiveRestoreDeclaredEdgesAndSupersededRemap(t *testing.T) {
 	if !strings.Contains(out, "已归档 3 条") {
 		t.Fatalf("应归档 3 条：\n%s", out)
 	}
+	if bn, err := db.NoteByID(base); err != nil || bn == nil || bn.State != "accepted" {
+		t.Fatalf("基线笔记 #%d 不该被归档且 state 仍为 accepted：%+v %v", base, bn, err)
+	}
 	files, err := filepath.Glob(filepath.Join(filepath.Dir(dbPath), "archive", "notes-*.jsonl"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("应恰好生成 1 份归档文件：%v %v", files, err)
@@ -263,7 +266,6 @@ func TestArchiveRestoreDeclaredEdgesAndSupersededRemap(t *testing.T) {
 	if fill1 != oldC || fill2 != oldB {
 		t.Fatalf("预期旧 id 被复用：fill=%d,%d oldC=%d oldB=%d", fill1, fill2, oldC, oldB)
 	}
-	_ = base
 
 	out, err = runCLI(t, "archive", "--db", dbPath, "--restore", files[0])
 	if err != nil {
@@ -271,6 +273,9 @@ func TestArchiveRestoreDeclaredEdgesAndSupersededRemap(t *testing.T) {
 	}
 	if !strings.Contains(out, "已恢复 3 条笔记（声明边 2 条）") || !strings.Contains(out, "声明边 0 条 ←") {
 		t.Fatalf("应恢复 3 条、2 条声明边（不重复计数）且失败 0 条：\n%s", out)
+	}
+	if bn, err := db.NoteByID(base); err != nil || bn == nil || bn.State != "accepted" {
+		t.Fatalf("恢复后基线笔记 #%d 仍应在主表且 state 为 accepted：%+v %v", base, bn, err)
 	}
 	noteIDByText := func(txt string) int64 {
 		t.Helper()
