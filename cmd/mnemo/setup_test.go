@@ -487,8 +487,8 @@ func TestDoctorWarnsProEmbeddingUnreachable(t *testing.T) {
 	db.Close()
 
 	out, err := runCLI(t, "doctor", "--db", dbPath)
-	if err != nil {
-		t.Fatalf("doctor: %v\n%s", err, out)
+	if err == nil {
+		t.Fatalf("pro 档 embedding 不可用应让 doctor 非零退出：\n%s", out)
 	}
 	if !strings.Contains(out, "pro 档 embedding 不可用") {
 		t.Fatalf("pro 档连不通 embedding 要报警：\n%s", out)
