@@ -370,15 +370,16 @@ func createArchiveFile(dir string) (*os.File, string, error) {
 	return nil, "", fmt.Errorf("归档文件名冲突过多：%s", base)
 }
 
-// readArchiveFile 一次读入归档文件并校验完整性，返回内容行（不含校验行）与是否为无校验行的旧格式。
+// readArchiveFile 一次读入归档文件并校验完整性，返回内容行（不含校验行）、原始字节
+// 与是否为无校验行的旧格式（原始字节供补写校验行用，不再二次读盘）。
 //
 // 新格式：末行必是 archiveChecksum（sha256 覆盖它之前的全部字节）。校验不一致、
 // 或校验行不在末尾（末尾多出空行/任意尾行）都直接报错拒绝恢复，绝不退化成无校验恢复。
 // 没有校验行的旧归档文件默认拒绝；allowLegacy 显式放行时才返回并提示。
-func readArchiveFile(path string, allowLegacy bool, out io.Writer) ([][]byte, bool, error) {
+func readArchiveFile(path string, allowLegacy bool, out io.Writer) ([][]byte, []byte, bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	body := raw
 	if len(body) > 0 && body[len(body)-1] == '\n' {
@@ -391,31 +392,30 @@ func readArchiveFile(path string, allowLegacy bool, out io.Writer) ([][]byte, bo
 	if json.Unmarshal(bytes.TrimSpace(lastLine), &cs) == nil && cs.SHA256 != "" {
 		sum := sha256.Sum256(prefix)
 		if !strings.EqualFold(hex.EncodeToString(sum[:]), cs.SHA256) {
-			return nil, false, fmt.Errorf("归档文件 sha256 校验失败（文件被改动或损坏，拒绝恢复）：%s", path)
+			return nil, nil, false, fmt.Errorf("归档文件 sha256 校验失败（文件被改动或损坏，拒绝恢复）：%s", path)
 		}
-		return splitArchiveLines(prefix), false, nil
+		return splitArchiveLines(prefix), raw, false, nil
 	}
 	// 末行不是校验行：若前面出现过校验行形状的行，说明校验行被挪离末尾（尾行被追加/截断）→ 拒绝
 	for _, ln := range splitArchiveLines(body) {
 		var c archiveChecksum
 		if json.Unmarshal(bytes.TrimSpace(ln), &c) == nil && c.SHA256 != "" {
-			return nil, false, fmt.Errorf("归档文件校验行不在末尾（末尾多出内容，拒绝恢复）：%s", path)
+			return nil, nil, false, fmt.Errorf("归档文件校验行不在末尾（末尾多出内容，拒绝恢复）：%s", path)
 		}
 	}
 	if !allowLegacy {
-		return nil, false, fmt.Errorf("归档文件缺少 sha256 校验行（旧归档格式，拒绝恢复）；确认来源可信后加 --allow-legacy 显式放行：%s", path)
+		return nil, nil, false, fmt.Errorf("归档文件缺少 sha256 校验行（旧归档格式，拒绝恢复）；确认来源可信后加 --allow-legacy 显式放行：%s", path)
 	}
 	fmt.Fprintf(out, "⚠ %s 无 sha256 校验行（旧归档格式，--allow-legacy 显式放行），本次未做完整性校验；恢复后会给它补写校验行\n", path)
-	return splitArchiveLines(body), true, nil
+	return splitArchiveLines(body), raw, true, nil
 }
 
 // appendArchiveChecksum 给无校验行的旧归档文件补写末尾校验行（内容行不变），
 // 让后续再恢复回到可校验路径。
-func appendArchiveChecksum(path string) error {
-	body, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
+// 校验和按调用方已读入并放行的 raw 字节算（不再二次读盘，避免放行后被改的内容被一并盖章）；
+// 写入走同目录临时文件 + Sync + Rename 原子替换，半途失败不会截断唯一副本。
+func appendArchiveChecksum(path string, raw []byte) error {
+	body := append([]byte{}, raw...)
 	if len(body) > 0 && body[len(body)-1] != '\n' {
 		body = append(body, '\n')
 	}
@@ -424,7 +424,30 @@ func appendArchiveChecksum(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(body, append(tail, '\n')...), 0o600)
+	full := append(append([]byte{}, body...), tail...)
+	full = append(full, '\n')
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".archive-checksum-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(full); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 // splitArchiveLines 按 '\n' 切内容行（保留原始字节，空行由调用方跳过）。
@@ -442,7 +465,7 @@ func splitArchiveLines(b []byte) [][]byte {
 func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) error {
 	// 先整文件校验（单次读入，校验与解析同一份字节，不留 TOCTOU 窗口）：
 	// 归档文件损坏/被改动时拒绝恢复，避免任意笔记文本经 restore 进检索并间接进后续 prompt。
-	lines, legacy, err := readArchiveFile(path, allowLegacy, out)
+	lines, raw, legacy, err := readArchiveFile(path, allowLegacy, out)
 	if err != nil {
 		return err
 	}
@@ -567,9 +590,15 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 	// 只恢复 Note 不恢复边的话 `note rels` 永久显示 ×。
 	// 端点身份：本文件里恢复过的按 idMap；不在本文件里的必须确认那行仍是归档时那条（同 resolveRef）。
 	seen := map[archiveRelKey]bool{}
+	failedRels := map[archiveRelKey]bool{}
 	for _, ar := range pending {
 		if _, ok := idMap[ar.NoteID]; !ok {
-			edgeFailed += len(ar.Rels) // 所属笔记没恢复（或不在本文件里），它的边全部丢弃
+			// 所属笔记没恢复（或不在本文件里），它的边全部丢弃；旧归档文件里同一条边
+			// 可能挂在两条笔记下各写一份，先按三元组去重，等全部笔记处理完再统一计数
+			// （已由另一条恢复笔记成功写回的边不算失败）。
+			for _, rel := range ar.Rels {
+				failedRels[archiveRelKey{rel.Src, rel.Dst, rel.Kind}] = true
+			}
 			continue
 		}
 		n, skipped, err := restoreArchiveRels(db, ar, resolveRef, seen)
@@ -579,9 +608,21 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 		relsRestored += n
 		edgeFailed += skipped
 	}
+	for k := range failedRels {
+		mk := k
+		if src, ok := resolveRef(k.SRC); ok {
+			mk.SRC = src
+		}
+		if dst, ok := resolveRef(k.DST); ok {
+			mk.DST = dst
+		}
+		if !seen[mk] {
+			edgeFailed++
+		}
+	}
 	if legacy {
 		// 旧格式刚被显式放行：恢复后补写校验行，让后续再恢复回到可校验路径
-		if err := appendArchiveChecksum(path); err != nil {
+		if err := appendArchiveChecksum(path, raw); err != nil {
 			fmt.Fprintf(out, "⚠ 未能为旧归档文件补写 sha256 校验行（后续恢复仍需 --allow-legacy）：%v\n", err)
 		} else {
 			fmt.Fprintf(out, "已为旧归档文件补写 sha256 校验行，后续恢复将做完整性校验：%s\n", path)
