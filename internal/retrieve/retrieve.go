@@ -660,6 +660,11 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 		}
 		sids = kept
 	}
+	// as-of 条件必须在这里落地（2026-12-27 审查）：以前只有末尾的 filterAsOf，
+	// 名额先被 as-of 之后的新会话占掉、再在末尾丢掉 → 返回条数少于 Limit 且不回填。
+	if opt.AsOf > 0 && len(sids) > 0 {
+		sids = r.filterSidsAsOf(ctx, sids, opt.AsOf)
+	}
 	if len(sids) > opt.Limit {
 		sids = sids[:opt.Limit]
 	}
@@ -1496,6 +1501,58 @@ func (r *Recaller) metaOf(ctx context.Context, ids []int64) (map[int64]evMeta, e
 }
 
 // hydrate 取会话元信息 + 代表事件的切片（文本由 SQL 侧 substr 截断）。
+// filterSidsAsOf 在按 Limit 截断之前剔掉 as-of 时刻之后才出现的候选。
+//
+// 口径与 temporal.go 的 filterAsOf 一致（会话按 started_at、笔记按 created_at；
+// 页/文档伪会话保持原样），区别只在作用点：候选层先滤，末尾的 filterAsOf 留作兜底
+// （家族/页扩展补进来的也会被它拦下）。查询失败时不在这里丢候选（交给末尾兜底），
+// 宁可漏滤也不误删。
+func (r *Recaller) filterSidsAsOf(ctx context.Context, sids []string, at int64) []string {
+	if at <= 0 || len(sids) == 0 {
+		return sids
+	}
+	var real []string
+	for _, sid := range sids {
+		if noteID(sid) == 0 && !isPseudoID(sid) {
+			real = append(real, sid)
+		}
+	}
+	started := map[string]int64{}
+	if len(real) > 0 {
+		q := fmt.Sprintf(`SELECT id, started_at FROM sessions WHERE id IN (%s)`, placeholders(len(real)))
+		rows, err := r.db.R().QueryContext(ctx, q, toAnyStrings(real)...)
+		if err == nil {
+			for rows.Next() {
+				var sid string
+				var ts int64
+				if rows.Scan(&sid, &ts) == nil {
+					started[sid] = ts
+				}
+			}
+			rows.Close()
+		}
+	}
+	kept := sids[:0]
+	for _, sid := range sids {
+		if id := noteID(sid); id > 0 {
+			if n, err := r.db.NoteByID(id); err == nil && n != nil && n.CreatedAt > at {
+				continue
+			}
+			kept = append(kept, sid)
+			continue
+		}
+		if isPseudoID(sid) {
+			kept = append(kept, sid)
+			continue
+		}
+		if ts, ok := started[sid]; ok && ts > at {
+			continue
+		}
+		kept = append(kept, sid)
+	}
+	return kept
+}
+
 func (r *Recaller) hydrate(ctx context.Context, sids []string, best map[string]int64, snippet int, query string) ([]Hit, error) {
 	if len(sids) == 0 {
 		return nil, nil
