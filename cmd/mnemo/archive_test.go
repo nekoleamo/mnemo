@@ -357,3 +357,172 @@ func TestArchiveRestoreDanglingSuperseded(t *testing.T) {
 		t.Fatalf("保留笔记应指向恢复后的 B #%d，得到 #%d", newB, n.SupersededBy)
 	}
 }
+
+// TestArchiveRestoreChecksumIntegrity 归档完整性校验与旧格式放行的回归：
+//   - 新格式归档文件被篡改（正文被改/校验行被动过）→ --restore 直接拒绝且不写库
+//   - 无校验行的旧归档默认拒绝；--allow-legacy 显式放行后恢复，并给文件补写
+//     可再次校验通过的校验行（之后不再需要 --allow-legacy）
+func TestArchiveRestoreChecksumIntegrity(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	archiveMkNote(t, db, "rejected", "很久以前的被拒结论", 400)
+	archiveMkNote(t, db, "superseded", "很久以前的被取代结论", 400)
+	t.Setenv("MNEMO_ARCHIVE_DAYS", "30")
+	t.Setenv("MNEMO_ARCHIVE_KEEP", "0")
+	out, err := runCLI(t, "archive", "--db", dbPath, "--apply")
+	if err != nil {
+		t.Fatalf("archive --apply: %v\n%s", err, out)
+	}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(dbPath), "archive", "notes-*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("应恰好生成 1 份归档文件：%v %v", files, err)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ① 正文被篡改 → 拒绝，不写库
+	tf := filepath.Join(t.TempDir(), "tampered.jsonl")
+	if err := os.WriteFile(tf, []byte(strings.Replace(string(raw), "很久以前的被拒结论", "被偷换的结论", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, "archive", "--db", dbPath, "--restore", tf); err == nil {
+		t.Fatal("篡改正文的新格式归档应被拒绝恢复")
+	}
+	var cnt int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE text = ?1`, "被偷换的结论").Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("拒绝恢复后不该写库：%d %v", cnt, err)
+	}
+
+	// ② 手写无校验行的旧归档（剥掉末行校验行）：默认拒绝、放行后恢复并补写校验行
+	body := string(raw)
+	if i := strings.LastIndexByte(body[:len(body)-1], '\n'); i >= 0 {
+		body = body[:i+1]
+	} else {
+		body = ""
+	}
+	lf := filepath.Join(t.TempDir(), "legacy.jsonl")
+	if err := os.WriteFile(lf, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runCLI(t, "archive", "--db", dbPath, "--restore", lf); err == nil {
+		t.Fatal("无校验行的旧归档默认应拒绝恢复")
+	}
+	if n, _ := db.NoteByID(1); n != nil {
+		t.Fatal("拒绝恢复后不该写库")
+	}
+	out, err = runCLI(t, "archive", "--db", dbPath, "--restore", lf, "--allow-legacy")
+	if err != nil {
+		t.Fatalf("--allow-legacy 恢复失败：%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已为旧归档文件补写 sha256 校验行") {
+		t.Fatalf("恢复后应给旧归档补写校验行：\n%s", out)
+	}
+	nb, err := os.ReadFile(lf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(nb), "\n"), "\n")
+	var cs archiveChecksum
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &cs); err != nil || cs.SHA256 == "" {
+		t.Fatalf("补写后末行应是 sha256 校验行：%q %v", lines[len(lines)-1], err)
+	}
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE text = ?1`, "很久以前的被拒结论").Scan(&cnt); err != nil || cnt == 0 {
+		t.Fatalf("放行恢复后笔记应回到主表：%d %v", cnt, err)
+	}
+	// 补写校验行后再次恢复：不再需要 --allow-legacy 也能走可校验路径
+	if _, err := runCLI(t, "archive", "--db", dbPath, "--restore", lf); err != nil {
+		t.Fatalf("补写校验行后应可正常校验恢复：%v", err)
+	}
+}
+
+// TestArchiveRestoreExternalIdentityMismatch 归档后外部笔记（保留在主表里、被引用/声明边
+// 指向）的正文被改写：restore 应把该引用接回与声明边计入失败数，且不写回（不静默指到
+// 正文对不上的行上）。
+func TestArchiveRestoreExternalIdentityMismatch(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	oldA := archiveMkNote(t, db, "rejected", "被拒的旧结论", 400)
+	keep := archiveMkNote(t, db, "accepted", "保留在主表里的笔记", 1)
+	if _, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2`, oldA, keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DeclareNoteRel(store.NoteRel{Src: oldA, Dst: keep, Kind: "contradicts", Evidence: "两条冲突"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_ARCHIVE_DAYS", "30")
+	t.Setenv("MNEMO_ARCHIVE_KEEP", "0")
+	out, err := runCLI(t, "archive", "--db", dbPath, "--apply")
+	if err != nil {
+		t.Fatalf("archive --apply: %v\n%s", err, out)
+	}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(dbPath), "archive", "notes-*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("应恰好生成 1 份归档文件：%v %v", files, err)
+	}
+	// 归档后改写外部笔记正文 → 身份指纹对不上
+	if _, err := db.W().Exec(`UPDATE notes SET text = ?1 WHERE id = ?2`, "被换掉的正文", keep); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, "archive", "--db", dbPath, "--restore", files[0])
+	if err != nil {
+		t.Fatalf("archive --restore: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "引用接回 1 处") || !strings.Contains(out, "声明边 1 条") {
+		t.Fatalf("外部身份不符应计入引用/声明边失败数：\n%s", out)
+	}
+	n, err := db.NoteByID(keep)
+	if err != nil || n == nil {
+		t.Fatalf("保留笔记应在主表：%v", err)
+	}
+	if n.SupersededBy != 0 {
+		t.Fatalf("身份不符不该把 superseded_by 写回（指到正文对不上的行）：%+v", n)
+	}
+	var stale int
+	if err := db.R().QueryRow(`SELECT stale FROM note_links WHERE src = ?1 AND dst = ?2 AND kind = 'contradicts' AND origin = 'declared'`, oldA, keep).Scan(&stale); err == nil && stale != 1 {
+		t.Fatalf("身份不符不该恢复声明边（stale 应保持 1）：%d", stale)
+	}
+}
+
+// TestArchiveRestoreDupEdgeFailCount 所属笔记未恢复时，旧格式里跨笔记重复写的同一条
+// 声明边只计一次失败（不按 len(ar.Rels) 累加重复计数）。
+func TestArchiveRestoreDupEdgeFailCount(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	n1 := archiveMkNote(t, db, "rejected", "未恢复的笔记一", 400)
+	n2 := archiveMkNote(t, db, "rejected", "未恢复的笔记二", 400)
+	// 手写旧格式归档：只有 rels 行、没有笔记行（两条笔记都不会恢复），同一条边写两份
+	rel := store.NoteRel{Src: n1, Dst: n2, Kind: "contradicts"}
+	b1, err := json.Marshal(archiveRels{NoteID: n1, Rels: []store.NoteRel{rel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := json.Marshal(archiveRels{NoteID: n2, Rels: []store.NoteRel{rel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf := filepath.Join(t.TempDir(), "legacy-dup.jsonl")
+	if err := os.WriteFile(lf, append(append(b1, '\n'), append(b2, '\n')...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "archive", "--db", dbPath, "--restore", lf, "--allow-legacy")
+	if err != nil {
+		t.Fatalf("archive --restore: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "声明边 1 条") || strings.Contains(out, "声明边 2 条") {
+		t.Fatalf("重复边应只计一次失败：\n%s", out)
+	}
+}
