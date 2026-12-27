@@ -2,6 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -53,6 +56,30 @@ type archiveSuperseded struct {
 	SupersededBy int64 `json:"superseded_by"`
 }
 
+// archiveRefIdent 引用目标身份表：旧 id → 该行正文 sha256。
+// 归档时记下恢复阶段要按旧 id 写 superseded_by 的行（保留笔记、外部被指向笔记），
+// --restore 写库前先比对：行已不是归档时那条（被删后 id 被新笔记占用）就跳过并计入失败，
+// 不把 superseded_by 静默写到无关笔记上。
+//
+// 旧归档文件没有这一行：无法验证身份，恢复时跳过并计入失败（宁缺勿错）。
+type archiveRefIdent struct {
+	Refs map[int64]string `json:"ref_text_sha256"`
+}
+
+// archiveChecksum 归档文件末尾的整文件校验行：sha256 覆盖它之前的所有内容行（不含本行）。
+// --restore 先整文件校验，不一致直接拒绝恢复（归档文件被替换/伪造时，任意笔记文本
+// 会经 restore 进检索并间接注入后续 prompt）；没有本行的旧归档文件按「与数据库
+// 同级信任」原样恢复并给出提示。
+type archiveChecksum struct {
+	SHA256 string `json:"sha256_of_previous"`
+}
+
+// sha256Hex 正文指纹：只用于身份比对（归档/恢复同口径，都是原始 Text）。
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
 // archiveRelKey 声明边去重键：两端都在同一批归档里时 NoteRels 会各回一份。
 type archiveRelKey struct {
 	SRC, DST int64
@@ -75,6 +102,8 @@ func archiveCmd() *cobra.Command {
   默认 dry-run：只报告库体积、候选条数与预计回收字节，不写库。
   --apply      把候选写成 <库目录>/archive/notes-<时间>.jsonl 并从主表删除（可恢复）。
   --restore f  把归档文件里的笔记写回（尽量保留原 id；声明边按归档时的原值一并还原）。
+               归档文件末尾带 sha256 校验行，--restore 先整文件校验再写库；
+               无校验行的旧归档文件按「与数据库同级信任」恢复并提示。
 
 **原始 events / sessions / facts 不动** —— 归档只针对结论层里已失效的笔记。`,
 		Args: cobra.NoArgs,
@@ -184,21 +213,24 @@ func applyArchive(db *store.DB, dbPath string, cands []store.Note) (string, int,
 	}
 	// 主表里 superseded_by 指向被归档笔记的行：删之前必须解除（外键）；
 	// 保留下来的行把引用记进归档文件，恢复时接回。
-	rows, err := db.R().Query(`SELECT id, superseded_by FROM notes WHERE superseded_by IN (`+placeholders(len(ids))+`)`, ids...)
+	rows, err := db.R().Query(`SELECT id, superseded_by, text FROM notes WHERE superseded_by IN (`+placeholders(len(ids))+`)`, ids...)
 	if err != nil {
 		return "", 0, err
 	}
 	var refs []archiveSuperseded
 	var clearIDs []any
+	refIdent := map[int64]string{} // 旧 id → 归档时正文 sha256（恢复时校验身份）
 	for rows.Next() {
 		var id, sup int64
-		if err := rows.Scan(&id, &sup); err != nil {
+		var text string
+		if err := rows.Scan(&id, &sup, &text); err != nil {
 			rows.Close()
 			return "", 0, err
 		}
 		clearIDs = append(clearIDs, id)
 		if !archived[id] {
 			refs = append(refs, archiveSuperseded{NoteID: id, SupersededBy: sup})
+			refIdent[id] = sha256Hex(text)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -206,18 +238,50 @@ func applyArchive(db *store.DB, dbPath string, cands []store.Note) (string, int,
 		return "", 0, err
 	}
 	rows.Close()
+	// 被归档笔记的 superseded_by 若指向主表里另一条笔记（不在本批），
+	// 也记下它的正文指纹：恢复时沿用旧 id 前要比对该行没被删/复号。
+	var extSup []any
+	seenExt := map[int64]bool{}
+	for _, n := range cands {
+		if n.SupersededBy > 0 && !archived[n.SupersededBy] && !seenExt[n.SupersededBy] {
+			seenExt[n.SupersededBy] = true
+			extSup = append(extSup, n.SupersededBy)
+		}
+	}
+	if len(extSup) > 0 {
+		erows, err := db.R().Query(`SELECT id, text FROM notes WHERE id IN (`+placeholders(len(extSup))+`)`, extSup...)
+		if err != nil {
+			return "", 0, err
+		}
+		for erows.Next() {
+			var id int64
+			var text string
+			if err := erows.Scan(&id, &text); err != nil {
+				erows.Close()
+				return "", 0, err
+			}
+			refIdent[id] = sha256Hex(text)
+		}
+		if err := erows.Err(); err != nil {
+			erows.Close()
+			return "", 0, err
+		}
+		erows.Close()
+	}
 
 	f, path, err := createArchiveFile(dir)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
+	h := sha256.New()
+	mw := io.MultiWriter(f, h)
 	writeLine := func(v any) error {
 		b, err := json.Marshal(v)
 		if err != nil {
 			return err
 		}
-		_, err = f.Write(append(b, '\n'))
+		_, err = mw.Write(append(b, '\n'))
 		return err
 	}
 	for _, n := range cands {
@@ -234,6 +298,19 @@ func applyArchive(db *store.DB, dbPath string, cands []store.Note) (string, int,
 		if err := writeLine(r); err != nil {
 			return path, 0, err
 		}
+	}
+	if len(refIdent) > 0 {
+		if err := writeLine(archiveRefIdent{Refs: refIdent}); err != nil {
+			return path, 0, err
+		}
+	}
+	// 末尾追加整文件校验行（自身不计入 hash）
+	tail, err := json.Marshal(archiveChecksum{SHA256: hex.EncodeToString(h.Sum(nil))})
+	if err != nil {
+		return path, 0, err
+	}
+	if _, err := f.Write(append(tail, '\n')); err != nil {
+		return path, 0, err
 	}
 	if err := f.Sync(); err != nil {
 		return path, 0, err
@@ -280,8 +357,59 @@ func createArchiveFile(dir string) (*os.File, string, error) {
 	return nil, "", fmt.Errorf("归档文件名冲突过多：%s", base)
 }
 
+// verifyArchiveFile 校验归档文件末尾的 sha256 校验行，返回文件是否带校验行。
+// 不一致直接报错（拒绝恢复）；没有校验行的旧归档文件返回 (false, nil)。
+func verifyArchiveFile(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 64<<10)
+	h := sha256.New()
+	var prev []byte
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) == 0 {
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				return false, rerr
+			}
+			continue
+		}
+		if len(prev) > 0 {
+			h.Write(prev)
+		}
+		prev = line
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return false, rerr
+		}
+	}
+	var cs archiveChecksum
+	if json.Unmarshal(bytes.TrimSpace(prev), &cs) != nil || cs.SHA256 == "" {
+		return false, nil
+	}
+	if !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), cs.SHA256) {
+		return true, fmt.Errorf("归档文件 sha256 校验失败（文件被改动或替换，拒绝恢复）：%s", path)
+	}
+	return true, nil
+}
+
 // restoreArchive 恢复归档文件里的笔记与声明边。
 func restoreArchive(db *store.DB, out io.Writer, path string) error {
+	// 先整文件校验：归档文件可被替换/伪造，恢复后任意笔记文本会进检索并间接进后续 prompt。
+	hasSum, err := verifyArchiveFile(path)
+	if err != nil {
+		return err
+	}
+	if !hasSum {
+		fmt.Fprintf(out, "⚠ %s 无 sha256 校验行（旧归档格式），未做完整性校验；请确认文件来源可信\n", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -290,8 +418,9 @@ func restoreArchive(db *store.DB, out io.Writer, path string) error {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	var restored, failed, relsRestored int
-	idMap := map[int64]int64{} // 归档里的原 id → 恢复后的 id（id 冲突时会换新号）
-	inFile := map[int64]bool{} // 本文件里出现过的原 id（含恢复失败/冲突换号的）
+	idMap := map[int64]int64{}     // 归档里的原 id → 恢复后的 id（id 冲突时会换新号）
+	inFile := map[int64]bool{}     // 本文件里出现过的原 id（含恢复失败/冲突换号的）
+	refIdent := map[int64]string{} // 归档时记下的引用目标正文 sha256（旧 id → hash）
 	var pending []archiveRels
 	var pendingRefs []archiveSuperseded
 	type supFix struct{ noteID, oldSup int64 }
@@ -311,6 +440,19 @@ func restoreArchive(db *store.DB, out io.Writer, path string) error {
 		var sr archiveSuperseded
 		if json.Unmarshal([]byte(line), &sr) == nil && sr.NoteID > 0 && sr.SupersededBy > 0 {
 			pendingRefs = append(pendingRefs, sr)
+			continue
+		}
+		// 引用目标身份表（ref_text_sha256）
+		var ri archiveRefIdent
+		if json.Unmarshal([]byte(line), &ri) == nil && len(ri.Refs) > 0 {
+			for id, sum := range ri.Refs {
+				refIdent[id] = sum
+			}
+			continue
+		}
+		// 末尾校验行（校验阶段已比对，不当笔记解）
+		var cs archiveChecksum
+		if json.Unmarshal([]byte(line), &cs) == nil && cs.SHA256 != "" {
 			continue
 		}
 		var n store.Note
@@ -359,9 +501,26 @@ func restoreArchive(db *store.DB, out io.Writer, path string) error {
 		}
 		return 0
 	}
+	// verifyRef 确认 id 处的笔记仍是归档时那条（正文 sha256 与归档记录一致）；
+	// 没记指纹（旧归档文件）或已对不上（被删后 id 被新笔记占用）一律不算通过。
+	verifyRef := func(id int64, want string) bool {
+		if id <= 0 || want == "" {
+			return false
+		}
+		var text string
+		if err := db.R().QueryRow(`SELECT text FROM notes WHERE id = ?1`, id).Scan(&text); err != nil {
+			return false
+		}
+		return sha256Hex(text) == want
+	}
 	for _, fx := range supFixes {
 		target := resolveSup(fx.oldSup)
 		if target == 0 {
+			continue
+		}
+		// 目标在本文件里（走 idMap）则身份由恢复本身保证；沿用主表旧 id 时先比对指纹
+		if _, mapped := idMap[fx.oldSup]; !mapped && !verifyRef(target, refIdent[fx.oldSup]) {
+			failed++
 			continue
 		}
 		if _, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2`, target, fx.noteID); err != nil {
@@ -373,8 +532,17 @@ func restoreArchive(db *store.DB, out io.Writer, path string) error {
 		if target == 0 {
 			continue
 		}
-		if _, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2 AND superseded_by IS NULL`, target, r.NoteID); err != nil {
+		// 保留笔记那行必须仍是归档时那条：归档后被删、id 被新笔记占用时跳过
+		if !verifyRef(r.NoteID, refIdent[r.NoteID]) {
+			failed++
+			continue
+		}
+		res, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2 AND superseded_by IS NULL`, target, r.NoteID)
+		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			failed++
 		}
 	}
 	// 声明边按归档时的原 stale 写回：DeleteNote 把 declared 边全标了 stale=1，
