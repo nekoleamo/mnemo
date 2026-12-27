@@ -184,3 +184,47 @@ func TestRecallAsOfAndFactLinesAt(t *testing.T) {
 		}
 	}
 }
+
+// TestRecallAsOfBeforeLimit as-of 过滤必须在按 Limit 截断之前：
+// as-of 之后的新会话分数更高，若先截 Limit 再过滤会把名额占掉、返回条数少于 Limit。
+func TestRecallAsOfBeforeLimit(t *testing.T) {
+	db, err := store.Open(t.TempDir() + "/mnemo.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','/tmp')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO sessions(id, source_id, harness, project, started_at, title, turn_count)
+		VALUES ('s-old-1','pi','pi','/tmp/p',1000,'旧会话一',1),
+		       ('s-old-2','pi','pi','/tmp/p',1000,'旧会话二',1),
+		       ('s-new-1','pi','pi','/tmp/p',3000,'新会话一',1),
+		       ('s-new-2','pi','pi','/tmp/p',3000,'新会话二',1)`); err != nil {
+		t.Fatal(err)
+	}
+	// 新会话的事件先插（rowid 更小、在 OR 词法路里排名更高）：先截 Limit
+	// 会把两个名额全给 as-of 之后的新会话，过滤后返回 0 条。
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: "s-new-1", TurnIdx: 1, TS: 3000, Role: "assistant", Kind: "turn", Text: "沙箱里跑构建脚本总失败怎么办"},
+		{SessionID: "s-new-2", TurnIdx: 1, TS: 3000, Role: "assistant", Kind: "turn", Text: "沙箱里跑构建脚本总失败怎么办"},
+		{SessionID: "s-old-1", TurnIdx: 1, TS: 1000, Role: "assistant", Kind: "turn", Text: "沙箱里跑构建脚本总失败怎么办"},
+		{SessionID: "s-old-2", TurnIdx: 1, TS: 1000, Role: "assistant", Kind: "turn", Text: "沙箱里跑构建脚本总失败怎么办"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := New(db)
+	ctx := context.Background()
+	hits, _, err := r.Recall(ctx, "沙箱里跑构建脚本怎么办", Options{Limit: 2, Snippet: 40, AsOf: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("as-of 过滤应在 Limit 截断前，应回满 2 条，得到 %d：%v", len(hits), hits)
+	}
+	for _, h := range hits {
+		if h.SessionID == "s-new-1" || h.SessionID == "s-new-2" {
+			t.Fatalf("as-of=1500 不该看到 started_at=3000 的会话 %s", h.SessionID)
+		}
+	}
+}

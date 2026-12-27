@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -108,5 +110,250 @@ func TestArchiveDryRunApplyRestore(t *testing.T) {
 	}
 	if n, _ := db.NoteByID(oldSup); n.State != "superseded" {
 		t.Fatalf("恢复后状态应保留：%s", n.State)
+	}
+}
+
+// archiveMkNote 建一条笔记并把 updated_at 调到 ageDays 天前。
+func archiveMkNote(t *testing.T, db *store.DB, state, text string, ageDays int) int64 {
+	t.Helper()
+	id, err := db.AddNote(store.Note{Kind: "decision", State: state, Text: text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := store.NowMS() - int64(ageDays)*86400000
+	if _, err := db.W().Exec(`UPDATE notes SET updated_at = ?1 WHERE id = ?2`, ms, id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestArchiveApplyJSONAndPermissions `archive --apply --json` 必须真归档并输出 applied/archived；
+// 归档文件 0600、目录 0700；同一秒重跑不覆盖上一份唯一副本。
+func TestArchiveApplyJSONAndPermissions(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	oldRej := archiveMkNote(t, db, "rejected", "很久以前的被拒结论", 400)
+	oldSup := archiveMkNote(t, db, "superseded", "很久以前的被取代结论", 400)
+	t.Setenv("MNEMO_ARCHIVE_DAYS", "30")
+	t.Setenv("MNEMO_ARCHIVE_KEEP", "0")
+
+	out, err := runCLI(t, "archive", "--db", dbPath, "--apply", "--json")
+	if err != nil {
+		t.Fatalf("archive --apply --json: %v\n%s", err, out)
+	}
+	var res struct {
+		Applied     bool   `json:"applied"`
+		Archived    int    `json:"archived"`
+		Candidates  int    `json:"candidates"`
+		ArchivePath string `json:"archive_path"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("--json 输出不是 JSON：%v\n%s", err, out)
+	}
+	if !res.Applied || res.Archived != 2 || res.Candidates != 2 || res.ArchivePath == "" {
+		t.Fatalf("--apply --json 应真归档 2 条：%+v\n%s", res, out)
+	}
+	for _, id := range []int64{oldRej, oldSup} {
+		if n, _ := db.NoteByID(id); n != nil {
+			t.Fatalf("--apply --json 后 #%d 应已从主表删除", id)
+		}
+	}
+	fi, err := os.Stat(res.ArchivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("归档文件权限应 0600：%o", fi.Mode().Perm())
+	}
+	di, err := os.Stat(filepath.Dir(res.ArchivePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if di.Mode().Perm() != 0o700 {
+		t.Fatalf("归档目录权限应 0700：%o", di.Mode().Perm())
+	}
+
+	// 同秒重跑：createArchiveFile 独占创建，第二份不覆盖第一份
+	dir := t.TempDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f1, p1, err := createArchiveFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f1.WriteString("first\n"); err != nil {
+		t.Fatal(err)
+	}
+	f1.Close()
+	f2, p2, err := createArchiveFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2.Close()
+	if p1 == p2 {
+		t.Fatalf("同秒重跑不该撞名：%s", p1)
+	}
+	b, err := os.ReadFile(p1)
+	if err != nil || string(b) != "first\n" {
+		t.Fatalf("第二份创建后不该动第一份：%q %v", b, err)
+	}
+}
+
+// TestArchiveRestoreDeclaredEdgesAndSupersededRemap：
+//   - 同一批归档里两端都在的声明边只写一份、恢复只计数一次；stale 0/1 按归档时原值回来
+//   - 恢复时 id 冲突换了新号的笔记，其 superseded_by 按 idMap 改写（不静默指向旧 id 的新主人）
+func TestArchiveRestoreDeclaredEdgesAndSupersededRemap(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := archiveMkNote(t, db, "accepted", "基线笔记", 400)       // #1 不在候选
+	oldC := archiveMkNote(t, db, "accepted", "被取代的旧结论", 400)    // #2 待归档
+	oldB := archiveMkNote(t, db, "rejected", "取代旧结论的中间结论", 400) // #3 待归档
+	oldA := archiveMkNote(t, db, "rejected", "很久以前被拒的结论", 400)  // #4 待归档
+	if _, err := db.DeclareNoteRel(store.NoteRel{Src: oldB, Dst: oldC, Kind: "supersedes", Evidence: "旧结论被 B 取代"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DeclareNoteRel(store.NoteRel{Src: oldA, Dst: oldB, Kind: "contradicts", Evidence: "两条冲突"}); err != nil {
+		t.Fatal(err)
+	}
+	// 一条 stale=1、一条 stale=0：恢复后按归档时的原值回来
+	if _, err := db.W().Exec(`UPDATE note_links SET stale = 1 WHERE src = ?1 AND dst = ?2 AND kind = 'contradicts'`, oldA, oldB); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{oldC, oldB, oldA} {
+		if _, err := db.W().Exec(`UPDATE notes SET updated_at = ?1 WHERE id = ?2`, store.NowMS()-400*86400000, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("MNEMO_ARCHIVE_DAYS", "30")
+	t.Setenv("MNEMO_ARCHIVE_KEEP", "0")
+
+	out, err := runCLI(t, "archive", "--db", dbPath, "--apply")
+	if err != nil {
+		t.Fatalf("archive apply: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已归档 3 条") {
+		t.Fatalf("应归档 3 条：\n%s", out)
+	}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(dbPath), "archive", "notes-*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("应恰好生成 1 份归档文件：%v %v", files, err)
+	}
+	raw, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), `"kind":"contradicts"`); n != 1 {
+		t.Fatalf("两端都在的声明边应只写一份，得到 %d\n%s", n, raw)
+	}
+	// 归档后新建的笔记占住 oldC/oldB 的原 id
+	fill1 := archiveMkNote(t, db, "accepted", "归档后新建的无关笔记一", 0)
+	fill2 := archiveMkNote(t, db, "accepted", "归档后新建的无关笔记二", 0)
+	if fill1 != oldC || fill2 != oldB {
+		t.Fatalf("预期旧 id 被复用：fill=%d,%d oldC=%d oldB=%d", fill1, fill2, oldC, oldB)
+	}
+	_ = base
+
+	out, err = runCLI(t, "archive", "--db", dbPath, "--restore", files[0])
+	if err != nil {
+		t.Fatalf("archive restore: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已恢复 3 条") || !strings.Contains(out, "声明边 2 条") {
+		t.Fatalf("应恢复 3 条、2 条声明边（不重复计数）：\n%s", out)
+	}
+	noteIDByText := func(txt string) int64 {
+		t.Helper()
+		var id int64
+		if err := db.R().QueryRow(`SELECT id FROM notes WHERE text = ?1`, txt).Scan(&id); err != nil {
+			t.Fatalf("找不到笔记 %q：%v", txt, err)
+		}
+		return id
+	}
+	newA := noteIDByText("很久以前被拒的结论")
+	newB := noteIDByText("取代旧结论的中间结论")
+	newC := noteIDByText("被取代的旧结论")
+	if newB == oldB || newC == oldC {
+		t.Fatalf("撞 id 的笔记恢复后应换新号：newB=%d oldB=%d newC=%d oldC=%d", newB, oldB, newC, oldC)
+	}
+	nC, err := db.NoteByID(newC)
+	if err != nil || nC == nil {
+		t.Fatalf("恢复后的 #%d 不存在：%v", newC, err)
+	}
+	if nC.SupersededBy != newB {
+		t.Fatalf("superseded_by 应按 idMap 指向新号 #%d，得到 #%d（旧号 #%d 现属无关笔记）", newB, nC.SupersededBy, oldB)
+	}
+	var stale int
+	if err := db.R().QueryRow(`SELECT stale FROM note_links WHERE src = ?1 AND dst = ?2 AND kind = 'contradicts' AND origin = 'declared'`, newA, newB).Scan(&stale); err != nil {
+		t.Fatalf("contradicts 边没恢复：%v", err)
+	}
+	if stale != 1 {
+		t.Fatalf("contradicts 边应保留 stale=1，得到 %d", stale)
+	}
+	if err := db.R().QueryRow(`SELECT stale FROM note_links WHERE src = ?1 AND dst = ?2 AND kind = 'supersedes' AND origin = 'declared'`, newB, newC).Scan(&stale); err != nil {
+		t.Fatalf("supersedes 边没恢复：%v", err)
+	}
+	if stale != 0 {
+		t.Fatalf("supersedes 边应保留 stale=0，得到 %d", stale)
+	}
+}
+
+// TestArchiveRestoreDanglingSuperseded：主表里保留的笔记 superseded_by 指向被归档笔记时，
+// archive --apply 不应撞外键失败；引用记进归档文件，--restore 按 idMap 接回。
+func TestArchiveRestoreDanglingSuperseded(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	keep := archiveMkNote(t, db, "superseded", "保留在主表里的被取代结论", 1)
+	oldB := archiveMkNote(t, db, "rejected", "很久以前被拒且被 X 指向的结论", 400)
+	if _, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2`, oldB, keep); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_ARCHIVE_DAYS", "30")
+	t.Setenv("MNEMO_ARCHIVE_KEEP", "0")
+
+	out, err := runCLI(t, "archive", "--db", dbPath, "--apply")
+	if err != nil {
+		t.Fatalf("archive --apply 不应因外键失败：%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "已归档 1 条") {
+		t.Fatalf("应归档 1 条：\n%s", out)
+	}
+	n, err := db.NoteByID(keep)
+	if err != nil || n == nil || n.SupersededBy != 0 {
+		t.Fatalf("保留笔记的 superseded_by 应临时解除：%+v %v", n, err)
+	}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(dbPath), "archive", "notes-*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("应恰好生成 1 份归档文件：%v %v", files, err)
+	}
+	// 占住 oldB 的旧 id：恢复时应按 idMap 指向新号
+	if got := archiveMkNote(t, db, "accepted", "归档后新建的无关笔记", 0); got != oldB {
+		t.Fatalf("预期 oldB 的 id 被复用：got=%d oldB=%d", got, oldB)
+	}
+	out, err = runCLI(t, "archive", "--db", dbPath, "--restore", files[0])
+	if err != nil {
+		t.Fatalf("archive restore: %v\n%s", err, out)
+	}
+	n, err = db.NoteByID(keep)
+	if err != nil || n == nil || n.SupersededBy == 0 || n.SupersededBy == oldB {
+		t.Fatalf("恢复后应接回 B 的新 id（不是旧 id %d）：%+v %v", oldB, n, err)
+	}
+	var newB int64
+	if err := db.R().QueryRow(`SELECT id FROM notes WHERE text = ?1`, "很久以前被拒且被 X 指向的结论").Scan(&newB); err != nil {
+		t.Fatalf("恢复后的 B 不存在：%v", err)
+	}
+	if n.SupersededBy != newB {
+		t.Fatalf("保留笔记应指向恢复后的 B #%d，得到 #%d", newB, n.SupersededBy)
 	}
 }

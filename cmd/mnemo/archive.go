@@ -44,6 +44,21 @@ type archiveRels struct {
 	Rels   []store.NoteRel `json:"rels"`
 }
 
+// archiveSuperseded 归档时临时解除的引用：主表里保留下来的笔记 NoteID 的
+// superseded_by 指向了被归档的笔记 SupersededBy。notes.superseded_by 有外键
+// REFERENCES notes(id)，不先解除 DeleteNote 会报 FOREIGN KEY constraint failed；
+// 解除前记进归档文件，--restore 时按 idMap 映射后接回去。
+type archiveSuperseded struct {
+	NoteID       int64 `json:"superseded_ref_of"`
+	SupersededBy int64 `json:"superseded_by"`
+}
+
+// archiveRelKey 声明边去重键：两端都在同一批归档里时 NoteRels 会各回一份。
+type archiveRelKey struct {
+	SRC, DST int64
+	Kind     string
+}
+
 // archiveCmd 体积归档（P7）：把过期的失效结论（rejected/superseded）搬出主表，
 // 原始 events / sessions / facts 一律不动；默认 dry-run，可恢复到原表。
 func archiveCmd() *cobra.Command {
@@ -143,31 +158,80 @@ func applyArchive(db *store.DB, dbPath string, cands []store.Note) (string, int,
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", 0, err
 	}
+	archived := make(map[int64]bool, len(cands))
+	ids := make([]any, 0, len(cands))
+	for _, n := range cands {
+		archived[n.ID] = true
+		ids = append(ids, n.ID)
+	}
+	// 声明边按 (src,dst,kind) 去重：两端都在本批里的边会被 NoteRels 各回一份，
+	// 不去重的话归档文件里写两遍、恢复时重复计数。
+	relsByNote := make(map[int64][]store.NoteRel, len(cands))
+	seenRel := map[archiveRelKey]bool{}
+	for _, n := range cands {
+		rels, err := db.NoteRels(n.ID)
+		if err != nil {
+			return "", 0, err
+		}
+		for _, rel := range rels {
+			k := archiveRelKey{rel.Src, rel.Dst, rel.Kind}
+			if seenRel[k] {
+				continue
+			}
+			seenRel[k] = true
+			relsByNote[n.ID] = append(relsByNote[n.ID], rel)
+		}
+	}
+	// 主表里 superseded_by 指向被归档笔记的行：删之前必须解除（外键）；
+	// 保留下来的行把引用记进归档文件，恢复时接回。
+	rows, err := db.R().Query(`SELECT id, superseded_by FROM notes WHERE superseded_by IN (`+placeholders(len(ids))+`)`, ids...)
+	if err != nil {
+		return "", 0, err
+	}
+	var refs []archiveSuperseded
+	var clearIDs []any
+	for rows.Next() {
+		var id, sup int64
+		if err := rows.Scan(&id, &sup); err != nil {
+			rows.Close()
+			return "", 0, err
+		}
+		clearIDs = append(clearIDs, id)
+		if !archived[id] {
+			refs = append(refs, archiveSuperseded{NoteID: id, SupersededBy: sup})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return "", 0, err
+	}
+	rows.Close()
+
 	f, path, err := createArchiveFile(dir)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
+	writeLine := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(append(b, '\n'))
+		return err
+	}
 	for _, n := range cands {
-		b, err := json.Marshal(n)
-		if err != nil {
+		if err := writeLine(n); err != nil {
 			return path, 0, err
 		}
-		if _, err := f.Write(append(b, '\n')); err != nil {
-			return path, 0, err
+		if rels := relsByNote[n.ID]; len(rels) > 0 {
+			if err := writeLine(archiveRels{NoteID: n.ID, Rels: rels}); err != nil {
+				return path, 0, err
+			}
 		}
-		rels, err := db.NoteRels(n.ID)
-		if err != nil {
-			return path, 0, err
-		}
-		if len(rels) == 0 {
-			continue
-		}
-		rb, err := json.Marshal(archiveRels{NoteID: n.ID, Rels: rels})
-		if err != nil {
-			return path, 0, err
-		}
-		if _, err := f.Write(append(rb, '\n')); err != nil {
+	}
+	for _, r := range refs {
+		if err := writeLine(r); err != nil {
 			return path, 0, err
 		}
 	}
@@ -176,6 +240,11 @@ func applyArchive(db *store.DB, dbPath string, cands []store.Note) (string, int,
 	}
 	if err := f.Close(); err != nil {
 		return path, 0, err
+	}
+	if len(clearIDs) > 0 {
+		if _, err := db.W().Exec(`UPDATE notes SET superseded_by = NULL WHERE id IN (`+placeholders(len(clearIDs))+`)`, clearIDs...); err != nil {
+			return path, 0, err
+		}
 	}
 	var removed int
 	for _, n := range cands {
@@ -222,7 +291,11 @@ func restoreArchive(db *store.DB, out io.Writer, path string) error {
 	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	var restored, failed, relsRestored int
 	idMap := map[int64]int64{} // 归档里的原 id → 恢复后的 id（id 冲突时会换新号）
+	inFile := map[int64]bool{} // 本文件里出现过的原 id（含恢复失败/冲突换号的）
 	var pending []archiveRels
+	var pendingRefs []archiveSuperseded
+	type supFix struct{ noteID, oldSup int64 }
+	var supFixes []supFix
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -234,11 +307,24 @@ func restoreArchive(db *store.DB, out io.Writer, path string) error {
 			pending = append(pending, ar)
 			continue
 		}
+		// 归档时解除的 superseded_by 引用行（superseded_ref_of）
+		var sr archiveSuperseded
+		if json.Unmarshal([]byte(line), &sr) == nil && sr.NoteID > 0 && sr.SupersededBy > 0 {
+			pendingRefs = append(pendingRefs, sr)
+			continue
+		}
 		var n store.Note
 		if err := json.Unmarshal([]byte(line), &n); err != nil {
 			failed++
 			continue
 		}
+		if n.ID > 0 {
+			inFile[n.ID] = true
+		}
+		oldSup := n.SupersededBy
+		// superseded_by 先留空、等全部笔记恢复完按 idMap 回填：id 冲突换了新号时，
+		// 旧 id 可能已被别的笔记占用，直接写会静默指向一条无关笔记。
+		n.SupersededBy = 0
 		got, err := db.RestoreNote(n)
 		if err != nil {
 			failed++
@@ -247,18 +333,58 @@ func restoreArchive(db *store.DB, out io.Writer, path string) error {
 		if n.ID > 0 {
 			idMap[n.ID] = got
 		}
+		if oldSup > 0 {
+			supFixes = append(supFixes, supFix{noteID: got, oldSup: oldSup})
+		}
 		restored++
 	}
 	if err := sc.Err(); err != nil {
 		return err
 	}
+	// 旧 id → 恢复后的 id；目标不在本文件但还在主表就沿用原 id。
+	// 在本文件里却恢复失败的（原 id 可能被无关笔记复用）不回落，留空更安全。
+	resolveSup := func(old int64) int64 {
+		if old <= 0 {
+			return 0
+		}
+		if v, ok := idMap[old]; ok {
+			return v
+		}
+		if inFile[old] {
+			return 0
+		}
+		var have int
+		if err := db.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE id = ?1`, old).Scan(&have); err == nil && have > 0 {
+			return old
+		}
+		return 0
+	}
+	for _, fx := range supFixes {
+		target := resolveSup(fx.oldSup)
+		if target == 0 {
+			continue
+		}
+		if _, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2`, target, fx.noteID); err != nil {
+			return err
+		}
+	}
+	for _, r := range pendingRefs {
+		target := resolveSup(r.SupersededBy)
+		if target == 0 {
+			continue
+		}
+		if _, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2 AND superseded_by IS NULL`, target, r.NoteID); err != nil {
+			return err
+		}
+	}
 	// 声明边按归档时的原 stale 写回：DeleteNote 把 declared 边全标了 stale=1，
 	// 只恢复 Note 不恢复边的话 `note rels` 永久显示 ×。
+	seen := map[archiveRelKey]bool{}
 	for _, ar := range pending {
 		if _, ok := idMap[ar.NoteID]; !ok {
 			continue // 那条笔记没恢复成功（或不在本文件里），不复活它的边
 		}
-		n, err := restoreArchiveRels(db, ar, idMap)
+		n, err := restoreArchiveRels(db, ar, idMap, seen)
 		if err != nil {
 			return err
 		}
@@ -271,7 +397,9 @@ func restoreArchive(db *store.DB, out io.Writer, path string) error {
 // restoreArchiveRels 把一条笔记的归档声明边按原值写回，返回写回的边数。
 // 原 id 与恢复后 id 不同的（id 冲突分配了新号）按 idMap 改写两端；
 // 边还在就只改 stale，边不在了（归档后又被删过）就按归档记录重插。
-func restoreArchiveRels(db *store.DB, ar archiveRels, idMap map[int64]int64) (int, error) {
+// seen 按改写后的 (src,dst,kind) 去重：旧归档文件里两端都在的边可能写了两遍，
+// 恢复时只处理/计数一次。
+func restoreArchiveRels(db *store.DB, ar archiveRels, idMap map[int64]int64, seen map[archiveRelKey]bool) (int, error) {
 	n := 0
 	for _, rel := range ar.Rels {
 		src, dst := rel.Src, rel.Dst
@@ -281,6 +409,11 @@ func restoreArchiveRels(db *store.DB, ar archiveRels, idMap map[int64]int64) (in
 		if v, ok := idMap[dst]; ok {
 			dst = v
 		}
+		k := archiveRelKey{src, dst, rel.Kind}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
 		stale := 0
 		if rel.Stale {
 			stale = 1
