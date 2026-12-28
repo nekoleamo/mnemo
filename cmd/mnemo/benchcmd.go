@@ -1415,16 +1415,11 @@ func absSetPath(p string) string {
 // 库里最新同批次是 684/629，因为一个是 12-06 的 dev 构建、一个是 v0.4.4 时代的行）。
 // 地板口径固定三条：kind='合计' · 同版本 · 最新 created_at。没有版本标记的行只列出来，
 // 标"不可归因"，不参与地板。
-// benchGenerationLabel 一条成绩行的代次标签（键是 store.BenchResult.Generation()，
-// 这里只负责给人看的短标签：快照 basename 或「未记」 + embedding 模型）。
+// benchGenerationLabelOf 用「快照路径 + 已归并的 embedding 模型」拼代次标签。
 //
 // 空 db_snapshot 只出现在 v20 之前或 promote 搬运的不可归因行（benchProvenance 对活库也记
 // 绝对路径），不能推断成「活库」——那是在凭空断言跑评测用的库（2026-12-29 审查）。
-func benchGenerationLabel(r store.BenchResult) string {
-	return benchGenerationLabelOf(r.Snapshot, r.EmbedModel)
-}
-
-// benchGenerationLabelOf 用「快照路径 + 已归并的 embedding 模型」拼代次标签。
+// 调用方要先把 base 档的空 embed_model 经 benchGenIndex 归并（ix.gen）。
 func benchGenerationLabelOf(snapshot, model string) string {
 	snap := "未记"
 	if snapshot != "" {
@@ -1700,7 +1695,7 @@ func benchBaselineCmd() *cobra.Command {
 					// 两边口径必须一致（2026-12-08 审查：同一条命令两种地板）。
 					ver += "（同版本不同构建）"
 				}
-				snap := "活库"
+				snap := "未记" // 空 = v20 之前的旧行或 promote 搬运的不可归因行，不能推断成活库
 				if r.Snapshot != "" {
 					// 非空路径不等于快照：活库也会被 benchProvenance 记下绝对路径。
 					if m, ok := readSnapshotMarker(r.Snapshot); ok {
@@ -1906,7 +1901,7 @@ func baselineDocBlock(rows []baselineMatrix, when, usedVersion, usedCommit strin
 	case len(frozen) > 1:
 		fmt.Fprintf(&b, " · 快照 %s（**不是同一份**，跨行比数要小心）", strings.Join(frozen, " / "))
 	case len(liveSnaps) == 0:
-		b.WriteString(" · 快照未记录（活库/旧行）")
+		b.WriteString(" · 快照未记录（不可归因）")
 	}
 	if len(liveSnaps) > 0 {
 		fmt.Fprintf(&b, " · %s（**活库/未冻结，不可归因**）", strings.Join(liveSnaps, " / "))

@@ -54,26 +54,45 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 			normalized, len(scores))
 	}
 	liveModel := retrieve.ResolveEmbed(db).Model
+	// 另一代次行的标签走 benchGenIndex 归一化，与同一份输出里的 benchGenerationNote 同源：
+	// 未归一的标签会和提示句里的代次自相矛盾（2026-12-29 审查 low）。
+	ix := newBenchGenIndex(benchScoreRows(scores))
 	for _, sc := range scores {
-		if sc.CrossGeneration(db, liveModel) {
-			// 跨代次（db_snapshot / embed_model 与当前活库不同）的成绩不拿它的会话数和现状比
-			//（语料不是同一份，涨跌说明不了过期），只提示它属于哪个代次（2026-12-29 审查）。
-			fmt.Fprintf(out, "· 评测成绩（另一代次，不跨代比）：%s · %s\n", sc.Line(), benchGenerationLabel(sc.Tot))
-			continue
-		}
+		// 跨代次（语料或 embedding 口径与当前活库对不上）不用会话数判 gap，
+		// 但 age/retired 与语料无关照常判（2026-12-29 审查 high：整条跳过等于告警永不触发）。
+		cross := sc.CrossGeneration(db, liveModel)
 		score := sc.Line()
-		level, note := sc.Stale(total, gap, stale, now)
+		level, note := sc.staleOf(cross, total, gap, stale, now)
 		switch level {
 		case "gap":
 			warn("评测成绩可能过期：%s —— %s", score, note)
 		case "age":
-			warn("评测成绩过期：%s —— %s", score, note)
+			if cross {
+				_, label := ix.gen(sc.Tot)
+				warn("评测成绩过期（另一代次，只按年龄判）：%s · %s —— %s", score, label, note)
+			} else {
+				warn("评测成绩过期：%s —— %s", score, note)
+			}
 		case "retired":
 			fmt.Fprintf(out, "· 评测成绩：%s —— %s\n", score, note)
 		default:
-			ok("评测成绩：%s（%s）", score, note)
+			if cross {
+				_, label := ix.gen(sc.Tot)
+				fmt.Fprintf(out, "· 评测成绩（另一代次，不跨代比）：%s · %s（%s）\n", score, label, note)
+			} else {
+				ok("评测成绩：%s（%s）", score, note)
+			}
 		}
 	}
+}
+
+// benchScoreRows 摊平成 store 行（代次归一化需要原始行）。
+func benchScoreRows(scores []benchScore) []store.BenchResult {
+	rows := make([]store.BenchResult, 0, len(scores))
+	for _, sc := range scores {
+		rows = append(rows, sc.Tot)
+	}
+	return rows
 }
 
 // benchScore 一条「某套集 + 某档位」的最新成绩（只看"合计"行，分类行是它的拆分）。
@@ -95,15 +114,33 @@ type benchScore struct {
 	Retired bool `json:"retired,omitempty"`
 }
 
-// CrossGeneration 这条成绩是不是「另一代次」（与当前活库的 db_snapshot / embed_model 对不上）。
+// SameCorpus 这条成绩的语料与本活库同不同源（同源才拿会话数比涨跌）。
 //
-// 跨代次的成绩不拿来和现状比（只提示代次）：语料库换了，会话数涨跌说明不了它过期。
-//   - db_snapshot 为空 = v20 之前或 promote 搬运的不可归因行，无从判定代次 → 按老口径照常判；
-//   - snapshot 非空但与当前库不是同一个文件（冻结快照 / 固定 corpus）→ 另一代次；
+// 2026-12-29 审查 high：以前「snapshot 路径 != db.Path()」一律判跨代 —— 而 `bench auto`
+// （文档标准流程）永远在冻结快照 weekly-snap/bench-auto-*.db 上跑、promote 回来原样保留该路径，
+// 于是活库成绩行恒跨代，体检的 gap/age/retired 判定整条失效。判定改成看**血统**：
+//   - db_snapshot 为空 = v20 之前或 promote 搬运的不可归因行，无从判定代次 → 按老口径照常比；
+//   - db_snapshot 就是本活库 → 同源；
+//   - db_snapshot 带冻结名片、名片 From 就是本活库 → 同源（冻结快照是本活库某一时刻的副本，
+//     之后会话涨了正是 gap 要报的）；
+//   - 其余（另一份库 / 固定 corpus / 名片没了）→ 另一代语料，不拿会话数比。
+func (b benchScore) SameCorpus(db *store.DB) bool {
+	if b.Tot.Snapshot == "" || sameFile(b.Tot.Snapshot, db.Path()) {
+		return true
+	}
+	if m, ok := readSnapshotMarker(b.Tot.Snapshot); ok && m.From != "" {
+		return cleanAbs(m.From) == cleanAbs(db.Path()) || sameFile(m.From, db.Path())
+	}
+	return false
+}
+
+// CrossGeneration 这条成绩是不是「另一代次」（语料或 embedding 口径与当前活库对不上）。
+//
+// 语料同不同源交给 SameCorpus（快照路径不同 ≠ 另一代语料）；模型侧：
 //   - embed_model 为空 = base 档不调模型或没记（不是换了模型）→ 不算换代；
 //   - 行里记了模型且与当前配置模型不同 → 另一代次。
 func (b benchScore) CrossGeneration(db *store.DB, liveModel string) bool {
-	if b.Tot.Snapshot != "" && !sameFile(b.Tot.Snapshot, db.Path()) {
+	if !b.SameCorpus(db) {
 		return true
 	}
 	return b.Tot.EmbedModel != "" && liveModel != "" && b.Tot.EmbedModel != liveModel
@@ -166,6 +203,12 @@ func (b benchScore) Line() string {
 // 两个阈值都由调用方给（doctor 的 derivedGap / derivedStaleHours），
 // 这样界面和体检用的是同一套数字，不用在两处各写一遍。
 func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now int64) (string, string) {
+	return b.staleOf(false, total, gap, staleFor, now)
+}
+
+// staleOf 与 Stale 同一套判定，多一位「会不会跨代次」：跨代成绩的语料不是同一份，跳过
+// 语料 gap，但 age/retired 与语料无关照常判（2026-12-29 审查 high）。
+func (b benchScore) staleOf(cross bool, total int, gap float64, staleFor time.Duration, now int64) (string, string) {
 	if b.Retired {
 		// 已停用的集不谈过期：它的分数本来就不参与分母，报警只会让人天天去关体检。
 		return "retired", "已停用（不在 eval-sets.txt 白名单里），成绩只作历史参考"
@@ -179,7 +222,7 @@ func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now in
 	}
 	// 会话数涨了不等于文档集过期：doc-30 的语料是文档索引，拿 SessionsAt 判只会给出假过期。
 	// （文档层的计数没在成绩行里存，所以 doc 集这一版只看 age 档。）
-	if b.Tot.Kind != benchSetDoc && total > 0 && b.SessionsAt > 0 {
+	if !cross && b.Tot.Kind != benchSetDoc && total > 0 && b.SessionsAt > 0 {
 		pct := float64(total-b.SessionsAt) / float64(b.SessionsAt) * 100
 		if pct/100 > gap {
 			return "gap", fmt.Sprintf("跑的时候 %d 个会话，现在 %d 个（%+.1f%%），重跑：%s",
@@ -204,17 +247,22 @@ func benchScores(db *store.DB) ([]benchScore, error) {
 	if err != nil {
 		return nil, err
 	}
-	ix := newBenchGenIndex(res)
+	// 只认默认 mode（空串）：实验口径（`--exclude-since` 的 mode=since-<日期>、
+	// `bench eval --mode fix --save`）不是现值。不筛的话，一旦这类行被 --promote
+	// 搬进活库，它的「合计」行会按 set+tier 与地板行共用一组，体检把实验值报成现状
+	//（2026-12-12 审查 medium；文档表早就只认默认 mode，这里对齐）。
+	// **先筛再建归一化索引**：实验行的 embed_model 不该污染默认行的代次归一
+	//（2026-12-29 审查 medium）。
+	rows := make([]store.BenchResult, 0, len(res))
+	for _, r := range res {
+		if r.Mode == "" {
+			rows = append(rows, r)
+		}
+	}
+	ix := newBenchGenIndex(rows)
 	idx := map[string]int{}
 	var out []benchScore
-	for _, r := range res {
-		// 只认默认 mode（空串）：实验口径（`--exclude-since` 的 mode=since-<日期>、
-		// `bench eval --mode fix --save`）不是现值。不筛的话，一旦这类行被 --promote
-		// 搬进活库，它的「合计」行会按 set+tier 与地板行共用一组，体检把实验值报成现状
-		//（2026-12-12 审查 medium；文档表早就只认默认 mode，这里对齐）。
-		if r.Mode != "" {
-			continue
-		}
+	for _, r := range rows {
 		// 分组键带代次（经 benchGenIndex 归一化，base 行的空 embed_model 不另算一代）：
 		// 同一套集同一档位跨代次的两行不互相顶掉，体检/趋势各报各的（不跨代比）。
 		genKey, _ := ix.gen(r)
