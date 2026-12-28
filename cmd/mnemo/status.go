@@ -723,14 +723,16 @@ func vectorLayerCheck(warn, ok func(string, ...any), db *store.DB) {
 		}
 		warn("session_vectors 混着 %d 个模型（%s）：不同向量空间不能混算，召回向量路已整条关闭 → mnemo vector build --rebuild",
 			len(models), strings.Join(parts, " · "))
-	} else if cfg := retrieve.ResolveEmbed(db); cfg.Model != "" && cfg.Model != models[0].Model {
-		warn("embed_model 配置是 %s，但 session_vectors 是 %s 建的（%d 段）：召回向量路会被静默闸掉（退回词法路）→ mnemo model set embed_model %s，或按新模型重建 mnemo vector build --rebuild",
-			cfg.Model, models[0].Model, models[0].Rows, models[0].Model)
-	}
-	// 同模型名下混维度：sessionVecHeader 遇 dims>1 直接报错 → 向量路整条关闭（与混模型同性质），
-	// 旧实现只查模型数，这里会误报全绿。
-	if dims, derr := db.VectorDims(); derr == nil && dims > 1 {
-		warn("session_vectors 同模型下混着 %d 种维度：不同向量空间不能混算（换模型/增量重建的过渡态），召回向量路已整条关闭 → mnemo vector build --rebuild", dims)
+	} else {
+		if cfg := retrieve.ResolveEmbed(db); cfg.Model != "" && cfg.Model != models[0].Model {
+			warn("embed_model 配置是 %s，但 session_vectors 是 %s 建的（%d 段）：召回向量路会被静默闸掉（退回词法路）→ mnemo model set embed_model %s，或按新模型重建 mnemo vector build --rebuild",
+				cfg.Model, models[0].Model, models[0].Rows, models[0].Model)
+		}
+		// 同模型下混维度：sessionVecHeader 遇 dims>1 直接报错 → 向量路整条关闭（与混模型同性质）。
+		// 放在「单模型」分支里：混模型时 VectorDims 同样 >1，两条叠报既重复又把「同模型下」说成假话。
+		if dims, derr := db.VectorDims(); derr == nil && dims > 1 {
+			warn("session_vectors 同模型下混着 %d 种维度（%s）：不同向量空间不能混算（换模型/增量重建的过渡态），召回向量路已整条关闭 → mnemo vector build --rebuild", dims, models[0].Model)
+		}
 	}
 	n8, nf32, other, ferr := db.VectorForms()
 	if ferr == nil && nf32+other > 0 {

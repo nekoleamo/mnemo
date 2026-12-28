@@ -52,7 +52,7 @@ type BenchResult struct {
 	Tier              string `json:"tier"`
 	Mode              string `json:"mode,omitempty"`
 	// EmbedModel 这次评测用的 embedding 模型口径（v25）：与 db_snapshot 一起构成代次键（见 Generation）。
-	// 空串 = v25 之前的旧行或当时没配 embed_model（不可归因）。
+	// 空串 = v25 之前的旧行、base 档（不调模型）或当时没配 embed_model（不可归因）。
 	EmbedModel string `json:"embed_model,omitempty"`
 	SessionsAt int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
 	CreatedAt  int64  `json:"created_at"`
@@ -76,6 +76,12 @@ type BenchProvenance struct {
 	Rerank         string
 	RerankDegraded int
 }
+
+// Carried 这一行是不是从快照**搬运**来的（而不是新测量）。
+//
+// 当前判定就是「带 created_at」：`bench baseline --promote` 搬快照行时保留原时间戳（见 SaveBenchResults），
+// 现场跑出来的测量行不带。它同时是「不能拿当前配置去补口径」的信号：搬运行的口径只能照抄快照。
+func (r BenchResult) Carried() bool { return r.CreatedAt > 0 }
 
 // Generation 一条成绩行的代次键（db_snapshot + embed_model）：两者任一不同就是不同代次
 // （换了库/换了 embedding 模型，分数不在同一口径），不能跨代比，只能提示。
@@ -132,7 +138,17 @@ func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, se
 	if err := d.ensureBenchEmbedModelColumn(); err != nil {
 		return err
 	}
-	resolvedEmbed := benchResolveEmbedModel(d)
+	// embed_model 口径只在「这一档真会调 embedding」且「行是新测量」时才回落当前配置：
+	//   - base 档不调模型 → 写出来的行根本没调过 embedding，盖上一个模型名就是伪造归因；
+	//   - 搬运（Carried，promote 从快照搬的行）→ 空串是快照里的实情（当时没配/旧版本），
+	//     盖成今天的配置同样是把「不可归因」的状态抹掉。
+	// 行自带非空一律原样保留（promote 搬行时就是靠它把快照口径带过来）。
+	rowTier, terr := tier.Parse(tierName)
+	usesEmbed := terr == nil && tier.Allows(rowTier, "vector-embed")
+	resolvedEmbed := ""
+	if usesEmbed {
+		resolvedEmbed = benchResolveEmbedModel(d)
+	}
 	tx, err := d.w.Begin()
 	if err != nil {
 		return err
@@ -172,12 +188,13 @@ func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, se
 		// 带 created_at 的行（`bench baseline --promote` 从快照搬过来的）保留原时间戳：
 		// 一律写成 now 会让上周的成绩看起来刚跑过，evalDue/doctor 的过期判定因此永远不触发。
 		createdAt := now
-		if r.CreatedAt > 0 {
+		if r.Carried() {
 			createdAt = r.CreatedAt
 		}
-		// embed_model 按行优先（promote 搬运保留快照里的口径），否则取当前配置口径。
+		// embed_model 按行优先（promote 搬运保留快照里的口径）：空值只在「新测量 + 该档会调模型」时
+		// 回落当前配置；搬运行的空值保持空（不可归因），base 档行也写空串。
 		embedModel := r.EmbedModel
-		if embedModel == "" {
+		if embedModel == "" && !r.Carried() && usesEmbed {
 			embedModel = resolvedEmbed
 		}
 		if _, err := tx.Exec(`INSERT INTO bench_results
