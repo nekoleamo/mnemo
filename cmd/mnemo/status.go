@@ -482,6 +482,8 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 		// 评测成绩也当派生层看：它是"某时刻对某份语料"的快照，语料变了就不再代表现状
 		benchFreshCheck(w, warn, ok, db, int(counts.Sessions), derivedGap,
 			time.Duration(derivedStaleHours)*time.Hour)
+		// 代次提示（db_snapshot + embed_model）：不同代次不跨代比，只提示，不算问题
+		benchGenerationCheck(w, db)
 		// 快照卫生：临时目录里躺着的评测快照（>7 天就该清，因为"库里有成绩"可能是假象）
 		checkEvalSnapshots(w, warn, ok)
 		// 文档里的基线表必须与库逐格一致（它是"数字口径唯一出处"，漂了就是第二套数）
@@ -569,9 +571,20 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		warn("会话向量读不了（%v）→ mnemo db repair（清一下缺的对象），然后 mnemo vector build", err)
 	} else {
 		builtAt, _ := db.VectorBuiltAt()
-		check("会话向量", "mnemo vector build（需 embedding 服务）", with, builtAt)
-		if with == 0 && tier.Usable(db, "vector-embed") {
-			warn("tier=pro 但库里没有会话向量：英文/复述类召回会退到比 base 更差（pro 档按设计关掉了关键词路）→ mnemo vector build")
+		// 会话向量是 pro 档能力（vector-embed）：base 档不调模型，这一层根本不参与召回。
+		// base 档若还报「落后/过期 → mnemo vector build」，会与同一份输出里 checkEmbedLayer 的
+		// 「base 档不调模型，所以这条路没开」自相矛盾，还把 doctor 退出码抬成非零（2026-12-29 审查）。
+		if !tier.Usable(db, "vector-embed") {
+			if with == 0 {
+				fmt.Fprintln(out, "· 会话向量 未启用（要的话：mnemo vector build（需 embedding 服务））")
+			} else {
+				fmt.Fprintf(out, "· 会话向量 覆盖 %d/%d 个会话（base 档不调模型，这条路没开）\n", with, total)
+			}
+		} else {
+			check("会话向量", "mnemo vector build（需 embedding 服务）", with, builtAt)
+			if with == 0 {
+				warn("tier=pro 但库里没有会话向量：英文/复述类召回会退到比 base 更差（pro 档按设计关掉了关键词路）→ mnemo vector build")
+			}
 		}
 		// 换模型/迁移/预算三条都是「静默降级」型缺陷：不影响退出码以外的一切，只能靠体检提前抓。
 		vectorLayerCheck(warn, ok, db)

@@ -341,7 +341,11 @@ func TestVectorCommands(t *testing.T) {
 
 // TestDoctorDerivedLayers doctor 要能发现"派生层悄悄变旧"这件事：
 // LSA / 会话向量 / 模板问都是快照，新会话不会自动进来，而它们都是增强路——缺了不会报错，只会让召回变差。
+//
+// 会话向量是 pro 档能力（vector-embed）：覆盖率落后/过期只在 pro 档告警；
+// base 档只打一行中性覆盖率、doctor 仍 exit 0（与 checkEmbedLayer「base 档不调模型」同口径）。
 func TestDoctorDerivedLayers(t *testing.T) {
+	t.Setenv("MNEMO_TIER", "")
 	dbPath, _ := fixtureDB(t)
 
 	// 一个都没建：只提示，不当问题（doctor 仍 exit 0）
@@ -375,15 +379,39 @@ func TestDoctorDerivedLayers(t *testing.T) {
 	}
 	db.Close()
 
+	// base 档：覆盖落后也不告警，只打中性覆盖率，doctor 仍 exit 0
 	out, err = runCLI(t, "doctor", "--db", dbPath)
-	if err == nil {
-		t.Fatalf("覆盖落后时 doctor 应非 0 退出:\n%s", out)
+	if err != nil {
+		t.Fatalf("base 档覆盖落后不该让 doctor 失败: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "会话向量 落后") {
-		t.Fatalf("doctor 没报向量覆盖落后:\n%s", out)
+	for _, want := range []string{"会话向量 覆盖 1/2 个会话（base 档不调模型，这条路没开）"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("base 档没打中性覆盖率 %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"会话向量 落后", "会话向量 过期"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("base 档不该告警 %q:\n%s", bad, out)
+		}
 	}
 
-	// 补齐覆盖，但把 built_at 改成很久以前 → 报过期
+	// pro 档：同一份落后覆盖应告警并非 0 退出（告警文本必须出现）
+	db, err = store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setProVectorTier(t, db, "Qwen3-Embedding-0.6B")
+	db.Close()
+	out, err = runCLI(t, "doctor", "--db", dbPath)
+	if err == nil {
+		t.Fatalf("pro 档覆盖落后时 doctor 应非 0 退出:\n%s", out)
+	}
+	if !strings.Contains(out, "会话向量 落后") {
+		t.Fatalf("pro 档 doctor 没报向量覆盖落后:\n%s", out)
+	}
+
+	// 补齐覆盖，但把 built_at 改成很久以前 → pro 档报过期；
+	// base 档（同一份库）只打中性覆盖率、不告警，也不抬退出码。
 	db, err = store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -401,10 +429,71 @@ func TestDoctorDerivedLayers(t *testing.T) {
 
 	out, err = runCLI(t, "doctor", "--db", dbPath, "--derived-stale-hours", "24")
 	if err == nil {
-		t.Fatalf("过期时 doctor 应非 0 退出:\n%s", out)
+		t.Fatalf("pro 档过期时 doctor 应非 0 退出:\n%s", out)
 	}
 	if !strings.Contains(out, "会话向量 过期") {
-		t.Fatalf("doctor 没报向量过期:\n%s", out)
+		t.Fatalf("pro 档 doctor 没报向量过期:\n%s", out)
+	}
+
+	db, err = store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MetaSet("tier", "base"); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	out, err = runCLI(t, "doctor", "--db", dbPath, "--derived-stale-hours", "24")
+	if err != nil {
+		t.Fatalf("base 档过期不该让 doctor 失败: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "会话向量 覆盖 2/2 个会话（base 档不调模型，这条路没开）") {
+		t.Fatalf("base 档没打中性覆盖率:\n%s", out)
+	}
+	if strings.Contains(out, "会话向量 落后") || strings.Contains(out, "会话向量 过期") {
+		t.Fatalf("base 档不该报落后/过期:\n%s", out)
+	}
+}
+
+// TestDoctorBenchGenerationHint 成绩跨代次（db_snapshot 或 embed_model 不同）时
+// doctor 只提示代次、不算问题、不抬退出码；bench baseline 列表同样给出代次提示。
+func TestDoctorBenchGenerationHint(t *testing.T) {
+	dbPath, db, _ := vectorDoctorFixture(t)
+	provA := store.BenchProvenance{Version: "v-test", Commit: "c1", Snapshot: "/tmp/bench-a.db"}
+	provB := store.BenchProvenance{Version: "v-test", Commit: "c1", Snapshot: "/tmp/bench-b.db"}
+	if err := db.SaveBenchResults("/tmp/bench-a.jsonl", "pro", "", []store.BenchResult{
+		{Kind: "合计", N: 10, Hit1: 6, Hit3: 7, Hit8: 8, EmbedModel: "model-a"},
+	}, 1, provA); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("/tmp/bench-b.jsonl", "pro", "", []store.BenchResult{
+		{Kind: "合计", N: 10, Hit1: 4, Hit3: 5, Hit8: 6, EmbedModel: "model-b"},
+	}, 1, provB); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	out, err := runCLI(t, "doctor", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("跨代次成绩只是提示，不该让 doctor 失败: %v\n%s", err, out)
+	}
+	for _, want := range []string{"库内成绩跨 2 个代次", "db_snapshot + embed_model", "不跨代对比、只提示", "embed=model-a", "embed=model-b"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("doctor 跨代次提示缺 %q:\n%s", want, out)
+		}
+	}
+
+	out, err = runCLI(t, "bench", "baseline", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("bench baseline: %v\n%s", err, out)
+	}
+	for _, want := range []string{"库内成绩跨 2 个代次", "快照=bench-a.db · embed=model-a", "快照=bench-b.db · embed=model-b"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("bench baseline 跨代次提示缺 %q:\n%s", want, out)
+		}
 	}
 }
 

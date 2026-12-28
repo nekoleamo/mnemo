@@ -1415,6 +1415,79 @@ func absSetPath(p string) string {
 // 库里最新同批次是 684/629，因为一个是 12-06 的 dev 构建、一个是 v0.4.4 时代的行）。
 // 地板口径固定三条：kind='合计' · 同版本 · 最新 created_at。没有版本标记的行只列出来，
 // 标"不可归因"，不参与地板。
+// benchGenerationLabel 一条成绩行的代次标签（键是 store.BenchResult.Generation()，
+// 这里只负责给人看的短标签：快照 basename 或「活库」 + embedding 模型）。
+func benchGenerationLabel(r store.BenchResult) string {
+	snap := "活库"
+	if r.Snapshot != "" {
+		snap = filepath.Base(r.Snapshot)
+	}
+	model := r.EmbedModel
+	if model == "" {
+		model = "未记"
+	}
+	return fmt.Sprintf("快照=%s · embed=%s", snap, model)
+}
+
+// benchGenerationGroup 一个代次的行数与标签。
+type benchGenerationGroup struct {
+	Key   string
+	Label string
+	Rows  int
+}
+
+// benchGenerationGroups 按代次（db_snapshot + embed_model，键统一用 store.BenchResult.Generation()）
+// 分组，保持首次出现的顺序。
+func benchGenerationGroups(rows []store.BenchResult) []benchGenerationGroup {
+	idx := map[string]int{}
+	var out []benchGenerationGroup
+	for _, r := range rows {
+		k := r.Generation()
+		i, seen := idx[k]
+		if !seen {
+			i = len(out)
+			idx[k] = i
+			out = append(out, benchGenerationGroup{Key: k, Label: benchGenerationLabel(r)})
+		}
+		out[i].Rows++
+	}
+	return out
+}
+
+// benchGenerationNote 成绩跨代次时的提示句（只有一代或没行时返回空串，不占一行）。
+//
+// 为什么只提示、不互相比：db_snapshot（语料）或 embed_model（向量口径）任一变，
+// 两批数字就不在同一把尺子上 —— 拿来比涨跌只会得出假回归（卡 20261228-2300 phase 3）。
+func benchGenerationNote(rows []store.BenchResult) string {
+	gs := benchGenerationGroups(rows)
+	if len(gs) <= 1 {
+		return ""
+	}
+	parts := make([]string, 0, len(gs))
+	for _, g := range gs {
+		parts = append(parts, fmt.Sprintf("%s（%d 行）", g.Label, g.Rows))
+	}
+	return fmt.Sprintf("库内成绩跨 %d 个代次（语料代次 = db_snapshot + embed_model；不跨代对比、只提示）：%s",
+		len(gs), strings.Join(parts, " · "))
+}
+
+// benchGenerationCheck 体检里的「成绩跨了几个代次」提示行（只提示、不算问题、不抬退出码）。
+func benchGenerationCheck(out io.Writer, db *store.DB) {
+	all, err := db.LatestBenchResults()
+	if err != nil {
+		return
+	}
+	var rows []store.BenchResult
+	for _, r := range all {
+		if isTotalKind(r.Kind) && r.Mode == "" {
+			rows = append(rows, r)
+		}
+	}
+	if note := benchGenerationNote(rows); note != "" {
+		fmt.Fprintf(out, "· %s\n", note)
+	}
+}
+
 func benchBaselineCmd() *cobra.Command {
 	var dbPath, setPath, writeDoc, promote string
 	var asJSON, asMD bool
@@ -1566,8 +1639,10 @@ func benchBaselineCmd() *cobra.Command {
 			fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|")
 			var unattributed int
 			normalized := 0
+			shown := make([]store.BenchResult, 0, len(order))
 			for _, k := range order {
 				r := best[k]
+				shown = append(shown, r)
 				ver := r.Version
 				switch {
 				case ver == "":
@@ -1609,6 +1684,9 @@ func benchBaselineCmd() *cobra.Command {
 			if unattributed > 0 {
 				fmt.Fprintf(w, "\n· %d 组没有版本标记（v20 之前跑的）：不可归因、不作地板 → %s\n",
 					unattributed, benchEvalHint())
+			}
+			if note := benchGenerationNote(shown); note != "" {
+				fmt.Fprintf(w, "\n· %s\n", note)
 			}
 			return nil
 		},
