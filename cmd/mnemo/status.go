@@ -711,6 +711,11 @@ func vectorLayerCheck(warn, ok func(string, ...any), db *store.DB) {
 	if err != nil || len(models) == 0 {
 		return // 没建向量：derivedGapCheck 已报「未启用」（表缺失也由它报读不了）
 	}
+	if !tier.Usable(db, "vector-embed") {
+		// base 档不走向量路（只走词法路）：checkEmbedLayer 已提示「库里有向量但这条路没开」，
+		// 这里再报「向量路被闸掉/要重建」会与它自相矛盾，还把 base 档体检无端计成问题。
+		return
+	}
 	if len(models) > 1 {
 		parts := make([]string, 0, len(models))
 		for _, m := range models {
@@ -721,6 +726,11 @@ func vectorLayerCheck(warn, ok func(string, ...any), db *store.DB) {
 	} else if cfg := retrieve.ResolveEmbed(db); cfg.Model != "" && cfg.Model != models[0].Model {
 		warn("embed_model 配置是 %s，但 session_vectors 是 %s 建的（%d 段）：召回向量路会被静默闸掉（退回词法路）→ mnemo model set embed_model %s，或按新模型重建 mnemo vector build --rebuild",
 			cfg.Model, models[0].Model, models[0].Rows, models[0].Model)
+	}
+	// 同模型名下混维度：sessionVecHeader 遇 dims>1 直接报错 → 向量路整条关闭（与混模型同性质），
+	// 旧实现只查模型数，这里会误报全绿。
+	if dims, derr := db.VectorDims(); derr == nil && dims > 1 {
+		warn("session_vectors 同模型下混着 %d 种维度：不同向量空间不能混算（换模型/增量重建的过渡态），召回向量路已整条关闭 → mnemo vector build --rebuild", dims)
 	}
 	n8, nf32, other, ferr := db.VectorForms()
 	if ferr == nil && nf32+other > 0 {

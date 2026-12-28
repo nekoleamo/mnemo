@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nekoleamo/mnemo/internal/tier"
@@ -50,8 +51,11 @@ type BenchResult struct {
 	RerankDegradedRaw int    `json:"rerank_degraded_raw,omitempty"`
 	Tier              string `json:"tier"`
 	Mode              string `json:"mode,omitempty"`
-	SessionsAt        int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
-	CreatedAt         int64  `json:"created_at"`
+	// EmbedModel 这次评测用的 embedding 模型口径（v25）：与 db_snapshot 一起构成代次键（见 Generation）。
+	// 空串 = v25 之前的旧行或当时没配 embed_model（不可归因）。
+	EmbedModel string `json:"embed_model,omitempty"`
+	SessionsAt int    `json:"sessions_at"` // 跑这次评测时库里有几个会话（用来判断"成绩是否过期"）
+	CreatedAt  int64  `json:"created_at"`
 }
 
 // SaveBenchResults 覆盖式写入"某套集 + 档位"的最新结果（同一 set 只留最近一次）。
@@ -73,10 +77,62 @@ type BenchProvenance struct {
 	RerankDegraded int
 }
 
+// Generation 一条成绩行的代次键（db_snapshot + embed_model）：两者任一不同就是不同代次
+// （换了库/换了 embedding 模型，分数不在同一口径），不能跨代比，只能提示。
+func (r BenchResult) Generation() string {
+	return r.Snapshot + "\x00" + r.EmbedModel
+}
+
+// SameGeneration 两条成绩行是否同一代次（同快照 + 同 embedding 模型）。
+func SameGeneration(a, b BenchResult) bool { return a.Generation() == b.Generation() }
+
+// benchResolveEmbedModel 与 vector.ResolveConfig(db).Model（retrieve.ResolveEmbed 同源）同口径：
+// 环境变量 MNEMO_EMBED_MODEL > 库内 meta embed_model > 空。
+// 为什么在 store 里重写而不 import internal/vector：vector 已 import store，反向引用成环。
+func benchResolveEmbedModel(d *DB) string {
+	if v := strings.TrimSpace(os.Getenv("MNEMO_EMBED_MODEL")); v != "" {
+		return v
+	}
+	if v, err := d.MetaGet("embed_model"); err == nil {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// ensureBenchEmbedModelColumn 幂等补 bench_results.embed_model 列。
+//
+// 本来该落在 schema.sql + ensureColumns（schema.go 顶部约定）；写路径补列后
+// LatestBenchResults 的缺列回落（benchResultColumns）保证旧快照照常能读。
+func (d *DB) ensureBenchEmbedModelColumn() error {
+	rows, err := d.w.Query(`PRAGMA table_info(bench_results)`)
+	if err != nil {
+		return err
+	}
+	has := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt any
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == "embed_model" {
+			has = true
+		}
+	}
+	rows.Close()
+	if has {
+		return nil
+	}
+	_, err = d.w.Exec(`ALTER TABLE bench_results ADD COLUMN embed_model TEXT NOT NULL DEFAULT ''`)
+	return err
+}
+
 func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, sessionsAt int, p BenchProvenance) error {
 	// 写路径**不改写**调用方给的 provenance：盘上就该是「当时测到什么」。
 	// base 档恒 off 这条不变量放在读路径归一（LatestBenchResults 同时留 RerankRaw），
 	// 否则备份库/文档/工具输出三方不一致时没人说得清是谁改的（2026-12-08 审查）。
+	if err := d.ensureBenchEmbedModelColumn(); err != nil {
+		return err
+	}
+	resolvedEmbed := benchResolveEmbedModel(d)
 	tx, err := d.w.Begin()
 	if err != nil {
 		return err
@@ -119,12 +175,17 @@ func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, se
 		if r.CreatedAt > 0 {
 			createdAt = r.CreatedAt
 		}
+		// embed_model 按行优先（promote 搬运保留快照里的口径），否则取当前配置口径。
+		embedModel := r.EmbedModel
+		if embedModel == "" {
+			embedModel = resolvedEmbed
+		}
 		if _, err := tx.Exec(`INSERT INTO bench_results
 			(set_path, kind, n, hit1, hit3, hit8, mrr, fp, p50_ms, p95_ms, tier, mode, sessions_at, created_at,
-			 r8, project, mnemo_version, build_commit, bin_path, db_snapshot, rerank_state, rerank_degraded)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			 r8, project, mnemo_version, build_commit, bin_path, db_snapshot, rerank_state, rerank_degraded, embed_model)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			set, r.Kind, r.N, r.Hit1, r.Hit3, r.Hit8, r.MRR, r.FP, r.P50MS, r.P95MS, tierName, mode, sessionsAt, createdAt,
-			r8, r.Project, p.Version, p.Commit, p.BinPath, p.Snapshot, p.Rerank, p.RerankDegraded); err != nil {
+			r8, r.Project, p.Version, p.Commit, p.BinPath, p.Snapshot, p.Rerank, p.RerankDegraded, embedModel); err != nil {
 			return err
 		}
 	}
@@ -196,7 +257,8 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		tier, COALESCE(mode,''), sessions_at, created_at, ` + col("r8", "NULL") + `, ` +
 		col("project", "''") + `, ` + col("mnemo_version", "''") + `, ` + col("build_commit", "''") +
 		`, ` + col("bin_path", "''") + `, ` + col("db_snapshot", "''") + `, ` +
-		col("rerank_state", "''") + `, ` + col("rerank_degraded", "0") + `
+		col("rerank_state", "''") + `, ` + col("rerank_degraded", "0") + `, ` +
+		col("embed_model", "''") + `
 		FROM bench_results ORDER BY set_path, tier, kind`)
 	if err != nil {
 		return nil, err
@@ -208,7 +270,7 @@ func (d *DB) LatestBenchResults() ([]BenchResult, error) {
 		var r8 sql.NullFloat64
 		if err := rows.Scan(&r.Set, &r.Kind, &r.N, &r.Hit1, &r.Hit3, &r.Hit8, &r.MRR, &r.FP,
 			&r.P50MS, &r.P95MS, &r.Tier, &r.Mode, &r.SessionsAt, &r.CreatedAt, &r8, &r.Project,
-			&r.Version, &r.Commit, &r.BinPath, &r.Snapshot, &r.Rerank, &r.RerankDegraded); err != nil {
+			&r.Version, &r.Commit, &r.BinPath, &r.Snapshot, &r.Rerank, &r.RerankDegraded, &r.EmbedModel); err != nil {
 			return nil, err
 		}
 		if r8.Valid {

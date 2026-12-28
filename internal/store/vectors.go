@@ -158,6 +158,18 @@ func (d *DB) VectorModels() ([]VectorModelCount, error) {
 	return out, rows.Err()
 }
 
+// VectorDims 表内出现过的维度数（doctor 的「同模型混维度」体检用）。
+//
+// dims>1 时 sessionVecHeader 直接报错 → 召回向量路整条关闭（与混模型同性质）：
+// doctor 要能单独报这一条，否则同模型混维度时体检仍报全绿。
+func (d *DB) VectorDims() (int, error) {
+	var n int
+	if err := d.R().QueryRow(`SELECT COUNT(DISTINCT dim) FROM session_vectors`).Scan(&n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // sessionVecHeader 全表的模型与维度（模型/维度不唯一即报错）。
 //
 // 为什么混模型必须报错而不是"用出现最多的那个"：同维度不同模型（换 4B 的过渡态）算出来的
@@ -246,6 +258,11 @@ func (d *DB) LoadVectors(maxDocs int) (*VectorSet, string, error) {
 		if err := rows.Scan(&id, &seg, &rdim, &blob); err != nil {
 			return nil, "", err
 		}
+		// 逐行复核维度：sessionVecHeader 是前置的独立查询（TOCTOU），扫描窗口里别进程
+		// 写入换维度行时，body 长度与 K 不一致会让 Int8Dot 越界 panic 或静默算错余弦。
+		if rdim != set.K {
+			return nil, "", fmt.Errorf("%s/%s: 向量维度 %d 与表头维度 %d 不一致（扫描期间表被改写？）→ mnemo vector build --rebuild", id, seg, rdim, set.K)
+		}
 		body, norm, _, derr := decodeSessionRow(blob, rdim)
 		if derr != nil {
 			return nil, "", fmt.Errorf("%s/%s: %w", id, seg, derr)
@@ -279,8 +296,10 @@ func (s *VectorSet) TopSessions(q []float32, min float64, top int) []vecmath.Sco
 	for i, id := range s.IDs {
 		var c float64
 		switch {
-		case i < len(s.Data) && s.Data[i] != nil:
+		case i < len(s.Data) && s.Data[i] != nil && i < len(s.Norms) && len(s.Data[i]) == s.K:
 			// 常态：int8 向量体。scale 在分母里约掉 → 整数点积 / (|q| × 整数模长)
+			// len(Data[i]) == s.K 是 Int8Dot 的下标边界（Vecmath.Int8Dot(q, body) 要求 len(body) <= len(q)）：
+			// 行长度不对时跳过该行，不让越界 panic 把整条召回打挂。
 			if s.Norms[i] == 0 {
 				continue
 			}
@@ -469,6 +488,10 @@ func (d *DB) LoadVectorsByBytes(maxBytes int) (*VectorSet, string, error) {
 		var blob []byte
 		if err := rows.Scan(&id, &seg, &rdim, &blob); err != nil {
 			return nil, "", err
+		}
+		// 与 LoadVectors 同：逐行复核维度，不依赖前置 sessionVecHeader（TOCTOU）。
+		if rdim != set.K {
+			return nil, "", fmt.Errorf("%s/%s: 向量维度 %d 与表头维度 %d 不一致（扫描期间表被改写？）→ mnemo vector build --rebuild", id, seg, rdim, set.K)
 		}
 		body, norm, _, derr := decodeSessionRow(blob, rdim)
 		if derr != nil {
