@@ -53,16 +53,16 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 		fmt.Fprintf(out, "· 评测成绩 %d/%d 行的重排口径按档位归一（盘上是 on-*，base 档零模型恒 off；原值见 bench baseline --json 的 rerank_state_raw）\n",
 			normalized, len(scores))
 	}
-	liveModel := retrieve.ResolveEmbed(db).Model
 	// 另一代次行的标签走 benchGenIndex 归一化，与同一份输出里的 benchGenerationNote 同源：
 	// 未归一的标签会和提示句里的代次自相矛盾（2026-12-29 审查 low）。
 	ix := newBenchGenIndex(benchScoreRows(scores))
 	for _, sc := range scores {
 		// 跨代次（语料或 embedding 口径与当前活库对不上）不用会话数判 gap，
 		// 但 age/retired 与语料无关照常判（2026-12-29 审查 high：整条跳过等于告警永不触发）。
-		cross := sc.CrossGeneration(db, liveModel)
+		// 这一位由 benchScores 用活库算好，doctor 与 /trend 拿到的都是同一份判定。
+		cross := sc.cross
 		score := sc.Line()
-		level, note := sc.staleOf(cross, total, gap, stale, now)
+		level, note := sc.Stale(total, gap, stale, now)
 		switch level {
 		case "gap":
 			warn("评测成绩可能过期：%s —— %s", score, note)
@@ -112,6 +112,14 @@ type benchScore struct {
 	// （queries-v2：30 条里 27 条真值不唯一，2026-11-29 起退出分母）。历史成绩不删（趋势要它），
 	// 只是不再参与"过期与否"的判定。
 	Retired bool `json:"retired,omitempty"`
+	// cross 这条成绩是不是「另一代次」（语料或 embedding 口径与当前活库对不上）。
+	//
+	// 为什么存在结构上而不是当参数传（2026-12-29 审查 medium）：以前 Stale 把 cross 写死
+	// false、另开一个 staleOf(cross, …) 给体检用，于是同一行成绩在 doctor 说「不跨代比」、
+	// 在 /trend 却被会话数判成「语料已变 / 太旧」—— 两个入口两套口径。现在
+	// benchScores 建行时就用活库算好这一位，判定只走 Stale 一个入口（零值 = 无活库上下文的
+	// 零散构造，按老口径照常比）。
+	cross bool
 }
 
 // SameCorpus 这条成绩的语料与本活库同不同源（同源才拿会话数比涨跌）。
@@ -193,7 +201,9 @@ func (b benchScore) Line() string {
 	return s
 }
 
-// Stale 这条成绩"还代表不代表现状"。返回等级与人话：
+// Stale 这条成绩"还代表不代表现状"（唯一入口：doctor 与 /trend 都走这里）。
+// 跨代次的成绩（b.cross，由 benchScores 算好）跳过语料 gap，但 age/retired 与语料无关照常判。
+// 返回等级与人话：
 //
 //	"gap" —— 语料变了（会话数涨超 gap），旧分数不再代表现状。**只对会话集**：
 //	         doc 集的语料是文档索引（文件/段），与会话数无关（2026-12-09 审查）
@@ -203,12 +213,6 @@ func (b benchScore) Line() string {
 // 两个阈值都由调用方给（doctor 的 derivedGap / derivedStaleHours），
 // 这样界面和体检用的是同一套数字，不用在两处各写一遍。
 func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now int64) (string, string) {
-	return b.staleOf(false, total, gap, staleFor, now)
-}
-
-// staleOf 与 Stale 同一套判定，多一位「会不会跨代次」：跨代成绩的语料不是同一份，跳过
-// 语料 gap，但 age/retired 与语料无关照常判（2026-12-29 审查 high）。
-func (b benchScore) staleOf(cross bool, total int, gap float64, staleFor time.Duration, now int64) (string, string) {
 	if b.Retired {
 		// 已停用的集不谈过期：它的分数本来就不参与分母，报警只会让人天天去关体检。
 		return "retired", "已停用（不在 eval-sets.txt 白名单里），成绩只作历史参考"
@@ -222,7 +226,7 @@ func (b benchScore) staleOf(cross bool, total int, gap float64, staleFor time.Du
 	}
 	// 会话数涨了不等于文档集过期：doc-30 的语料是文档索引，拿 SessionsAt 判只会给出假过期。
 	// （文档层的计数没在成绩行里存，所以 doc 集这一版只看 age 档。）
-	if !cross && b.Tot.Kind != benchSetDoc && total > 0 && b.SessionsAt > 0 {
+	if !b.cross && b.Tot.Kind != benchSetDoc && total > 0 && b.SessionsAt > 0 {
 		pct := float64(total-b.SessionsAt) / float64(b.SessionsAt) * 100
 		if pct/100 > gap {
 			return "gap", fmt.Sprintf("跑的时候 %d 个会话，现在 %d 个（%+.1f%%），重跑：%s",
@@ -299,6 +303,12 @@ func benchScores(db *store.DB) ([]benchScore, error) {
 		if b.Tot.N > 0 {
 			kept = append(kept, b)
 		}
+	}
+	// 代次关系统一在这里算（全仓唯一一处）：活库模型与语料血统都齐了，
+	// 复查调用方（doctor 的 benchFreshCheck、界面 /trend）只读这一位，不再各算一次。
+	liveModel := retrieve.ResolveEmbed(db).Model
+	for i := range kept {
+		kept[i].cross = kept[i].CrossGeneration(db, liveModel)
 	}
 	return kept, nil
 }

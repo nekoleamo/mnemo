@@ -167,7 +167,7 @@ func (s *uiServer) trendVM() (uiTrend, error) {
 		History:     []uiTrendDay{},
 		SessionsNow: int(counts.Sessions),
 		HistoryPath: filepath.Join(dataRoot(), "trend", "bench.jsonl"),
-		VerdictNote: "会话数变化超过 10%、或距上次跑超过 7 天，就算过期（与 mnemo doctor 同一套判据）",
+		VerdictNote: "会话数变化超过 10%、或距上次跑超过 7 天，就算过期；另一代次（语料/embedding 口径对不上）的成绩不拿会话数比、只看年龄（与 mnemo doctor 同一套判据）",
 	}
 	now := time.Now().UnixMilli()
 	scores, err := benchScores(s.db)
@@ -175,6 +175,8 @@ func (s *uiServer) trendVM() (uiTrend, error) {
 		return vm, err
 	}
 	for _, sc := range scores {
+		// 跨代次闸门在成绩行上（benchScores 用活库算好 sc.cross，见 benchScore 字段注释）：
+		// 这里与 doctor 调的是同一个 Stale，不再自己判 cross —— 2026-12-29 审查 medium 的分叉就是从这来的。
 		level, note := sc.Stale(int(counts.Sessions), uiDerivedGap, time.Duration(uiDerivedStaleHours)*time.Hour, now)
 		vm.Rows = append(vm.Rows, uiTrendRow{
 			Name: sc.Name(), Set: sc.Set, Tier: sc.Tier,
