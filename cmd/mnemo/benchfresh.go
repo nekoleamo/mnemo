@@ -62,6 +62,8 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 		// 这一位由 benchScores 用活库算好，doctor 与 /trend 拿到的都是同一份判定。
 		cross := sc.cross
 		score := sc.Line()
+		// 「另一代次」的口径只在 Stale 的 note 里写一处（/trend 直接用同一条 note）；
+		// 这里只多补一句代次标签（快照/模型），不再自己造一份跨代次的措辞。
 		level, note := sc.Stale(total, gap, stale, now)
 		switch level {
 		case "gap":
@@ -69,7 +71,7 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 		case "age":
 			if cross {
 				_, label := ix.gen(sc.Tot)
-				warn("评测成绩过期（另一代次，只按年龄判）：%s · %s —— %s", score, label, note)
+				warn("评测成绩过期（%s）：%s —— %s", label, score, note)
 			} else {
 				warn("评测成绩过期：%s —— %s", score, note)
 			}
@@ -78,7 +80,7 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 		default:
 			if cross {
 				_, label := ix.gen(sc.Tot)
-				fmt.Fprintf(out, "· 评测成绩（另一代次，不跨代比）：%s · %s（%s）\n", score, label, note)
+				fmt.Fprintf(out, "· 评测成绩（%s）：%s（%s）\n", label, score, note)
 			} else {
 				ok("评测成绩：%s（%s）", score, note)
 			}
@@ -234,10 +236,21 @@ func (b benchScore) Stale(total int, gap float64, staleFor time.Duration, now in
 		}
 	}
 	if age > staleFor {
+		if b.cross {
+			return "age", fmt.Sprintf("%s前跑的（另一代次，不拿会话数比，只按年龄判），重跑：%s", humanAge(age), hint)
+		}
 		return "age", fmt.Sprintf("%s前跑的，重跑：%s", humanAge(age), hint)
 	}
+	// b.cross 的措辞必须写进 note：doctor 与 /trend 都显示这一句，
+	// 只在一处加标签就会出现「体检说跨代、页面说可用」的分叉（2026-12-29 审查 medium）。
 	if b.Tot.Kind == benchSetDoc {
+		if b.cross {
+			return "", fmt.Sprintf("%s前跑的（另一代次，不拿会话数比；文档集不看会话数）", humanAge(age))
+		}
 		return "", fmt.Sprintf("%s前跑的（文档集不看会话数）", humanAge(age))
+	}
+	if b.cross {
+		return "", fmt.Sprintf("%s前跑的（另一代次，不拿会话数比）", humanAge(age))
 	}
 	return "", fmt.Sprintf("%s前跑的，当时 %d 个会话", humanAge(age), b.SessionsAt)
 }

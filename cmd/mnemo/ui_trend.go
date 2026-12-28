@@ -123,8 +123,12 @@ type uiTrendRow struct {
 	Project    string  `json:"project"` // 评测口径（v17；空 = 旧 bench 口径）
 	SessionsAt int     `json:"sessions_at"`
 	When       string  `json:"when"`
-	Level      string  `json:"level"` // ok | gap | age
-	Note       string  `json:"note"`
+	// Cross 这条成绩是「另一代次」（语料或 embedding 口径与当前活库对不上）。
+	// 与 doctor 读同一个 benchScore.cross；跨代次的措辞由 Stale 的 Note 统一给，
+	// 这一位只供模板渲染行上的标签，让 /trend 与 doctor 不再一个说跨代一个不吭声。
+	Cross bool   `json:"cross,omitempty"`
+	Level string `json:"level"` // ok | gap | age
+	Note  string `json:"note"`
 }
 
 // uiTrendSpark 一套集的 hit@1 走势（base/pro 两条火花线）。
@@ -184,7 +188,7 @@ func (s *uiServer) trendVM() (uiTrend, error) {
 			MRR: sc.Tot.MRR, P50MS: sc.Tot.P50MS, P95MS: sc.Tot.P95MS,
 			R8: sc.Tot.R8, HasR8: sc.Tot.R8Set, Project: sc.Tot.Project,
 			SessionsAt: sc.SessionsAt, When: agoText(sc.CreatedAt),
-			Level: level, Note: note,
+			Cross: sc.cross, Level: level, Note: note,
 		})
 	}
 	// 「跑一次 bench」的候选与状态
