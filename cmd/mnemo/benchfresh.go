@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nekoleamo/mnemo/internal/retrieve"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -52,7 +53,14 @@ func benchFreshCheck(out io.Writer, warn, ok func(string, ...any),
 		fmt.Fprintf(out, "· 评测成绩 %d/%d 行的重排口径按档位归一（盘上是 on-*，base 档零模型恒 off；原值见 bench baseline --json 的 rerank_state_raw）\n",
 			normalized, len(scores))
 	}
+	liveModel := retrieve.ResolveEmbed(db).Model
 	for _, sc := range scores {
+		if sc.CrossGeneration(db, liveModel) {
+			// 跨代次（db_snapshot / embed_model 与当前活库不同）的成绩不拿它的会话数和现状比
+			//（语料不是同一份，涨跌说明不了过期），只提示它属于哪个代次（2026-12-29 审查）。
+			fmt.Fprintf(out, "· 评测成绩（另一代次，不跨代比）：%s · %s\n", sc.Line(), benchGenerationLabel(sc.Tot))
+			continue
+		}
 		score := sc.Line()
 		level, note := sc.Stale(total, gap, stale, now)
 		switch level {
@@ -85,6 +93,20 @@ type benchScore struct {
 	// （queries-v2：30 条里 27 条真值不唯一，2026-11-29 起退出分母）。历史成绩不删（趋势要它），
 	// 只是不再参与"过期与否"的判定。
 	Retired bool `json:"retired,omitempty"`
+}
+
+// CrossGeneration 这条成绩是不是「另一代次」（与当前活库的 db_snapshot / embed_model 对不上）。
+//
+// 跨代次的成绩不拿来和现状比（只提示代次）：语料库换了，会话数涨跌说明不了它过期。
+//   - db_snapshot 为空 = v20 之前或 promote 搬运的不可归因行，无从判定代次 → 按老口径照常判；
+//   - snapshot 非空但与当前库不是同一个文件（冻结快照 / 固定 corpus）→ 另一代次；
+//   - embed_model 为空 = base 档不调模型或没记（不是换了模型）→ 不算换代；
+//   - 行里记了模型且与当前配置模型不同 → 另一代次。
+func (b benchScore) CrossGeneration(db *store.DB, liveModel string) bool {
+	if b.Tot.Snapshot != "" && !sameFile(b.Tot.Snapshot, db.Path()) {
+		return true
+	}
+	return b.Tot.EmbedModel != "" && liveModel != "" && b.Tot.EmbedModel != liveModel
 }
 
 // Name 显示名：needles-950.jsonl[pro]（集合名取 basename，现场跑临时集也能看懂）。
@@ -182,6 +204,7 @@ func benchScores(db *store.DB) ([]benchScore, error) {
 	if err != nil {
 		return nil, err
 	}
+	ix := newBenchGenIndex(res)
 	idx := map[string]int{}
 	var out []benchScore
 	for _, r := range res {
@@ -192,7 +215,10 @@ func benchScores(db *store.DB) ([]benchScore, error) {
 		if r.Mode != "" {
 			continue
 		}
-		k := r.Set + "\x00" + r.Tier
+		// 分组键带代次（经 benchGenIndex 归一化，base 行的空 embed_model 不另算一代）：
+		// 同一套集同一档位跨代次的两行不互相顶掉，体检/趋势各报各的（不跨代比）。
+		genKey, _ := ix.gen(r)
+		k := r.Set + "\x00" + r.Tier + "\x00" + genKey
 		i, seen := idx[k]
 		if !seen {
 			i = len(out)

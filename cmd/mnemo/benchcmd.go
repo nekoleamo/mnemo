@@ -1416,13 +1416,20 @@ func absSetPath(p string) string {
 // 地板口径固定三条：kind='合计' · 同版本 · 最新 created_at。没有版本标记的行只列出来，
 // 标"不可归因"，不参与地板。
 // benchGenerationLabel 一条成绩行的代次标签（键是 store.BenchResult.Generation()，
-// 这里只负责给人看的短标签：快照 basename 或「活库」 + embedding 模型）。
+// 这里只负责给人看的短标签：快照 basename 或「未记」 + embedding 模型）。
+//
+// 空 db_snapshot 只出现在 v20 之前或 promote 搬运的不可归因行（benchProvenance 对活库也记
+// 绝对路径），不能推断成「活库」——那是在凭空断言跑评测用的库（2026-12-29 审查）。
 func benchGenerationLabel(r store.BenchResult) string {
-	snap := "活库"
-	if r.Snapshot != "" {
-		snap = filepath.Base(r.Snapshot)
+	return benchGenerationLabelOf(r.Snapshot, r.EmbedModel)
+}
+
+// benchGenerationLabelOf 用「快照路径 + 已归并的 embedding 模型」拼代次标签。
+func benchGenerationLabelOf(snapshot, model string) string {
+	snap := "未记"
+	if snapshot != "" {
+		snap = filepath.Base(snapshot)
 	}
-	model := r.EmbedModel
 	if model == "" {
 		model = "未记"
 	}
@@ -1436,18 +1443,55 @@ type benchGenerationGroup struct {
 	Rows  int
 }
 
-// benchGenerationGroups 按代次（db_snapshot + embed_model，键统一用 store.BenchResult.Generation()）
-// 分组，保持首次出现的顺序。
+// benchGenIndex 分代键的归一化器：先扫一遍成绩行，记下每个 db_snapshot 下出现过的非空 embed_model。
+//
+// 为什么不直接拿 store.BenchResult.Generation()：base 档不调模型，store.SaveBenchResults
+// 一律写 embed_model=”，而 Generation() 把空串也算进代次键 —— 同一份快照的 base 行与 pro 行
+// 就被切成两个代次，按文档流程 `bench auto --tiers base,pro` 跑过的库 doctor 与 bench baseline
+// 天天误报「跨 2 个代次」（2026-12-29 审查，临时库实测复现）。空 embed_model 表示「这一行没调
+// 模型 / 没记模型」，不是换了一个模型：同快照出现过非空模型时并入同一代次（多个模型时并入第一个，
+// 代次数仍由模型数决定）；整个快照都没记模型才单独用空串（全是 base/旧行 = 同一代）。
+type benchGenIndex map[string][]string
+
+func newBenchGenIndex(rows []store.BenchResult) benchGenIndex {
+	ix := benchGenIndex{}
+	for _, r := range rows {
+		if r.EmbedModel == "" {
+			continue
+		}
+		ms := ix[r.Snapshot]
+		if slicesContains(ms, r.EmbedModel) {
+			continue
+		}
+		ix[r.Snapshot] = append(ms, r.EmbedModel)
+	}
+	return ix
+}
+
+// gen 一行的归一化代次键（与 store.BenchResult.Generation() 同形：snapshot\x00model）+ 人看的标签。
+func (ix benchGenIndex) gen(r store.BenchResult) (key, label string) {
+	model := r.EmbedModel
+	if model == "" {
+		if ms := ix[r.Snapshot]; len(ms) > 0 {
+			model = ms[0]
+		}
+	}
+	return r.Snapshot + "\x00" + model, benchGenerationLabelOf(r.Snapshot, model)
+}
+
+// benchGenerationGroups 按代次（db_snapshot + embed_model，经 benchGenIndex 归一化把
+// base 档的空 embed_model 并进同快照代次）分组，保持首次出现的顺序。
 func benchGenerationGroups(rows []store.BenchResult) []benchGenerationGroup {
+	ix := newBenchGenIndex(rows)
 	idx := map[string]int{}
 	var out []benchGenerationGroup
 	for _, r := range rows {
-		k := r.Generation()
+		k, label := ix.gen(r)
 		i, seen := idx[k]
 		if !seen {
 			i = len(out)
 			idx[k] = i
-			out = append(out, benchGenerationGroup{Key: k, Label: benchGenerationLabel(r)})
+			out = append(out, benchGenerationGroup{Key: k, Label: label})
 		}
 		out[i].Rows++
 	}

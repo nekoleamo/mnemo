@@ -576,7 +576,7 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		// 「base 档不调模型，所以这条路没开」自相矛盾，还把 doctor 退出码抬成非零（2026-12-29 审查）。
 		if !tier.Usable(db, "vector-embed") {
 			if with == 0 {
-				fmt.Fprintln(out, "· 会话向量 未启用（要的话：mnemo vector build（需 embedding 服务））")
+				fmt.Fprintln(out, "· 会话向量 未启用（base 档不调模型；要的话先切 pro：mnemo init --tier pro）")
 			} else {
 				fmt.Fprintf(out, "· 会话向量 覆盖 %d/%d 个会话（base 档不调模型，这条路没开）\n", with, total)
 			}
@@ -678,8 +678,10 @@ func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, .
 		// 新口径实测（2026-11-25）复述 60 题 @1/@3/@8 = 13/22/35 → 21/44/52，
 		// needles 669 不动、xling 67→68，主链路 p50/p95 = 29/34 ms。
 		// 只提示，不自动改档 —— 改档等于替用户推翻“零模型”的承诺。
+		// 「base 档不调模型、这条路没开」这句结论已由 derivedGapCheck 的覆盖率行说，
+		// 这里只给切档后的收益与命令（两行重复同一句会被当成刷屏，2026-12-29 审查）。
 		if n, _, err := db.VectorCoverage(); err == nil && n > 0 {
-			fmt.Fprintf(out, "· 库里有 %d 个会话向量（base 档不调模型，所以这条路没开）：切 pro 后复述类 @1 13→21、@8 35→52（p95 34 ms）→ %s\n",
+			fmt.Fprintf(out, "· 库里有 %d 个会话向量：切 pro 后复述类 @1 13→21、@8 35→52（p95 34 ms）→ %s\n",
 				n, "mnemo init --tier pro")
 		}
 		return
