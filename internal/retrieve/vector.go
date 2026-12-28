@@ -27,9 +27,10 @@ import (
 //  2. 库里真有会话向量（没建就整条路不查，也不会去连服务）；服务不可用时静默降级；
 //  3. `MNEMO_VECTOR_MAIN=0` 可退回"只在 fix/orient 用"。
 const (
-	// vectorMaxBytes 向量全量进内存的上限（按字节而非行数：1024 维 × 4B = 4 KB/行，
-	// 按"20 万行"算就是 800 MB，远超 96 MiB 的常驻预算）。64 MB ≈ 1.6 万行 ≈ 5300 个会话。
-	vectorMaxBytes = 64 << 20
+	// VectorMaxBytes 向量全量进内存的上限（按字节而非行数：行数上限会随维度漂移）。
+	// 会话向量落盘是 int8（dim+4 字节/行，1024 维 ≈ 1 KB/行）→ 64 MB ≈ 6.5 万行 ≈ 1.3 万会话（4 段/会话），
+	// 本机 17k 段 ≈ 18 MB 全量进内存；f32 时代 4 KB/行、17k 段就 70 MB，只能截断。
+	VectorMaxBytes = 64 << 20
 	vectorDefTop   = 40
 	vectorDefMin   = 0.35 // 余弦下限：Qwen3 的相似度普遍偏高，0.35 已能滤掉无关会话
 )
@@ -366,9 +367,10 @@ func (r *Recaller) embedder() Embedder {
 func (r *Recaller) vectorModel() (*store.VectorSet, error) {
 	r.vecModelOnce.Do(func() {
 		var builtWith string
-		r.vecModel, builtWith, r.vecErr = r.db.LoadVectorsByBytes(vectorMaxBytes)
+		r.vecModel, builtWith, r.vecErr = r.db.LoadVectorsByBytes(VectorMaxBytes)
 		// 建库时用的模型与当前配置不一致 → 拿新模型算出来的查询向量去比老向量是在比两个空间，
 		// 这种"看起来能跑但结果没意义"的情况必须整条路关掉。
+		// （表内混着多个模型时 LoadVectorsByBytes 自己就报错 → vecErr 非 nil，同样整路关掉）
 		if r.vecErr == nil && builtWith != "" {
 			want := ResolveEmbed(r.db).Model
 			if builtWith != want {

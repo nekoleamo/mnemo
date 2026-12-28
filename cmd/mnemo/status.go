@@ -573,6 +573,8 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		if with == 0 && tier.Usable(db, "vector-embed") {
 			warn("tier=pro 但库里没有会话向量：英文/复述类召回会退到比 base 更差（pro 档按设计关掉了关键词路）→ mnemo vector build")
 		}
+		// 换模型/迁移/预算三条都是「静默降级」型缺陷：不影响退出码以外的一切，只能靠体检提前抓。
+		vectorLayerCheck(warn, ok, db)
 	}
 	if n, builtAt, err := db.TemplateCoverage(); err == nil {
 		check("规则合成问", "mnemo synth rules", n, builtAt)
@@ -694,11 +696,47 @@ func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, .
 		return
 	}
 	ok("pro 档 embedding %s %s · %s", kind, cfg.URL, cfg.Model)
-	if builtWith, _ := db.VectorBuiltAt(); builtWith != 0 {
-		if _, model, err := db.LoadVectors(1); err == nil && model != "" && model != cfg.Model {
-			warn("库里向量是用 %s 建的，当前配置是 %s（整条向量路会被闸掉）→ mnemo vector build", model, cfg.Model)
-		}
+}
+
+// vectorLayerCheck 会话向量层的「换模型」体检四件（卡 20261228-2313）：
+//
+//  1. 表内混着多个模型（maintain 自动增量重建的过渡态）—— LoadVectors 直接报错、召回向量路整条关闭；
+//  2. embed_model 配置 ≠ 库内模型 —— 同样是整路关闭，但旧实现只在 Ping 成功之后才比，服务不可用时看不到这条；
+//  3. 还有旧 f32 段没迁成 int8 —— 读能读（进内存折成 int8），但落盘占 4 倍字节、预算更早截断；
+//  4. 64 MB 预算装不下全量 —— 被截掉的是最旧会话（整会话截断），覆盖 100% 只是巧合。
+//
+// 四条都是「静默降级」型缺陷（召回悄悄变差、不报错），所以必须能单独成行告警。
+func vectorLayerCheck(warn, ok func(string, ...any), db *store.DB) {
+	models, err := db.VectorModels()
+	if err != nil || len(models) == 0 {
+		return // 没建向量：derivedGapCheck 已报「未启用」（表缺失也由它报读不了）
 	}
+	if len(models) > 1 {
+		parts := make([]string, 0, len(models))
+		for _, m := range models {
+			parts = append(parts, fmt.Sprintf("%s×%d", m.Model, m.Rows))
+		}
+		warn("session_vectors 混着 %d 个模型（%s）：不同向量空间不能混算，召回向量路已整条关闭 → mnemo vector build --rebuild",
+			len(models), strings.Join(parts, " · "))
+	} else if cfg := retrieve.ResolveEmbed(db); cfg.Model != "" && cfg.Model != models[0].Model {
+		warn("embed_model 配置是 %s，但 session_vectors 是 %s 建的（%d 段）：召回向量路会被静默闸掉（退回词法路）→ mnemo model set embed_model %s，或按新模型重建 mnemo vector build --rebuild",
+			cfg.Model, models[0].Model, models[0].Rows, models[0].Model)
+	}
+	n8, nf32, other, ferr := db.VectorForms()
+	if ferr == nil && nf32+other > 0 {
+		warn("会话向量还有 %d 段旧 f32 + %d 段字节长度异常未迁成 int8（落盘占 4 倍字节，预算更早截断）→ mnemo vector build --rebuild", nf32, other)
+	}
+	plan, perr := db.VectorBudgetPlan(retrieve.VectorMaxBytes)
+	if perr != nil {
+		return
+	}
+	if plan.DroppedSessions > 0 {
+		warn("会话向量超出 %d MB 预算：向量路只覆盖 %d/%d 段（%d/%d 个会话），丢的是 %d 个最旧会话的 %d 段（整会话截断）→ 见 docs/实测与基线.md「换 embedding 模型 runbook」（降维 / 提预算 / 缩语料）",
+			retrieve.VectorMaxBytes>>20, plan.KeptRows, plan.TotalRows, plan.KeptSessions, plan.TotalSessions, plan.DroppedSessions, plan.DroppedRows)
+		return
+	}
+	ok("会话向量编码 int8 %d 段 · 旧 f32 %d 段 · %d MB 预算内全量覆盖 %d/%d 段",
+		n8, nf32, retrieve.VectorMaxBytes>>20, plan.KeptRows, plan.TotalRows)
 }
 
 // rerankGateName 当前重排闸门（体检里报给人看：默认 lex）。

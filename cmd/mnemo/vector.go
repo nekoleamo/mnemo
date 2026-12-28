@@ -69,7 +69,10 @@ func vectorBuildCmd() *cobra.Command {
 			case "doc":
 				return buildDocVectors(cmd, db, url, model, batch, limit, timeout, force, rebuild)
 			case "", "session":
-				// 走下方原有的会话路径
+				// --rebuild = 全量重建：清空整表（--limit 只是部分覆盖，不能与 rebuild 同用）
+				if rebuild {
+					limit = 0
+				}
 			default:
 				return fmt.Errorf("--kind 只接受 session（默认）或 doc，得到 %q", kind)
 			}
@@ -629,11 +632,10 @@ func buildSessionVectors(ctx context.Context, db *store.DB, client *vector.Clien
 	if len(vecRows) == 0 {
 		return res, fmt.Errorf("没有可向量化的会话（画像都为空）")
 	}
-	// limit>0 是"只补这几个会话"，不能整表替换（否则把其余会话的向量清掉）
-	if err := db.SaveVectorsPartial(client.Model(), vecRows, limit > 0); err != nil {
+	// limit>0 / onlyIDs 非空 是"只补这几个会话"，不能整表替换（否则把其余会话的向量清掉）
+	if err := db.SaveVectorsPartial(client.Model(), vecRows, limit > 0 || len(onlyIDs) > 0); err != nil {
 		return res, err
 	}
-	res.Kept = len(kept)
 	res.Kept = len(kept)
 	res.Segs = len(vecRows)
 	res.Elapsed = time.Since(start)
@@ -676,6 +678,19 @@ func vectorStatsCmd() *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(out, "会话向量 %d 段 · 维度 %d · 模型 %s\n", n, dim, model)
+			// 编码形态与常驻向量体（内存里每一步 1 字节 int8 + 4B 模长，落盘多 4B scale 头）
+			if n8, nf32, other, ferr := db.VectorForms(); ferr == nil {
+				mem := float64(n*(dim+4)) / (1 << 20)
+				memF32 := float64(n*dim*4) / (1 << 20)
+				fmt.Fprintf(out, "编码：int8 %d 段 · 旧 f32 %d 段 · 常驻向量体 ≈ %.1f MB（全 f32 时 ≈ %.1f MB）\n",
+					n8, nf32, mem, memF32)
+				if nf32 > 0 {
+					fmt.Fprintf(out, "  旧 f32 行进内存也折成 int8（读不变），但落盘还是 4 倍字节 → mnemo vector build --rebuild 一次转掉\n")
+				}
+				if other > 0 {
+					fmt.Fprintf(out, "  ⚠ %d 段向量字节长度既不是 dim+4 也不是 4*dim（坏行）→ mnemo vector build --rebuild\n", other)
+				}
+			}
 			fmt.Fprintf(out, "覆盖 %d/%d 个会话（缺 %d 个是建向量之后新增的，重跑 vector build 补齐）\n",
 				with, total, total-with)
 			if builtAt > 0 {

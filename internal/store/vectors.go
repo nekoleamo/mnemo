@@ -13,6 +13,11 @@ import (
 //
 // v6 起一个会话有**多段**向量（title / ask / answer）：单条画像向量会把长会话"平均"掉，
 // 召回侧对同一会话的多段取最大余弦（max-pool）——相当于用"最像的那一段"代表会话。
+//
+// 编码：与 doc 段/fact 向量同一套「int8 × scale」落盘（[4B scale][dim B int8]，长度 = dim+4）。
+// 三层里会话层原来是 f32 异类：1024 维 × 17k 段 = 70 MB，正好顶穿 64 MB 的加载预算，
+// 于是 LoadVectorsByBytes 只能截断 —— 截掉的还是最新的行（旧实现按插入序/主键序保留前缀）。
+// int8 之后同样的 17k 段 ≈ 18 MB，全量进内存，截断只剩大库才会触发（且按会话新旧保最新）。
 
 // VectorRow 一段会话向量。
 type VectorRow struct {
@@ -22,11 +27,19 @@ type VectorRow struct {
 }
 
 // VectorSet 整库向量的内存表示（一段一行）。
+//
+// 内存里只有**一种**向量形态：归一化后量化的 int8（Data + Norms，每维 1 字节）。
+// 旧 f32 行进内存时也折成 int8（decodeSessionRow），所以 Data/Norms 与 IDs 逐行对齐。
 type VectorSet struct {
 	K    int
-	IDs  []string  // 与 Vecs 按行对齐（同一会话可能出现多次）
-	Segs []string  //
-	Vecs []float32 // 行优先扁平
+	IDs  []string // 与 Data/Norms 按行对齐（同一会话可能出现多次）
+	Segs []string //
+	// Data[i] = 第 i 行的 int8 向量体（K 字节，直接引用 SQLite 读出的 blob，不复制）；
+	// Norms[i] = 该体的整数模长（scale 在余弦里约掉，只用整数模长）。
+	Data  [][]byte
+	Norms []float32
+	// Vecs 手工构造的扁平 f32 形态（单测 / 基准）；LoadVectors 不填 —— Data 非空走 int8 口径。
+	Vecs []float32
 }
 
 // N 行数（段数，不是会话数）。
@@ -72,6 +85,9 @@ func (d *DB) SaveVectors(model string, rows []VectorRow) error {
 }
 
 // SaveVectorsPartial partial=false 时整表替换（全量重建）；true 时只覆盖这些会话的行。
+//
+// 落盘形态是 int8：归一化 → QuantizeInt8 → [4B scale][dim B int8]（与 doc 段/fact 同口径，
+// 见 vecmath.EncodeInt8Vec）。dim 列含义不变（原始维度，不是字节数）。
 func (d *DB) SaveVectorsPartial(model string, rows []VectorRow, partial bool) error {
 	dim := 0
 	if len(rows) > 0 {
@@ -110,48 +126,134 @@ func (d *DB) SaveVectorsPartial(model string, rows []VectorRow, partial bool) er
 		if len(r.Vec) != dim {
 			return fmt.Errorf("%s/%s: 向量维度 %d，与首条 %d 不一致", r.SessionID, r.Seg, len(r.Vec), dim)
 		}
-		if _, err := stmt.Exec(r.SessionID, r.Seg, model, dim, vecmath.EncodeVec(r.Vec), ts); err != nil {
+		q, scale := vecmath.QuantizeNormalized(r.Vec)
+		if _, err := stmt.Exec(r.SessionID, r.Seg, model, dim, vecmath.EncodeInt8Vec(q, scale), ts); err != nil {
 			return fmt.Errorf("写会话向量 %s/%s: %w", r.SessionID, r.Seg, err)
 		}
 	}
 	return tx.Commit()
 }
 
-// LoadVectors 读全部向量并按行归一化；超过 maxDocs 行时截断（防大库顶穿常驻内存）。
+// VectorModelCount 某个模型在 session_vectors 里占多少段。
+type VectorModelCount struct {
+	Model string
+	Rows  int
+}
+
+// VectorModels 表内出现过的模型（按段数降序；doctor 与混合模型判定用）。
+func (d *DB) VectorModels() ([]VectorModelCount, error) {
+	rows, err := d.R().Query(`SELECT model, COUNT(*) FROM session_vectors GROUP BY model ORDER BY 2 DESC, 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []VectorModelCount
+	for rows.Next() {
+		var m VectorModelCount
+		if err := rows.Scan(&m.Model, &m.Rows); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// sessionVecHeader 全表的模型与维度（模型/维度不唯一即报错）。
+//
+// 为什么混模型必须报错而不是"用出现最多的那个"：同维度不同模型（换 4B 的过渡态）算出来的
+// 余弦是两个向量空间的夹角 —— 看着能跑、结果全是垃圾，而 maintain 的自动增量重建
+// （`SessionsNeedingVectors` 认模型不匹配）**必然**经过这个中间态。宁可让向量路整条关掉
+// （调用方拿到 err 就降级到词法路），也不给混空间结果。
+func (d *DB) sessionVecHeader() (model string, dim int, err error) {
+	models, err := d.VectorModels()
+	if err != nil {
+		// 表缺失/读不了：调用方按"没有向量"降级（与 load 原有的 ErrNoModel 口径一致）
+		return "", 0, vecmath.ErrNoModel
+	}
+	if len(models) == 0 {
+		return "", 0, nil
+	}
+	if len(models) > 1 {
+		parts := make([]string, 0, len(models))
+		for _, m := range models {
+			parts = append(parts, fmt.Sprintf("%s×%d", m.Model, m.Rows))
+		}
+		return "", 0, fmt.Errorf("session_vectors 混着 %d 个模型（%s）：不同向量空间不能混算（换模型/增量重建的过渡态）→ mnemo vector build --rebuild",
+			len(models), strings.Join(parts, " · "))
+	}
+	var dims, maxDim int
+	if err := d.R().QueryRow(`SELECT COUNT(DISTINCT dim), COALESCE(MAX(dim),0) FROM session_vectors`).Scan(&dims, &maxDim); err != nil {
+		return "", 0, err
+	}
+	if dims > 1 {
+		return "", 0, fmt.Errorf("session_vectors 里混着 %d 种维度（最大 %d）：换过模型？→ mnemo vector build --rebuild", dims, maxDim)
+	}
+	return models[0].Model, maxDim, nil
+}
+
+// decodeSessionRow 解一行落盘向量，返回内存形态（int8 向量体 + 整数模长）。
+//
+// 两种落盘形态按字节长度区分（不能依赖 vecmath.DecodeVec —— 它只认 4*k，遇 int8 直接报错）：
+//   - 新行 int8：dim+4 字节 = [4B scale][dim B int8]，零拷贝取体；
+//   - 旧行 f32 ：4*dim 字节，归一化后按同一套口径量化（偏差 <2%，与 doc/fact 一致）。
+//
+// legacy 表示这一行是 f32 旧行（stats/doctor 报未迁移段数用）。
+func decodeSessionRow(blob []byte, dim int) (body []byte, norm float32, legacy bool, err error) {
+	switch len(blob) {
+	case dim + 4:
+		body = blob[4:]
+		return body, vecmath.Int8Norm(body), false, nil
+	case dim * 4:
+		v, derr := vecmath.DecodeVec(blob, dim)
+		if derr != nil {
+			return nil, 0, true, derr
+		}
+		normalize(v)
+		q, _ := vecmath.QuantizeInt8(v)
+		b := make([]byte, len(q))
+		for i, x := range q {
+			b[i] = byte(x)
+		}
+		return b, vecmath.Int8Norm(b), true, nil
+	default:
+		return nil, 0, false, fmt.Errorf("向量 %d 字节，既不是 int8（dim+4=%d）也不是 f32（4*dim=%d）", len(blob), dim+4, dim*4)
+	}
+}
+
+// LoadVectors 读全部向量（内存里是归一化 int8 形态）；maxDocs>0 时按行截断。
+//
+// 表内模型/维度不唯一直接报错（见 sessionVecHeader）：宁可不走向量路，也不拿两个空间的数算余弦。
 func (d *DB) LoadVectors(maxDocs int) (*VectorSet, string, error) {
+	model, dim, err := d.sessionVecHeader()
+	if err != nil {
+		return nil, "", err
+	}
 	lim := ""
 	if maxDocs > 0 {
 		lim = fmt.Sprintf(" LIMIT %d", maxDocs)
 	}
-	rows, err := d.R().Query("SELECT session_id, seg, model, dim, vec FROM session_vectors" + lim)
+	rows, err := d.R().Query(`SELECT session_id, seg, dim, vec FROM session_vectors
+		ORDER BY session_id, seg` + lim)
 	if err != nil {
 		return nil, "", vecmath.ErrNoModel
 	}
 	defer rows.Close()
-	set := &VectorSet{}
-	model := ""
+	set := &VectorSet{K: dim}
 	for rows.Next() {
-		var id, seg, mod string
-		var dim int
+		var id, seg string
+		var rdim int
 		var blob []byte
-		if err := rows.Scan(&id, &seg, &mod, &dim, &blob); err != nil {
+		if err := rows.Scan(&id, &seg, &rdim, &blob); err != nil {
 			return nil, "", err
 		}
-		if set.K == 0 {
-			set.K = dim
-			model = mod
+		body, norm, _, derr := decodeSessionRow(blob, rdim)
+		if derr != nil {
+			return nil, "", fmt.Errorf("%s/%s: %w", id, seg, derr)
 		}
-		if dim != set.K {
-			return nil, "", fmt.Errorf("%s: 维度 %d 与首条 %d 不一致（换过模型？重跑 vector build）", id, dim, set.K)
-		}
-		vec, err := vecmath.DecodeVec(blob, dim)
-		if err != nil {
-			return nil, "", fmt.Errorf("%s/%s: %w", id, seg, err)
-		}
-		normalize(vec)
 		set.IDs = append(set.IDs, id)
 		set.Segs = append(set.Segs, seg)
-		set.Vecs = append(set.Vecs, vec...)
+		set.Data = append(set.Data, body)
+		set.Norms = append(set.Norms, norm)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, "", err
@@ -175,12 +277,27 @@ func (s *VectorSet) TopSessions(q []float32, min float64, top int) []vecmath.Sco
 	}
 	best := map[string]float64{}
 	for i, id := range s.IDs {
-		base := i * s.K
-		dot := 0.0
-		for j := 0; j < s.K; j++ {
-			dot += float64(q[j]) * float64(s.Vecs[base+j])
+		var c float64
+		switch {
+		case i < len(s.Data) && s.Data[i] != nil:
+			// 常态：int8 向量体。scale 在分母里约掉 → 整数点积 / (|q| × 整数模长)
+			if s.Norms[i] == 0 {
+				continue
+			}
+			c = float64(vecmath.Int8Dot(q, s.Data[i])) / (qn * float64(s.Norms[i]))
+		default:
+			// 手工构造的 f32 集合（基准/单测）：扁平 Vecs，按行号定位
+			base := i * s.K
+			if base+s.K > len(s.Vecs) {
+				continue
+			}
+			dot := 0.0
+			for j := 0; j < s.K; j++ {
+				dot += float64(q[j]) * float64(s.Vecs[base+j])
+			}
+			c = dot / qn
 		}
-		if c := dot / qn; c > best[id] {
+		if c > best[id] {
 			best[id] = c
 		}
 	}
@@ -202,7 +319,7 @@ func (s *VectorSet) TopSessions(q []float32, min float64, top int) []vecmath.Sco
 	return out
 }
 
-// VectorCounts 段数、会话数、维度与模型（stats 用；空表返回 0 而不是错误）。
+// VectorCounts 段数、维度与模型（stats 用；空表返回 0 而不是错误）。
 func (d *DB) VectorCounts() (segs int, dim int, model string, err error) {
 	if err = d.R().QueryRow("SELECT COUNT(*) FROM session_vectors").Scan(&segs); err != nil {
 		// 不要把"表不存在"译成 ErrNoModel：那会让用户按"向量没建"去查，而真因是库缺对象
@@ -219,6 +336,19 @@ func (d *DB) VectorCounts() (segs int, dim int, model string, err error) {
 		return 0, 0, "", err
 	}
 	return segs, dim, model, nil
+}
+
+// VectorForms 落盘编码形态统计：int8 段（dim+4 字节）/ 旧 f32 段（4*dim 字节）/ 两者都不是的坏行。
+// `vector stats` 与 doctor 用它报「还有多少段没迁移」。
+func (d *DB) VectorForms() (int8Rows, f32Rows, other int, err error) {
+	if err = d.R().QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN LENGTH(vec) = dim + 4 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN LENGTH(vec) = 4 * dim THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN LENGTH(vec) NOT IN (dim + 4, 4 * dim) THEN 1 ELSE 0 END), 0)
+		FROM session_vectors`).Scan(&int8Rows, &f32Rows, &other); err != nil {
+		return 0, 0, 0, err
+	}
+	return int8Rows, f32Rows, other, nil
 }
 
 // VectorCoverage 有多少**会话**有向量、总共有多少会话（快照过期时这个数是关键信号）。
@@ -255,27 +385,105 @@ func normalize(v []float32) {
 	}
 }
 
-// LoadVectorsByBytes 按**字节预算**加载向量（比按行数安全：每行 = dim×4 字节，行数上限会随维度漂移）。
-// 超出预算时按插入顺序截断（同一会话的多段尽量一起进来，不是严格保证），并返回被丢弃的行数。
+// VectorBudgetPlan 64 MB 预算内装得下哪些会话（doctor 的覆盖率 与 LoadVectorsByBytes 共用这一处判定）。
+type VectorBudgetPlan struct {
+	KeptRows, TotalRows          int
+	KeptSessions, TotalSessions  int
+	DroppedRows, DroppedSessions int
+	KeptBytes, TotalBytes        int
+}
+
+// VectorBudgetPlan 按**会话新旧**逐个整会话装进 maxBytes 预算。
+//
+//   - 会话新旧 = sessions.started_at（与 vector build 的排序同源；同刻按 id 定序）；
+//   - **以会话为单位**整体收下：不许把同一会话的多段截一半（那是半份画像，max-pool 会偏）；
+//   - 一个会话装不下就停（后面的更旧，全丢），并给出被丢的段数/会话数；
+//   - 字节按落盘 blob 的实际长度算（int8 = dim+4，旧 f32 行 = 4*dim，过渡期混存也对）。
+//
+// maxBytes<=0 = 不限。
+func (d *DB) VectorBudgetPlan(maxBytes int) (VectorBudgetPlan, error) {
+	var p VectorBudgetPlan
+	rows, err := d.R().Query(`SELECT v.session_id, COUNT(*), SUM(LENGTH(v.vec)), COALESCE(s.started_at, 0)
+		FROM session_vectors v LEFT JOIN sessions s ON s.id = v.session_id
+		GROUP BY v.session_id
+		ORDER BY 4 DESC, v.session_id`)
+	if err != nil {
+		return p, err
+	}
+	defer rows.Close()
+	full, stopped := maxBytes <= 0, false
+	for rows.Next() {
+		var sid string
+		var n, bytes int
+		var started int64
+		if err := rows.Scan(&sid, &n, &bytes, &started); err != nil {
+			return p, err
+		}
+		p.TotalRows += n
+		p.TotalSessions++
+		p.TotalBytes += bytes
+		if !stopped && (full || p.KeptBytes+bytes <= maxBytes) {
+			p.KeptRows += n
+			p.KeptSessions++
+			p.KeptBytes += bytes
+			continue
+		}
+		stopped = true
+		p.DroppedRows += n
+		p.DroppedSessions++
+	}
+	return p, rows.Err()
+}
+
+// LoadVectorsByBytes 按**字节预算**加载会话向量（按行数封顶不安全：行数上限会随维度漂移）。
+//
+// 超预算时按会话新旧保留最新（最旧的整会话截掉），判定与 doctor 的覆盖率同源（VectorBudgetPlan）。
 func (d *DB) LoadVectorsByBytes(maxBytes int) (*VectorSet, string, error) {
-	set, model, err := d.LoadVectors(0)
+	model, dim, err := d.sessionVecHeader()
 	if err != nil {
 		return nil, "", err
 	}
-	rowBytes := set.K * 4
-	if maxBytes <= 0 || rowBytes <= 0 {
-		return set, model, nil
+	plan, err := d.VectorBudgetPlan(maxBytes)
+	if err != nil {
+		return nil, "", vecmath.ErrNoModel
 	}
-	maxRows := maxBytes / rowBytes
-	if set.N() <= maxRows {
-		return set, model, nil
+	if plan.TotalRows == 0 {
+		return &VectorSet{}, model, nil
 	}
-	keep := maxRows
-	out := &VectorSet{K: set.K}
-	out.IDs = append(out.IDs, set.IDs[:keep]...)
-	out.Segs = append(out.Segs, set.Segs[:keep]...)
-	out.Vecs = append(out.Vecs, set.Vecs[:keep*set.K]...)
-	return out, model, nil
+	// 与 VectorBudgetPlan 同一排序：预算内的会话是这条序的前缀
+	rows, err := d.R().Query(`SELECT v.session_id, v.seg, v.dim, v.vec
+		FROM session_vectors v LEFT JOIN sessions s ON s.id = v.session_id
+		ORDER BY COALESCE(s.started_at, 0) DESC, v.session_id, v.seg`)
+	if err != nil {
+		return nil, "", vecmath.ErrNoModel
+	}
+	defer rows.Close()
+	set := &VectorSet{K: dim}
+	kept := 0
+	for rows.Next() {
+		if kept >= plan.KeptRows {
+			break
+		}
+		var id, seg string
+		var rdim int
+		var blob []byte
+		if err := rows.Scan(&id, &seg, &rdim, &blob); err != nil {
+			return nil, "", err
+		}
+		body, norm, _, derr := decodeSessionRow(blob, rdim)
+		if derr != nil {
+			return nil, "", fmt.Errorf("%s/%s: %w", id, seg, derr)
+		}
+		set.IDs = append(set.IDs, id)
+		set.Segs = append(set.Segs, seg)
+		set.Data = append(set.Data, body)
+		set.Norms = append(set.Norms, norm)
+		kept++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	return set, model, nil
 }
 
 // SessionsNeedingVectors 需要（重新）建向量的会话：

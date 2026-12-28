@@ -68,6 +68,29 @@ func DecodeInt8Vec(b []byte) ([]int8, float32, error) {
 	return q, scale, nil
 }
 
+// Int8Dot float32 查询向量 × int8 向量体（dim 字节，已量化）的点积。
+//
+// scale 在余弦的分子分母里各出现一次、正好约掉 —— 与 doc 段/fact 向量同一套口径
+// （见 FactVectorSet.Top / DocVectorSet.TopChunks），所以直接用整数点积除以整数模长。
+// 调用方保证 len(body) <= len(q)（维度已校验）。
+func Int8Dot(q []float32, body []byte) float32 {
+	var dot float32
+	for i, b := range body {
+		dot += q[i] * float32(int8(b))
+	}
+	return dot
+}
+
+// Int8Norm int8 向量体的整数模长；0 = 零向量（无方向，余弦记 0）。
+func Int8Norm(body []byte) float32 {
+	var nn int64
+	for _, b := range body {
+		v := int64(int8(b))
+		nn += v * v
+	}
+	return float32(math.Sqrt(float64(nn)))
+}
+
 // QuantizeNormalized 先归一化再量化：余弦退化成整数点积，只有 scale 一个误差源。
 //
 // 从 internal/docs/vector.go 提上来（事实向量要用同一套口径）：两个地方各写一份，

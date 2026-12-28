@@ -70,10 +70,7 @@ func (s *FactVectorSet) Top(q []float32, min float64, top int) []vecmath.Scored 
 			continue
 		}
 		seg := s.Data[i]
-		dot := float32(0)
-		for d := 0; d < s.Dim; d++ {
-			dot += q[d] * float32(int8(seg[d]))
-		}
+		dot := vecmath.Int8Dot(q, seg)
 		cos := float64(dot) / (float64(qn) * float64(s.Norms[i]))
 		if cos < min {
 			continue
@@ -165,14 +162,9 @@ func (d *DB) LoadFactVectors(model string) (*FactVectorSet, error) {
 			return nil, fmt.Errorf("事实向量 %d: %d 字节，库里记 %d 维（应为 %d 字节）", id, len(blob), dim, dim+4)
 		}
 		body := blob[4:]
-		var nn int64
-		for _, b := range body {
-			v := int64(int8(b))
-			nn += v * v
-		}
 		set.IDs = append(set.IDs, id)
 		set.Data = append(set.Data, body)
-		set.Norms = append(set.Norms, float32(math.Sqrt(float64(nn))))
+		set.Norms = append(set.Norms, vecmath.Int8Norm(body))
 	}
 	return set, rows.Err()
 }

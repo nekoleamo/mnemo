@@ -7,6 +7,22 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## 未发布（待发版）· 2026-12-28
+
+- **换 embedding 模型成为受支持选项**：`docs/实测与基线.md` 新增「换 embedding 模型 runbook」
+  （四层重建顺序、4B/8B 预估表、`mnemo model test vector-embed` 实测步骤、超时阈值复核）；
+  本机仍维持 `Qwen3-Embedding-0.6B`。
+- **会话向量 int8 化**（对齐 doc 段/fact 层的 `int8 × scale`：`[4B scale][dim B int8]`）：
+  1024 维 × 17k 段常驻从 ≈67 MB 降到 ≈17 MB；旧 f32 行仍可读（进内存折成 int8，读不变、写变）；
+  `mnemo vector stats` 新增编码形态与常驻占用输出。
+- **截断缺陷修复**：`LoadVectorsByBytes` 原本按主键序保留前缀 —— 64 MB 预算下静默丢掉**最新**的
+  859 段（还是半截会话）。现改为按会话新旧保留最新、以会话为单位整段截断，`doctor` 报覆盖率/丢弃量。
+- **换模型/混模型不再静默**：`LoadVectors` 见 `model` 列不唯一即返回明确错误（宁可向量路整条关掉，
+  也不拿两个空间的向量算余弦）；`doctor` 新增四条告警：`embed_model` ≠ 库内模型、表内混着多个模型、
+  旧 f32 段未迁移、64 MB 预算超限；`vector build --rebuild` 在会话路径上真正生效。
+- **升级提醒**：会话向量编码变了，0.6B 用户建议跑一次 `mnemo vector build --rebuild`（本机 17k 段 ≈35 min，
+  离线）；跑完前 `doctor` 会提示「还有 N 段旧 f32 未迁成 int8」。
+
 ## v0.5.17 · 2026-12-26
 
 发布说明：`docs/releases/v0.5.17.md`。**schema 仍为 v24**（无需迁移）。这一版修配置/输出与采集口径：
