@@ -1,0 +1,26 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "site/index.html"
+        ],
+        "createdAt": "2026-12-29T01:49:10.460Z",
+        "reason": "字体阶梯 97/32/21/16px 已分层；被点名的 16→15→14→13 是 body/meta/control 字号，属启发式误报；改动只加语义 <main> 地标、不动排版"
+      },
+      {
+        "rule": "flat-type-hierarchy",
+        "value": "*",
+        "files": [
+          "site/en/index.html"
+        ],
+        "createdAt": "2026-12-29T01:49:10.467Z",
+        "reason": "同 site/index.html：属启发式误报；改动只加语义 <main> 地标、不动排版"
+      }
+    ]
+  }
+}

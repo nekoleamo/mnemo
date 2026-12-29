@@ -53,7 +53,11 @@ import (
 // v24（2026-12-17）：query_log 加 skip_reason —— 探针输入预过滤（任务卡 20261217-0056 阶段 1）：
 // 拦下的输入不发召回查询，但**必须留痕** —— 没有这一列，"过滤了多少、滤掉的是什么形状"
 // 只能靠 feedback.jsonl 的临时文件，复量窗口一到就没人能对着账。
-const SchemaVersion = 24
+//
+// v25（2026-12-29）：bench_results 加 embed_model —— 成绩的代次键（db_snapshot + embed_model）
+// 以前只有 db_snapshot 一半；这一列当时是在写路径临时补的（ensureBenchEmbedModelColumn），
+// 不合 schema.go 顶部那条约定，现归位到 schema.sql + ensureColumns。
+const SchemaVersion = 25
 
 // schemaSQL 建库脚本（唯一完整基线；空库直接应用它，存量库靠 ensureColumns 对齐）。
 //
@@ -268,6 +272,8 @@ func columnSteps() []columnStep {
 		{"bench_results", "rerank_degraded", `ALTER TABLE bench_results ADD COLUMN rerank_degraded INTEGER NOT NULL DEFAULT 0`},
 		// v24 —— 探针输入预过滤的留痕（空 = 这条查询真的发出去了）。
 		{"query_log", "skip_reason", `ALTER TABLE query_log ADD COLUMN skip_reason TEXT NOT NULL DEFAULT ''`},
+		// v25 —— 成绩的代次键补上 embedding 模型口径（空串 = 不可归因）。
+		{"bench_results", "embed_model", `ALTER TABLE bench_results ADD COLUMN embed_model TEXT NOT NULL DEFAULT ''`},
 	}
 }
 

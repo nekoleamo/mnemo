@@ -539,7 +539,10 @@ CREATE TABLE IF NOT EXISTS bench_results (
   -- v23：重排通道的在/不在与降级次数。空串 = v23 之前的旧行（重排口径不可归因）。
   -- 以前只能靠猜：外部基准 LME −5 @1、LoCoMo +159 @1 事后谁也说不清当时开没开（纪律③）。
   rerank_state    TEXT NOT NULL DEFAULT '',
-  rerank_degraded INTEGER NOT NULL DEFAULT 0
+  rerank_degraded INTEGER NOT NULL DEFAULT 0,
+  -- v25：这次评测用的 embedding 模型口径（与 db_snapshot 一起构成代次键）。
+  -- 空串 = v25 之前的旧行、base 档（不调模型）或当时没配 embed_model（不可归因）。
+  embed_model   TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_bench_results_set ON bench_results(set_path, tier);
 
@@ -666,9 +669,9 @@ CREATE TABLE IF NOT EXISTS relations (
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
 -- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
-PRAGMA user_version = 24;
+PRAGMA user_version = 25;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '24'),
+  ('schema_version', '25'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

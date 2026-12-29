@@ -231,6 +231,54 @@ func TestEnsureColumnsCoverSchema(t *testing.T) {
 	}
 }
 
+// TestMigrationV24AddsBenchEmbedModelColumn 守 v25 的迁移归位：
+// v24 库的 bench_results 没有 embed_model 列（当时是写路径临时 ALTER 补的，不走 schema.sql + ensureColumns）。
+// 升到 v25 必须由正规路径补列：旧行读成空串（不可归因），写路径不再自己改表。
+func TestMigrationV24AddsBenchEmbedModelColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v24.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("/x/old.jsonl", "pro", "", []BenchResult{{Kind: "合计", N: 1, Hit1: 1}}, 1,
+		BenchProvenance{Version: "v1"}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	// 退回 v24 形态：去掉 embed_model 列 + 版本号退回 24
+	for _, stmt := range []string{
+		`ALTER TABLE bench_results DROP COLUMN embed_model`,
+		`PRAGMA user_version = 24`,
+		`UPDATE meta SET value = '24' WHERE key = 'schema_version'`,
+	} {
+		if _, err := db.W().Exec(stmt); err != nil {
+			db.Close()
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	db.Close()
+
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var has int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM pragma_table_info('bench_results') WHERE name = 'embed_model'`).Scan(&has); err != nil || has != 1 {
+		t.Fatalf("升到 v25 后应补上 bench_results.embed_model 列（has=%d err=%v）", has, err)
+	}
+	rows, err := db.LatestBenchResults()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("旧行应照常读回：rows=%d err=%v", len(rows), err)
+	}
+	if rows[0].EmbedModel != "" {
+		t.Fatalf("v24 旧行的 embed_model 应是空串（不可归因），拿到 %q", rows[0].EmbedModel)
+	}
+	if v, _ := db.MetaGet("schema_version"); v != strconv.Itoa(SchemaVersion) {
+		t.Fatalf("meta.schema_version 应升到 %d，实际 %q", SchemaVersion, v)
+	}
+}
+
 // TestMigrationSQLContract 已随“单一 schema”退场（2026-11-30）：
 // 不再有 schema_vN.sql，也就不存在“版本链要连续 / 脚本必须自己写 PRAGMA user_version”这两条规矩。
 // 现在守升级的是本文件上面的 ensureColumns 契约 + migrate_release_test 的“上一版库能升上来”。

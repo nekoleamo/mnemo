@@ -210,6 +210,20 @@ func TestBenchScoreStaleCrossSkipsGapButAges(t *testing.T) {
 	if !strings.Contains(note, "另一代次") || !strings.Contains(note, "只按年龄判") {
 		t.Fatalf("age 的跨代次 note 应点明只按年龄判：%s", note)
 	}
+
+	// ③ doc 集 + 跨代次：既不判 gap，note 也要点明「另一代次」（且不提会话数）
+	doc := benchScore{Set: "doc-30", SessionsAt: 100, CreatedAt: hourAgo, cross: true}
+	doc.Tot.Kind = benchSetDoc
+	level, note = doc.Stale(1000, 0.1, 24*time.Hour, now)
+	if level != "" {
+		t.Fatalf("doc 集跨代次应判可用，实际 %q（%s）", level, note)
+	}
+	if !strings.Contains(note, "另一代次") {
+		t.Fatalf("doc 集跨代次的 note 应点明另一代次：%s", note)
+	}
+	if strings.Contains(note, "个会话") {
+		t.Fatalf("doc 集跨代次不该拿会话数说事：%s", note)
+	}
 }
 
 // TestBenchCrossGenerationDoctorAndTrendAgree 同一条跨代次成绩在 doctor 与 /trend 的判定一致：

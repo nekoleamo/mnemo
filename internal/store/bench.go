@@ -105,39 +105,10 @@ func benchResolveEmbedModel(d *DB) string {
 	return ""
 }
 
-// ensureBenchEmbedModelColumn 幂等补 bench_results.embed_model 列。
-//
-// 本来该落在 schema.sql + ensureColumns（schema.go 顶部约定）；写路径补列后
-// LatestBenchResults 的缺列回落（benchResultColumns）保证旧快照照常能读。
-func (d *DB) ensureBenchEmbedModelColumn() error {
-	rows, err := d.w.Query(`PRAGMA table_info(bench_results)`)
-	if err != nil {
-		return err
-	}
-	has := false
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, typ string
-		var dflt any
-		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == "embed_model" {
-			has = true
-		}
-	}
-	rows.Close()
-	if has {
-		return nil
-	}
-	_, err = d.w.Exec(`ALTER TABLE bench_results ADD COLUMN embed_model TEXT NOT NULL DEFAULT ''`)
-	return err
-}
-
 func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, sessionsAt int, p BenchProvenance) error {
 	// 写路径**不改写**调用方给的 provenance：盘上就该是「当时测到什么」。
 	// base 档恒 off 这条不变量放在读路径归一（LatestBenchResults 同时留 RerankRaw），
 	// 否则备份库/文档/工具输出三方不一致时没人说得清是谁改的（2026-12-08 审查）。
-	if err := d.ensureBenchEmbedModelColumn(); err != nil {
-		return err
-	}
 	// embed_model 口径只在「这一档真会调 embedding」且「行是新测量」时才回落当前配置：
 	//   - base 档不调模型 → 写出来的行根本没调过 embedding，盖上一个模型名就是伪造归因；
 	//   - 搬运（Carried，promote 从快照搬的行）→ 空串是快照里的实情（当时没配/旧版本），
