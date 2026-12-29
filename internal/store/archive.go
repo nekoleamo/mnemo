@@ -37,6 +37,9 @@ func (d *DB) ArchiveCandidates(days, keep int) ([]Note, error) {
 // RestoreNote 把归档文件里的一条笔记写回（尽量保留原 id；id 已被占用就分配新 id）。
 // 走 notes 表的 INSERT 触发器，FTS/中文索引会自动重建。
 func (d *DB) RestoreNote(n Note) (int64, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
 	text := strings.TrimSpace(n.Text)
 	if text == "" {
 		return 0, fmt.Errorf("归档笔记缺正文，无法恢复")
@@ -70,8 +73,10 @@ func (d *DB) RestoreNote(n Note) (int64, error) {
 	if updated == 0 {
 		updated = created
 	}
+	// superseded_by 只写主表里真存在的目标：悬空引用会被外键挡下（foreign_keys=1），
+	// 整条笔记就恢复不了；清成 NULL 至少让它作为一条独立结论活下来。
 	var superseded any
-	if n.SupersededBy > 0 {
+	if n.SupersededBy > 0 && d.noteRowExists(n.SupersededBy) {
 		superseded = n.SupersededBy
 	}
 	ins := `INSERT INTO notes(id, project, scope, kind, state, text, text_bigram, tags_json, pinned,
@@ -89,15 +94,23 @@ func (d *DB) RestoreNote(n Note) (int64, error) {
 		return res.LastInsertId()
 	}
 	var id any
-	if n.ID > 0 {
-		id = n.ID
+	if n.ID > 0 && !d.noteRowExists(n.ID) {
+		id = n.ID // 原 id 空着才沿用；已被占用就分配新 id，不覆盖现有笔记
 	}
 	got, err := try(id)
 	if err == nil {
 		return got, nil
 	}
-	if n.ID > 0 {
-		return try(nil) // id 冲突：不覆盖现有笔记，分配新 id
+	// 只有真撞了 notes.id 主键（并发写入抢先占号）才换新 id 重试；
+	// 其它错误（外键/只读/盘满…）换 id 也一样失败，重试只会掩盖真因。
+	if n.ID > 0 && id != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: notes.id") {
+		return try(nil)
 	}
 	return 0, err
+}
+
+// noteRowExists 主表里 id 处是否已有笔记（走写连接，和后面的 INSERT 同一份快照）。
+func (d *DB) noteRowExists(id int64) bool {
+	var one int
+	return d.w.QueryRow(`SELECT 1 FROM notes WHERE id = ?1`, id).Scan(&one) == nil
 }

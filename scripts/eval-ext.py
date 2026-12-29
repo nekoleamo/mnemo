@@ -45,19 +45,33 @@ STOP = set(
 )
 
 
-def parse_lme_date(s):
-    m = re.search(r"(\d{4})/(\d{1,2})/(\d{1,2}).*?(\d{1,2}):(\d{2})", s)
+_MONTHS = {m: i for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+_MONTH_RE = re.compile(
+    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?"
+    r"|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b", re.I)
+
+
+def _clock(s):
+    """从文本里取 HH:MM（认 12 小时 am/pm）→ (时, 分)；没有时间就 (0, 0)。"""
+    m = re.search(r"\b(\d{1,2}):(\d{2})(?::\d{2})?\s*(?:([ap])\.?m\.?)?", s.lower())
     if not m:
-        return "2023-01-01T00:00:00Z"
-    y, mo, d, h, mi = m.groups()
-    return f"{y}-{int(mo):02d}-{int(d):02d}T{int(h):02d}:{mi}:00Z"
+        return 0, 0
+    h, mi = int(m.group(1)), int(m.group(2))
+    ap = m.group(3)
+    if ap == "p" and h < 12:
+        h += 12
+    elif ap == "a" and h == 12:
+        h = 0
+    return h, mi
 
 
 def normalize_ts(v, default="2023-01-01T00:00:00Z"):
     """会话时间戳归一化成 pi 适配器认的 RFC3339 UTC 字符串。
 
-    BEAM 的别名 timestamp/date/date_time 写法不一（ISO、斜杠日期、unix 秒/毫秒），
-    原样透传给 parseTS 会认不出→0；统一走这里，缺省/认不出回落到 default。
+    BEAM 的别名 timestamp/date/date_time 写法不一（ISO、斜杠日期、unix 秒/毫秒、
+    LoCoMo 的「1:56 pm on 8 May, 2023」月名写法），原样透传给 parseTS 会认不出→0；
+    统一走这里，缺省/认不出回落到 default。
     """
     if isinstance(v, (int, float)) and not isinstance(v, bool) and v:
         sec = float(v) / 1000.0 if abs(v) >= 1e12 else float(v)
@@ -73,10 +87,21 @@ def normalize_ts(v, default="2023-01-01T00:00:00Z"):
         return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
         pass
-    m = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[^\d]*(\d{1,2}):(\d{2}))?", s)
+    # 月名写法（LoCoMo 的 session_n_date_time：「1:56 pm on 8 May, 2023」/「May 8, 2023」）
+    mm = _MONTH_RE.search(s)
+    if mm:
+        rest = re.sub(r"\d{1,2}:\d{2}(?::\d{2})?", " ", s[:mm.start()] + " " + s[mm.end():])
+        y = re.search(r"\b(\d{4})\b", rest)
+        d = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\b", rest)
+        if y and d:
+            h, mi = _clock(s)
+            mo = _MONTHS[mm.group(1)[:3].lower()]
+            return f"{int(y.group(1)):04d}-{mo:02d}-{int(d.group(1)):02d}T{h:02d}:{mi:02d}:00Z"
+    m = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})", s)
     if m:
-        y, mo, d, h, mi = m.groups()
-        return f"{y}-{int(mo):02d}-{int(d):02d}T{int(h or 0):02d}:{mi or '00'}:00Z"
+        y, mo, d = m.groups()
+        h, mi = _clock(s)
+        return f"{y}-{int(mo):02d}-{int(d):02d}T{h:02d}:{mi:02d}:00Z"
     return default
 
 
@@ -104,7 +129,7 @@ def load_lme(path):
             "id": q["question_id"], "group": q["question_id"], "type": q["question_type"] + ("/abs" if abs_q else ""),
             "question": q["question"], "gold": [] if abs_q else list(q["answer_session_ids"]),
             "abs": abs_q,
-            "sessions": [(sid, parse_lme_date(d), [(t["role"], t["content"]) for t in sess])
+            "sessions": [(sid, normalize_ts(d), [(t["role"], t["content"]) for t in sess])
                          for sid, d, sess in zip(q["haystack_session_ids"], q["haystack_dates"], q["haystack_sessions"])],
         })
     return out
@@ -117,7 +142,7 @@ def load_locomo(path):
         sess_nums = sorted(int(k.split("_")[1]) for k in conv if re.fullmatch(r"session_\d+", k))
         sessions = []
         for n in sess_nums:
-            ts = parse_lme_date(conv.get(f"session_{n}_date_time", ""))
+            ts = normalize_ts(conv.get(f"session_{n}_date_time", ""))
             turns = []
             for t in conv[f"session_{n}"]:
                 text = t.get("text") or t.get("blip_caption") or ""
@@ -410,6 +435,33 @@ def selftest():
             "2024-03-04T05:06:07Z", "2024-01-01T00:00:00Z"]
     if got != want:
         sys.exit(f"load_beam 时间戳归一化自检失败：got={got} want={want}")
+    # LoCoMo 真实样例：session_n_date_time 是「1:56 pm on 8 May, 2023」月名 + 12 小时制
+    # （locomo10.json 全量 287 个时间戳都是这个写法）；认不出会整列回落同一个默认值。
+    locomo = [{
+        "sample_id": "c0",
+        "conversation": {
+            "speaker_a": "A", "speaker_b": "B",
+            "session_1_date_time": "1:56 pm on 8 May, 2023",
+            "session_1": [{"speaker": "A", "text": "hi"}],
+            "session_2_date_time": "12:05 am on 1 January, 2024",
+            "session_2": [{"speaker": "B", "text": "yo"}],
+        },
+        "qa": [{"question": "q", "evidence": ["D1:1"], "category": 1, "answer": "a"}],
+    }]
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(locomo, f)
+        path = f.name
+    try:
+        lrows = load_locomo(path)
+    finally:
+        os.unlink(path)
+    lgot = [s[1] for s in lrows[0]["sessions"]]
+    lwant = ["2023-05-08T13:56:00Z", "2024-01-01T00:05:00Z"]
+    if lgot != lwant:
+        sys.exit(f"load_locomo 时间戳归一化自检失败：got={lgot} want={lwant}")
+    # 月名写法的另一种顺序（「May 8, 2023」）也不能认不出
+    if normalize_ts("May 8, 2023 2:30 pm") != "2023-05-08T14:30:00Z":
+        sys.exit(f"normalize_ts 月名写法自检失败：{normalize_ts('May 8, 2023 2:30 pm')}")
     print("eval-ext selftest OK")
 
 

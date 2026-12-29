@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -225,6 +226,9 @@ func TestBenchRerankDegradedRawKept(t *testing.T) {
 func TestSaveBenchResultsEmbedModelGating(t *testing.T) {
 	// 本机可能设了 MNEMO_EMBED_MODEL：测试要验证「env 为空才回落库内 meta」口径，先隔离。
 	t.Setenv("MNEMO_EMBED_MODEL", "")
+	// 能力总开关也要隔离：MNEMO_CAP_VECTOR_EMBED=0 时 tier.Allows 判 pro 档不可用，
+	// 回落路径根本不会走，pro 新行会拿到空串（消融环境下用例假失败）。
+	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "1")
 	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -309,5 +313,86 @@ func TestArchiveCandidatesRejectsInvalidArgs(t *testing.T) {
 	}
 	if len(cands) != 1 {
 		t.Fatalf("应有 1 条候选，拿到 %d", len(cands))
+	}
+}
+
+// TestRestoreNoteReadOnlyGuard 只读句柄上调 RestoreNote 必须报 ErrReadOnly 而不是 nil 解引用 panic：
+// 同包写方法一律先判 d.w == nil（OpenRead 打开的句柄 w 恒为 nil）。
+func TestRestoreNoteReadOnlyGuard(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mnemo.db")
+	w, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	db, err := OpenRead(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.RestoreNote(Note{Kind: "decision", State: "rejected", Text: "x"}); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("只读句柄上 RestoreNote 应报 ErrReadOnly，拿到 %v", err)
+	}
+}
+
+// TestRestoreNoteDanglingSuperseded 悬空 superseded_by（目标不在主表）不能把整条笔记
+// 撞在外键上恢复不了：清成 NULL 照样写回；目标存在时原样保留。
+func TestRestoreNoteDanglingSuperseded(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	got, err := db.RestoreNote(Note{Kind: "decision", State: "superseded", Text: "悬空", SupersededBy: 999})
+	if err != nil {
+		t.Fatalf("悬空 superseded_by 应清空后写回，拿到 %v", err)
+	}
+	n, err := db.NoteByID(got)
+	if err != nil || n == nil {
+		t.Fatalf("恢复后的笔记读不回：%v", err)
+	}
+	if n.SupersededBy != 0 {
+		t.Fatalf("悬空 superseded_by 应写成 NULL(0)，拿到 %d", n.SupersededBy)
+	}
+	// 目标真存在时保留引用
+	got2, err := db.RestoreNote(Note{Kind: "decision", State: "superseded", Text: "有效引用", SupersededBy: got})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, err := db.NoteByID(got2)
+	if err != nil || n2 == nil {
+		t.Fatal(err)
+	}
+	if n2.SupersededBy != got {
+		t.Fatalf("有效 superseded_by 应保留 %d，拿到 %d", got, n2.SupersededBy)
+	}
+}
+
+// TestRestoreNoteIDOccupied 原 id 已被占用时不覆盖现有笔记，分配新 id；id 空着时沿用原 id。
+func TestRestoreNoteIDOccupied(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	first, err := db.RestoreNote(Note{ID: 7, Kind: "decision", State: "rejected", Text: "占位"})
+	if err != nil || first != 7 {
+		t.Fatalf("id 空着应沿用原 id 7，拿到 %d %v", first, err)
+	}
+	got, err := db.RestoreNote(Note{ID: 7, Kind: "decision", State: "rejected", Text: "后来者"})
+	if err != nil {
+		t.Fatalf("id 冲突应分配新 id 而不是报错：%v", err)
+	}
+	if got == 7 {
+		t.Fatal("id 冲突时不能复用 7（会盖掉现有笔记）")
+	}
+	n, err := db.NoteByID(7)
+	if err != nil || n == nil || n.Text != "占位" {
+		t.Fatalf("现有笔记不能被覆盖：%+v %v", n, err)
+	}
+	// 写连接已关：非 id 冲突的错误原样返回（不重试、不 panic）
+	db.Close()
+	if _, err := db.RestoreNote(Note{ID: 8, Kind: "decision", State: "rejected", Text: "x"}); err == nil {
+		t.Fatal("写连接已关应返回错误")
 	}
 }

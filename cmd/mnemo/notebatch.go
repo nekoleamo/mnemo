@@ -13,17 +13,37 @@ import (
 //   - 写入仍走 acceptNotes 同一核验路径（引文对不上 → 拒绝，--force 才接受且记未核验）；
 //   - 批量 --apply 全有或全无：任一条被核验挡下就回滚本次已接受的条目（不留半批）；
 //   - 来源会话校验：dry-run 用与 acceptNotes 同一套引文判据预演；
-//   - 批量条数受 MNEMO_BATCH_LIMIT 限制（默认 200）。
-func batchLimit() int {
-	n := envIntDefault("MNEMO_BATCH_LIMIT", 200)
+//   - 批量条数受 MNEMO_BATCH_LIMIT 限制（默认 200）；非法值直接报错，不再静默夹成 1。
+func batchLimitChecked() (int, error) {
+	n, err := envIntChecked("MNEMO_BATCH_LIMIT", 200)
+	if err != nil {
+		return 0, err
+	}
 	if n < 1 {
-		n = 1
+		return 0, fmt.Errorf("MNEMO_BATCH_LIMIT 必须 >= 1，拿到 %d", n)
+	}
+	return n, nil
+}
+
+// batchLimit 供 int 调用签名用：非法值返回 0 哨兵（不再静默夹成 1），
+// 由 pendingIDs 报错，让调用方看到真因。
+func batchLimit() int {
+	n, err := batchLimitChecked()
+	if err != nil {
+		return 0
 	}
 	return n
 }
 
 // pendingIDs 批量入口的默认选择集：pending 队列（按库内顺序，受 limit 限制）。
+// limit < 1 不再静默回落（store.ListNotes 会把 <=0 当默认 50 条）：直接报错。
 func pendingIDs(db *store.DB, limit int) ([]int64, error) {
+	if limit < 1 {
+		if _, err := batchLimitChecked(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("批量上限必须 >= 1，拿到 %d", limit)
+	}
 	pend, err := db.ListNotes("", "", "pending", limit)
 	if err != nil {
 		return nil, err
