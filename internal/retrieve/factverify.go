@@ -1,6 +1,10 @@
 package retrieve
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/nekoleamo/mnemo/internal/store"
+)
 
 // 事实级核验（P0，2026-12-26）：给每条命中标上「它有没有一条 active 事实撑着」。
 //
@@ -24,7 +28,10 @@ func factVerifyMode() string {
 
 // fillFactVerify 打标（以及 filter 模式下的过滤）。失败静默退回原命中集合：
 // 核验是增强位，不能拖垮召回。
-func (r *Recaller) fillFactVerify(hits []Hit) []Hit {
+//
+// asOf > 0 时走 FactsOfSessionsAt（与 temporal.go / FactLinesAt 同一套双时间轴口径）：
+// 否则 as-of 之后才 build 的事实会把旧会话误判成有支撑（2026-12-29 审计）。
+func (r *Recaller) fillFactVerify(hits []Hit, asOf int64) []Hit {
 	mode := factVerifyMode()
 	if mode == "off" || len(hits) == 0 {
 		return hits
@@ -40,7 +47,13 @@ func (r *Recaller) fillFactVerify(hits []Hit) []Hit {
 	}
 	have := map[string]bool{}
 	if len(sids) > 0 {
-		if facts, err := r.db.ActiveFactsOfSessions(sids); err == nil {
+		load := func() (map[string][]store.Fact, error) {
+			if asOf > 0 {
+				return r.db.FactsOfSessionsAt(sids, asOf)
+			}
+			return r.db.ActiveFactsOfSessions(sids)
+		}
+		if facts, err := load(); err == nil {
 			for sid, fs := range facts {
 				if len(fs) > 0 {
 					have[sid] = true

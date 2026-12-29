@@ -50,8 +50,14 @@ func termWeights(terms []string, df map[string]int, minDF int, commonW float64) 
 	out := make(map[string]float64, len(terms))
 	hasSignal := false
 	for _, t := range terms {
+		d, ok := df[t]
+		if !ok {
+			// 未统计（likeSafeTerm 跳过的词）→ 不计入分母，否则会被当成稀有词（权重 1）
+			// 参与计分（2026-12-29 审计）。
+			continue
+		}
 		w := 1.0
-		if df[t] >= minDF {
+		if d >= minDF {
 			w = commonW
 		}
 		out[t] = w
@@ -63,6 +69,15 @@ func termWeights(terms []string, df map[string]int, minDF int, commonW float64) 
 		return nil
 	}
 	return out
+}
+
+// weightsTotal 词权重总和（事件级加权覆盖的分母）。
+func weightsTotal(w map[string]float64) float64 {
+	var s float64
+	for _, v := range w {
+		s += v
+	}
+	return s
 }
 
 // weightedCoverage 按词权重算覆盖率（命中权重和 / 总权重）。

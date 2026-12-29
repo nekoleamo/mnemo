@@ -247,6 +247,59 @@ func TestLoadVectorsByBytes(t *testing.T) {
 	}
 }
 
+// TestLoadVectorsRowDimMismatch 读路径对“表内维度不一致 / 行体长度异常”都要报错：
+// 表头维度由 sessionVecHeader 先行校验（混维度报“混着 N 种维度”），扫描时每行再按 dim
+// 复核一次并校验 blob 长度（TOCTOU：扫描窗口里表被改写时不越界 panic、不静默算错）。
+func TestLoadVectorsRowDimMismatch(t *testing.T) {
+	for _, name := range []string{"LoadVectors", "LoadVectorsByBytes"} {
+		load := func(db *DB) error {
+			var err error
+			if name == "LoadVectors" {
+				_, _, err = db.LoadVectors(0)
+			} else {
+				_, _, err = db.LoadVectorsByBytes(0)
+			}
+			return err
+		}
+		t.Run(name+"/混维度", func(t *testing.T) {
+			db := openTest(t)
+			mustSession(t, db, "s1")
+			mustSession(t, db, "s2")
+			if err := db.SaveVectors("m", []VectorRow{
+				{SessionID: "s1", Seg: "title", Vec: []float32{1, 0, 0, 0}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// 表头维度 4，再塞一行 dim=2（body 长度 dim+4=6）
+			if _, err := db.W().Exec(`INSERT INTO session_vectors(session_id, seg, model, dim, vec, built_at) VALUES ('s2','title','m',2,?,0)`,
+				[]byte{0, 0, 0, 0, 127, 127}); err != nil {
+				t.Fatal(err)
+			}
+			if err := load(db); err == nil || !strings.Contains(err.Error(), "混着") {
+				t.Fatalf("%s 遇到混维度应报错，实际: %v", name, err)
+			}
+		})
+		t.Run(name+"/行体长度异常", func(t *testing.T) {
+			db := openTest(t)
+			mustSession(t, db, "s1")
+			mustSession(t, db, "s2")
+			if err := db.SaveVectors("m", []VectorRow{
+				{SessionID: "s1", Seg: "title", Vec: []float32{1, 0, 0, 0}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// dim 列与表头一致（4），但 vec 只有 5 字节：既不是 dim+4=8 也不是 4*dim=16
+			if _, err := db.W().Exec(`INSERT INTO session_vectors(session_id, seg, model, dim, vec, built_at) VALUES ('s2','title','m',4,?,0)`,
+				[]byte{0, 0, 0, 0, 127}); err != nil {
+				t.Fatal(err)
+			}
+			if err := load(db); err == nil || !strings.Contains(err.Error(), "既不是 int8") {
+				t.Fatalf("%s 遇到行体长度异常应报错，实际: %v", name, err)
+			}
+		})
+	}
+}
+
 // TestLoadVectorsLegacyF32Rows 旧库 f32 行（4*dim 字节）必须能读（DecodeVec 只认 4*k、不认 int8，
 // 读路径要按长度区分两种形态）：读不变（余弦正确），写变（新行落 int8）。
 func TestLoadVectorsLegacyF32Rows(t *testing.T) {

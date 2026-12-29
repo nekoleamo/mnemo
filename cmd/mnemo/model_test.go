@@ -418,7 +418,10 @@ func TestDoctorCapabilityHealth(t *testing.T) {
 	if err := modelcfg.SetEnabled(db, "digest", true); err != nil {
 		t.Fatal(err)
 	}
-	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	out, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("doctor 有告警应非零退出：\n%s", out)
+	}
 	if !strings.Contains(out, "digest 开着，但没有可用通道") {
 		t.Fatalf("开着却没通道应报出来：\n%s", out)
 	}
@@ -428,7 +431,10 @@ func TestDoctorCapabilityHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MNEMO_TIER", "")
-	out, _ = runCLI(t, "doctor", "--db", dbPath)
+	out, derr = runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("doctor 有告警应非零退出：\n%s", out)
+	}
 	if !strings.Contains(out, "digest 开着，但当前档位（base）下它一次都不会跑") {
 		t.Fatalf("开关开着却被档位挡着，应报出来：\n%s", out)
 	}
@@ -453,7 +459,10 @@ func TestDoctorCapabilityHealth(t *testing.T) {
 		VALUES ('doc', 1, 'm', 4, x'00000000')`); err != nil {
 		t.Fatalf("造文档段向量：%v", err)
 	}
-	out, _ = runCLI(t, "doctor", "--db", dbPath)
+	out, derr = runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("doctor 有告警应非零退出：\n%s", out)
+	}
 	if !strings.Contains(out, "doc-vector 关着，但它产出的数据都在") {
 		t.Fatalf("数据在而开关关着，应提示只差一个开关：\n%s", out)
 	}

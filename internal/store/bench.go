@@ -77,11 +77,14 @@ type BenchProvenance struct {
 	RerankDegraded int
 }
 
-// Carried 这一行是不是从快照**搬运**来的（而不是新测量）。
+// carried 这一行（作为 SaveBenchResults 的**入参**）是不是从快照搬运来的。
 //
-// 当前判定就是「带 created_at」：`bench baseline --promote` 搬快照行时保留原时间戳（见 SaveBenchResults），
+// 判定是「带 created_at」：`bench baseline --promote` 搬快照行时保留原时间戳，
 // 现场跑出来的测量行不带。它同时是「不能拿当前配置去补口径」的信号：搬运行的口径只能照抄快照。
-func (r BenchResult) Carried() bool { return r.CreatedAt > 0 }
+//
+// 只对入参行有意义：SaveBenchResults 会给新测量行写 created_at=now，
+// 所以从库里读回来的行（LatestBenchResults）它恒为 true（2026-12-29 审查）。
+func (r BenchResult) carried() bool { return r.CreatedAt > 0 }
 
 // Generation 一条成绩行的代次键（db_snapshot + embed_model）：两者任一不同就是不同代次
 // （换了库/换了 embedding 模型，分数不在同一口径），不能跨代比，只能提示。
@@ -159,13 +162,13 @@ func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, se
 		// 带 created_at 的行（`bench baseline --promote` 从快照搬过来的）保留原时间戳：
 		// 一律写成 now 会让上周的成绩看起来刚跑过，evalDue/doctor 的过期判定因此永远不触发。
 		createdAt := now
-		if r.Carried() {
+		if r.carried() {
 			createdAt = r.CreatedAt
 		}
 		// embed_model 按行优先（promote 搬运保留快照里的口径）：空值只在「新测量 + 该档会调模型」时
 		// 回落当前配置；搬运行的空值保持空（不可归因），base 档行也写空串。
 		embedModel := r.EmbedModel
-		if embedModel == "" && !r.Carried() && usesEmbed {
+		if embedModel == "" && !r.carried() && usesEmbed {
 			embedModel = resolvedEmbed
 		}
 		if _, err := tx.Exec(`INSERT INTO bench_results

@@ -116,7 +116,20 @@ func archiveCmd() *cobra.Command {
 			out := cmd.OutOrStdout()
 
 			if restore != "" {
-				return restoreArchive(db, out, restore, allowLegacy)
+				textOut := out
+				if jsonOut {
+					textOut = io.Discard // JSON 模式只出结构化结果，人读文案不接在 JSON 前面
+				}
+				res, err := restoreArchive(db, textOut, restore, allowLegacy)
+				if err != nil {
+					return err
+				}
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(res)
+				}
+				return nil
 			}
 
 			if !cmd.Flags().Changed("days") {
@@ -462,14 +475,27 @@ func splitArchiveLines(b []byte) [][]byte {
 }
 
 // restoreArchive 恢复归档文件里的笔记与声明边。
-func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) error {
+// archiveRestoreResult `archive --restore` 的结构化结果（`--json` 用；人读路径由文案输出）。
+type archiveRestoreResult struct {
+	Restored      int    `json:"restored"`
+	RelsRestored  int    `json:"rels_restored"`
+	NoteFailed    int    `json:"note_failed"`
+	RefFailed     int    `json:"ref_failed"`
+	EdgeFailed    int    `json:"edge_failed"`
+	Legacy        bool   `json:"legacy,omitempty"`
+	ChecksumAdded bool   `json:"checksum_added,omitempty"`
+	Path          string `json:"path"`
+}
+
+func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) (archiveRestoreResult, error) {
 	// 先整文件校验（单次读入，校验与解析同一份字节，不留 TOCTOU 窗口）：
 	// 归档文件损坏/被改动时拒绝恢复，避免任意笔记文本经 restore 进检索并间接进后续 prompt。
 	lines, raw, legacy, err := readArchiveFile(path, allowLegacy, out)
 	if err != nil {
-		return err
+		return archiveRestoreResult{}, err
 	}
 	var restored, noteFailed, refFailed, edgeFailed, relsRestored int
+	checksumAdded := false
 	idMap := map[int64]int64{}     // 归档里的原 id → 恢复后的 id（id 冲突时会换新号）
 	inFile := map[int64]bool{}     // 本文件里出现过的原 id（含恢复失败/冲突换号的）
 	refIdent := map[int64]string{} // 归档时记下的引用目标正文 sha256（旧 id → hash）
@@ -564,7 +590,7 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 			continue
 		}
 		if _, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2`, target, fx.noteID); err != nil {
-			return err
+			return archiveRestoreResult{}, err
 		}
 	}
 	for _, r := range pendingRefs {
@@ -580,7 +606,7 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 		}
 		res, err := db.W().Exec(`UPDATE notes SET superseded_by = ?1 WHERE id = ?2 AND superseded_by IS NULL`, target, r.NoteID)
 		if err != nil {
-			return err
+			return archiveRestoreResult{}, err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			refFailed++
@@ -606,7 +632,7 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 		}
 		n, skipped, err := restoreArchiveRels(db, ar, resolveRef, seen, attempted)
 		if err != nil {
-			return err
+			return archiveRestoreResult{}, err
 		}
 		relsRestored += n
 		edgeFailed += skipped
@@ -628,16 +654,29 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 		}
 	}
 	if legacy {
-		// 旧格式刚被显式放行：恢复后补写校验行，让后续再恢复回到可校验路径
+		// 旧格式刚被显式放行：先把待盖章的内容行数与摘要打出来供人工核对，再补写校验行
+		// （不静默盖章，2026-12-29 审查）；后续恢复回到可校验路径。
+		body := append([]byte{}, raw...)
+		if len(body) > 0 && body[len(body)-1] != '\n' {
+			body = append(body, '\n')
+		}
+		sum := sha256.Sum256(body)
+		fmt.Fprintf(out, "⚠ 待补写校验行的旧归档：内容 %d 行 · 正文 sha256=%s（请人工核对来源）\n",
+			len(lines), hex.EncodeToString(sum[:]))
 		if err := appendArchiveChecksum(path, raw); err != nil {
 			fmt.Fprintf(out, "⚠ 未能为旧归档文件补写 sha256 校验行（后续恢复仍需 --allow-legacy）：%v\n", err)
 		} else {
+			checksumAdded = true
 			fmt.Fprintf(out, "已为旧归档文件补写 sha256 校验行，后续恢复将做完整性校验：%s\n", path)
 		}
 	}
 	fmt.Fprintf(out, "已恢复 %d 条笔记（声明边 %d 条）· 失败：笔记 %d 条 / 引用接回 %d 处 / 声明边 %d 条 ← %s\n",
 		restored, relsRestored, noteFailed, refFailed, edgeFailed, path)
-	return nil
+	return archiveRestoreResult{
+		Restored: restored, RelsRestored: relsRestored, NoteFailed: noteFailed,
+		RefFailed: refFailed, EdgeFailed: edgeFailed, Legacy: legacy,
+		ChecksumAdded: checksumAdded, Path: path,
+	}, nil
 }
 
 // restoreArchiveRels 把一条笔记的归档声明边按原值写回，返回（写回的边数, 跳过数）。

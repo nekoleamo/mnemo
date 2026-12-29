@@ -497,6 +497,30 @@ func TestDoctorBenchGenerationHint(t *testing.T) {
 	}
 }
 
+// TestDoctorBenchSameSnapshotBaseProNotCrossGen 同一快照的 base（空 embed_model，不调模型）
+// 与 pro（model-a）经 benchGenIndex 归一后是同一代次：doctor 不该报跨代次（2026-12-29 审计）。
+func TestDoctorBenchSameSnapshotBaseProNotCrossGen(t *testing.T) {
+	dbPath, db, _ := vectorDoctorFixture(t)
+	prov := store.BenchProvenance{Version: "v-test", Commit: "c1", Snapshot: "/tmp/bench-same.db"}
+	if err := db.SaveBenchResults("/tmp/bench-same.jsonl", "base", "", []store.BenchResult{
+		{Kind: "合计", N: 10, Hit1: 6, Hit3: 7, Hit8: 8},
+	}, 1, prov); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("/tmp/bench-same.jsonl", "pro", "", []store.BenchResult{
+		{Kind: "合计", N: 10, Hit1: 6, Hit3: 7, Hit8: 8, EmbedModel: "model-a"},
+	}, 1, prov); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	if strings.Contains(out, "个代次") {
+		t.Fatalf("同快照的 base+pro 是同一代次，不该报跨代次提示：\n%s", out)
+	}
+}
+
 // TestIndexRefreshDerived `MNEMO_REFRESH_DERIVED=1` 时索引后自动刷新派生层；
 // embedding 服务不在时要安静跳过（派生层是增强，不是依赖）。
 func TestIndexRefreshDerived(t *testing.T) {

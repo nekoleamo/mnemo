@@ -470,6 +470,10 @@ func TestArchiveRestoreChecksumIntegrity(t *testing.T) {
 	if !strings.Contains(out, "已为旧归档文件补写 sha256 校验行") {
 		t.Fatalf("恢复后应给旧归档补写校验行：\n%s", out)
 	}
+	// 盖章前要把待盖章的行数与摘要打出来供人工核对（不静默盖章，2026-12-29 审查）
+	if !strings.Contains(out, "待补写校验行的旧归档") || !strings.Contains(out, "sha256=") {
+		t.Fatalf("补写校验行前应输出待盖章内容行数与摘要：\n%s", out)
+	}
 	nb, err := os.ReadFile(lf)
 	if err != nil {
 		t.Fatal(err)
@@ -663,5 +667,51 @@ func TestArchiveRestoreRestoredNotesDupEdgeFailCount(t *testing.T) {
 	}
 	if !strings.Contains(out, "已恢复 2 条笔记（声明边 0 条）") || !strings.Contains(out, "/ 声明边 1 条 ←") {
 		t.Fatalf("两条笔记都恢复时，重复写的同一条失败边只应计一次：\n%s", out)
+	}
+}
+
+// TestArchiveRestoreJSON --restore 也要认 --json（以前 restore 分支早于 jsonOut 判断，
+// 输出人类文本，按 --json 解析的调用方会失败；2026-12-29 审查）。
+func TestArchiveRestoreJSON(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.AddNote(store.Note{Kind: "decision", State: "rejected", Text: "很久以前的被拒结论"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`UPDATE notes SET updated_at = ?1 WHERE id = ?2`, store.NowMS()-400*86400000, id); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_ARCHIVE_DAYS", "30")
+	t.Setenv("MNEMO_ARCHIVE_KEEP", "0")
+	out, err := runCLI(t, "archive", "--db", dbPath, "--apply", "--json")
+	if err != nil {
+		t.Fatalf("archive --apply --json: %v\n%s", err, out)
+	}
+	var applied struct {
+		ArchivePath string `json:"archive_path"`
+		Archived    int    `json:"archived"`
+	}
+	if err := json.Unmarshal([]byte(out[strings.Index(out, "{"):strings.LastIndex(out, "}")+1]), &applied); err != nil {
+		t.Fatalf("解析 archive --json: %v\n%s", err, out)
+	}
+	if applied.Archived == 0 || applied.ArchivePath == "" {
+		t.Fatalf("--apply --json 应给出归档路径与条数：%s", out)
+	}
+	// 恢复也要出纯 JSON（不能在人读文案后面/前面夹 JSON）
+	rout, err := runCLI(t, "archive", "--db", dbPath, "--restore", applied.ArchivePath, "--json")
+	if err != nil {
+		t.Fatalf("archive --restore --json: %v\n%s", err, rout)
+	}
+	var res archiveRestoreResult
+	if err := json.Unmarshal([]byte(rout), &res); err != nil {
+		t.Fatalf("--restore --json 输出不是纯 JSON：%v\n%s", err, rout)
+	}
+	if res.Restored != 1 || res.Path != applied.ArchivePath {
+		t.Fatalf("恢复结果不对：%+v", res)
 	}
 }

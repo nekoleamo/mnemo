@@ -72,7 +72,7 @@ func isShortENQuery(norm string) bool {
 // sessionCoverage 一批会话各自的「实词覆盖比例」（会话里出现过的查询实词 / 实词总数）。
 // 一次查询取回整段文本，成本与命中条数成正比（只在头部 20 条上跑）。
 func (r *Recaller) sessionCoverage(ctx context.Context, terms []string, sids []string, qs *queryState) (map[string]float64, error) {
-	seen, err := r.sessionTermHits(ctx, terms, sids, qs)
+	seen, err := r.sessionTermHits(ctx, terms, sids, qs, nil)
 	if err != nil || len(seen) == 0 {
 		return map[string]float64{}, err
 	}
@@ -116,7 +116,11 @@ func idfCoverage(seen map[string]bool, terms []string, df map[string]int, n int)
 }
 
 // sessionTermHits 逐词命中矩阵：session → 命中的词集合。sessionCoverage 与 idfCoverage 共用。
-func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []string, qs *queryState) (map[string]map[string]bool, error) {
+//
+// weights 非空时额外算事件级的**加权**最大覆盖（词频闸门用）：按同一套词权重取
+// 「单条事件内命中的权重和 / 总权重」的最大值 —— 不用会话级 union，否则巨型会话把词
+// 分散在不同事件里也能拿到 1.0（2026-12-29 审查）。
+func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []string, qs *queryState, weights map[string]float64) (map[string]map[string]bool, error) {
 	if len(terms) == 0 || len(sids) == 0 {
 		return nil, nil
 	}
@@ -139,6 +143,10 @@ func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []s
 		qs = newQueryState()
 	}
 	evN := map[string]int{}
+	wTotal := 0.0
+	if weights != nil {
+		wTotal = weightsTotal(weights)
+	}
 	for rows.Next() {
 		var sid, text string
 		if err := rows.Scan(&sid, &text); err != nil {
@@ -155,14 +163,23 @@ func (r *Recaller) sessionTermHits(ctx context.Context, terms []string, sids []s
 		// 都是 840~1777 条事件 / 0.5~1.1 MB 的巨型会话（真值只有 59~139 条），
 		// 它们"含所有词"是必然的，跟相关度没关系。
 		inEv := 0
+		wEv := 0.0
 		for _, t := range terms {
 			if strings.Contains(text, t) {
 				inEv++
+				if weights != nil {
+					wEv += weights[t]
+				}
 			}
 		}
 		// 上面每轮查询已经初始化过 map，这里不必再判空
 		if f := float64(inEv) / float64(len(terms)); f > qs.evCovMax[sid] {
 			qs.evCovMax[sid] = f
+		}
+		if weights != nil && wTotal > 0 {
+			if f := wEv / wTotal; f > qs.evCovWMax[sid] {
+				qs.evCovWMax[sid] = f
+			}
 		}
 		// text_norm 已经是 store.Normalize（unicode 小写）的产物，再 ToLower 一次纯是浪费：
 		// 实测头部 40 条时这一行占整个覆盖查询 11 ms 里的 9 ms（2.7 MB 文本各复制一份）。
@@ -232,7 +249,7 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 		}
 		sids = append(sids, h.SessionID)
 	}
-	seen, err := r.sessionTermHits(ctx, terms, sids, qs)
+	seen, err := r.sessionTermHits(ctx, terms, sids, qs, termW)
 	if err != nil {
 		return nil, err
 	}
@@ -247,6 +264,17 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 			continue
 		}
 		cov[sid] = float64(len(seen[sid])) / float64(len(terms))
+	}
+	// 词频闸门（泛词权重 = MNEMO_MULTIHOP_TERM_W）：事件级口径取单事件最大**加权**覆盖
+	// （不再用会话级 union 整块覆盖，也不丢掉后面的 SIZE_P 归一，2026-12-29 审查）。
+	if termW != nil {
+		for _, sid := range sids {
+			if evLevel {
+				cov[sid] = qs.covWMax(sid)
+			} else {
+				cov[sid] = weightedCoverage(seen[sid], termW)
+			}
+		}
 	}
 	// 会话长度归一（`MNEMO_COV_RERANK_SIZE_P`，默认 0 = 关）。
 	//
@@ -283,12 +311,7 @@ func (r *Recaller) coverageRerank(ctx context.Context, query, norm string, hits 
 			cov[sid] = idfCoverage(seen[sid], terms, df, len(sids))
 		}
 	}
-	// 词频闸门：用加权覆盖率覆盖上面算好的 cov（泛词权重 = MNEMO_MULTIHOP_TERM_W）。
-	if termW != nil {
-		for _, sid := range sids {
-			cov[sid] = weightedCoverage(seen[sid], termW)
-		}
-	}
+	// 词频闸门已在上面（cov 计算后、SIZE_P/IDF 之前）应用，这里不再覆盖。
 	// 第一名覆盖闸（`MNEMO_COV_RERANK_TOP1_MAX_COV`，默认 0 = 不设闸）：**只有当第一名自己
 	// 覆盖不够**时才重排。
 	//

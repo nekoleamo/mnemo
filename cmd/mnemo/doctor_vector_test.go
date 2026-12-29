@@ -165,13 +165,15 @@ func TestTopSessionsSkipsMismatchedBody(t *testing.T) {
 }
 
 // TestDoctorVectorLayerMixedModels 表内混两个模型（maintain 增量重建的过渡态）：
-// 向量路整条关闭，doctor 必须非零退出并给出重建命令。
+// 向量路整条关闭，doctor 必须非零退出并给出重建命令；混模型同时混维度时
+// 只报「混着 N 个模型」，不叠报「同模型下混着 N 种维度」（2026-12-29 审查）。
 func TestDoctorVectorLayerMixedModels(t *testing.T) {
 	dbPath, db, sid := vectorDoctorFixture(t)
 	addVectorSession(t, db, "s2", 200)
 	setProVectorTier(t, db, "model-a")
 	mustSaveVectors(t, db, "model-a", []store.VectorRow{{SessionID: sid, Seg: "title", Vec: []float32{1, 0}}})
-	mustSaveVectorsPartial(t, db, "model-b", []store.VectorRow{{SessionID: "s2", Seg: "title", Vec: []float32{0, 1}}})
+	// 第二行换成不同维度（8 维），同时触发「混模型 + 混维度」
+	mustSaveVectorsPartial(t, db, "model-b", []store.VectorRow{{SessionID: "s2", Seg: "title", Vec: []float32{1, 0, 0, 0, 0, 0, 0, 0}}})
 	db.Close()
 
 	out, err := runCLI(t, "doctor", "--db", dbPath)
@@ -182,6 +184,12 @@ func TestDoctorVectorLayerMixedModels(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("混模型告警缺 %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "同模型下混着") {
+		t.Fatalf("混模型时不该叠报「同模型下混着 N 种维度」：\n%s", out)
+	}
+	if strings.Contains(out, "预算内全量覆盖") {
+		t.Fatalf("发过 ⚠ 告警后不该再打「✓ … 预算内全量覆盖」：\n%s", out)
 	}
 }
 
@@ -272,10 +280,14 @@ func TestDoctorVectorLayerLegacyF32(t *testing.T) {
 	if err == nil {
 		t.Fatalf("旧 f32 段应让 doctor 非零退出:\n%s", out)
 	}
-	for _, want := range []string{"旧 f32 1 段", "vector build --rebuild"} {
+	for _, want := range []string{"段旧 f32", "vector build --rebuild"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("旧 f32 告警缺 %q:\n%s", want, out)
 		}
+	}
+	// 报了 ⚠ 就不能再打「✓ … 全量覆盖」（2026-12-29 审查）
+	if strings.Contains(out, "预算内全量覆盖") {
+		t.Fatalf("旧 f32 告警后不该再打全量覆盖 ✓：\n%s", out)
 	}
 }
 

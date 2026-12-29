@@ -13,15 +13,45 @@ import "strings"
 func temporalRerankOn() bool { return envInt("MNEMO_TEMPORAL_RERANK", 0) == 1 }
 
 // temporalDirection 查询里的时间方向：-1 = 旧在前，+1 = 新在前，0 = 没提。
+//
+// 中文方向词按子串（无词边界）；英文方向词按**词元等值**比较 —— 裸子串会让
+// elastic/plastic/blast 命中 "last"，开启时间重排时静默改掉相关度排序（2026-12-29 审计）。
 func temporalDirection(query string) int {
 	q := strings.ToLower(query)
-	for _, w := range []string{"earliest", "first", "oldest", "最初", "最早", "以前", "之前", "一开始"} {
+	for _, w := range []string{"最初", "最早", "以前", "之前", "一开始"} {
 		if strings.Contains(q, w) {
 			return -1
 		}
 	}
-	for _, w := range []string{"latest", "last", "most recent", "recent", "newest", "最近", "最新", "之后", "后来"} {
+	for _, w := range []string{"最近", "最新", "之后", "后来"} {
 		if strings.Contains(q, w) {
+			return 1
+		}
+	}
+	words := strings.FieldsFunc(q, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_')
+	})
+	has := func(w string) bool {
+		for _, x := range words {
+			if x == w {
+				return true
+			}
+		}
+		return false
+	}
+	for _, w := range []string{"earliest", "first", "oldest"} {
+		if has(w) {
+			return -1
+		}
+	}
+	for _, w := range []string{"latest", "last", "recent", "newest"} {
+		if has(w) {
+			return 1
+		}
+	}
+	// 多词短语 "most recent"（相邻词对）
+	for i := 0; i+1 < len(words); i++ {
+		if words[i] == "most" && words[i+1] == "recent" {
 			return 1
 		}
 	}

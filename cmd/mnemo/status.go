@@ -731,36 +731,46 @@ func vectorLayerCheck(warn, ok func(string, ...any), db *store.DB) {
 		// 这里再报「向量路被闸掉/要重建」会与它自相矛盾，还把 base 档体检无端计成问题。
 		return
 	}
+	// 本函数内的 warn/ok 互斥：发过任何一条 ⚠ 后就不能再打「✓ … 全量覆盖」
+	// （否则同一段输出里上面写「向量路已整条关闭」、下面写「✓ 全量覆盖」，2026-12-29 审查）。
+	warned := false
+	w := func(f string, a ...any) {
+		warned = true
+		warn(f, a...)
+	}
 	if len(models) > 1 {
 		parts := make([]string, 0, len(models))
 		for _, m := range models {
 			parts = append(parts, fmt.Sprintf("%s×%d", m.Model, m.Rows))
 		}
-		warn("session_vectors 混着 %d 个模型（%s）：不同向量空间不能混算，召回向量路已整条关闭 → mnemo vector build --rebuild",
+		w("session_vectors 混着 %d 个模型（%s）：不同向量空间不能混算，召回向量路已整条关闭 → mnemo vector build --rebuild",
 			len(models), strings.Join(parts, " · "))
 	} else {
 		if cfg := retrieve.ResolveEmbed(db); cfg.Model != "" && cfg.Model != models[0].Model {
-			warn("embed_model 配置是 %s，但 session_vectors 是 %s 建的（%d 段）：召回向量路会被静默闸掉（退回词法路）→ mnemo model set embed_model %s，或按新模型重建 mnemo vector build --rebuild",
+			w("embed_model 配置是 %s，但 session_vectors 是 %s 建的（%d 段）：召回向量路会被静默闸掉（退回词法路）→ mnemo model set embed_model %s，或按新模型重建 mnemo vector build --rebuild",
 				cfg.Model, models[0].Model, models[0].Rows, models[0].Model)
 		}
 		// 同模型下混维度：sessionVecHeader 遇 dims>1 直接报错 → 向量路整条关闭（与混模型同性质）。
 		// 放在「单模型」分支里：混模型时 VectorDims 同样 >1，两条叠报既重复又把「同模型下」说成假话。
 		if dims, derr := db.VectorDims(); derr == nil && dims > 1 {
-			warn("session_vectors 同模型下混着 %d 种维度（%s）：不同向量空间不能混算（换模型/增量重建的过渡态），召回向量路已整条关闭 → mnemo vector build --rebuild", dims, models[0].Model)
+			w("session_vectors 同模型下混着 %d 种维度（%s）：不同向量空间不能混算（换模型/增量重建的过渡态），召回向量路已整条关闭 → mnemo vector build --rebuild", dims, models[0].Model)
 		}
 	}
 	n8, nf32, other, ferr := db.VectorForms()
 	if ferr == nil && nf32+other > 0 {
-		warn("会话向量还有 %d 段旧 f32 + %d 段字节长度异常未迁成 int8（落盘占 4 倍字节，预算更早截断）→ mnemo vector build --rebuild", nf32, other)
+		w("会话向量还有 %d 段旧 f32 + %d 段字节长度异常未迁成 int8（落盘占 4 倍字节，预算更早截断）→ mnemo vector build --rebuild", nf32, other)
 	}
 	plan, perr := db.VectorBudgetPlan(retrieve.VectorMaxBytes)
 	if perr != nil {
 		return
 	}
 	if plan.DroppedSessions > 0 {
-		warn("会话向量超出 %d MB 预算：向量路只覆盖 %d/%d 段（%d/%d 个会话），丢的是 %d 个最旧会话的 %d 段（整会话截断）→ 见 docs/实测与基线.md「换 embedding 模型 runbook」（降维 / 提预算 / 缩语料）",
+		w("会话向量超出 %d MB 预算：向量路只覆盖 %d/%d 段（%d/%d 个会话），丢的是 %d 个最旧会话的 %d 段（整会话截断）→ 见 docs/实测与基线.md「换 embedding 模型 runbook」（降维 / 提预算 / 缩语料）",
 			retrieve.VectorMaxBytes>>20, plan.KeptRows, plan.TotalRows, plan.KeptSessions, plan.TotalSessions, plan.DroppedSessions, plan.DroppedRows)
 		return
+	}
+	if warned {
+		return // 已经报了 ⚠：不能再打「✓ … 全量覆盖」自相矛盾
 	}
 	ok("会话向量编码 int8 %d 段 · 旧 f32 %d 段 · %d MB 预算内全量覆盖 %d/%d 段",
 		n8, nf32, retrieve.VectorMaxBytes>>20, plan.KeptRows, plan.TotalRows)

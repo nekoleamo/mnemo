@@ -140,8 +140,9 @@ def load_beam(path):
                 turns.append((t.get("role") or "user", str(text)))
             sessions.append((sid, ts, turns))
         for k, qa in enumerate(sample.get("qa") or sample.get("questions") or []):
-            gold = list(qa.get("evidence") or qa.get("evidence_session_ids")
-                        or qa.get("gold_sessions") or [])
+            raw_gold = qa.get("evidence") or qa.get("evidence_session_ids") or qa.get("gold_sessions") or []
+            # 单个字符串不能 list() 拆成字符（"s1" → ['s','1']，gold 永远对不上）
+            gold = [raw_gold] if isinstance(raw_gold, str) else list(raw_gold)
             gold = [str(g) for g in gold]
             out.append({
                 "id": f"{gid}_{k}", "group": gid,

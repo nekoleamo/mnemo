@@ -38,6 +38,11 @@ func TestTemporalRerank(t *testing.T) {
 		"latest version of the config?": 1,
 		"最近一次发版是什么":                     1,
 		"讲讲这个模块":                        0,
+		// 英文方向词按词元匹配：含 last 子串的普通词不能误命中（2026-12-29 审计）
+		"why is the elastic search config slow?": 0,
+		"plastic bag and blast radius":           0,
+		"show me the most recent release":        1,
+		"what did we do last?":                   1,
 	} {
 		if got := temporalDirection(q); got != want {
 			t.Errorf("%q: dir=%d want %d", q, got, want)

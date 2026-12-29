@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nekoleamo/mnemo/internal/store"
@@ -193,26 +194,50 @@ func TestNoteBatchQuoteAndRecheckDryRun(t *testing.T) {
 // WAL + busy_timeout 下批量 accept 不应报错或丢条目。
 func TestNoteBatchWithConcurrentWriter(t *testing.T) {
 	dbPath, _ := fixtureDB(t)
-	seedBatchNotes(t, dbPath)
+	good, bad, nosrc := seedBatchNotes(t, dbPath)
 	db, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var addErrs []error
+	wg.Add(1)
 	go func() {
-		defer close(done)
-		// 模拟维护进程持续写库（新增笔记/更新）
+		defer wg.Done()
+		// 模拟维护进程持续写库（新增笔记/更新）；错误要收集，不能丢弃（2026-12-29 审查）
 		for i := 0; i < 20; i++ {
-			_, _ = db.AddNote(store.Note{Kind: "decision", State: "pending", Text: "并发维护写入的笔记"})
+			if _, err := db.AddNote(store.Note{Kind: "decision", State: "pending", Text: "并发维护写入的笔记"}); err != nil {
+				mu.Lock()
+				addErrs = append(addErrs, err)
+				mu.Unlock()
+			}
 		}
 	}()
 	out, err := runCLI(t, "note", "reject", "--batch", "--apply", "--db", dbPath)
-	<-done
-	db.Close()
+	wg.Wait()
 	if err != nil {
+		db.Close()
 		t.Fatalf("并发写入下批量应成功：%v\n%s", err, out)
 	}
-	if !strings.Contains(out, "已拒绝") {
-		t.Fatalf("应报出处理条数：\n%s", out)
+	if len(addErrs) > 0 {
+		db.Close()
+		t.Fatalf("并发维护写入不应报错（%d/20 失败）：%v", len(addErrs), addErrs[0])
 	}
+	// 断言真的把三条 seeded pending 拒了（不能只查子串「已拒绝」——“已拒绝 0 条”也包含它）
+	if !strings.Contains(out, "已拒绝") || strings.Contains(out, "已拒绝 0 条") {
+		t.Fatalf("应报出拒绝条数且非 0：\n%s", out)
+	}
+	for _, id := range []int64{good, bad, nosrc} {
+		n, nerr := db.NoteByID(id)
+		if nerr != nil || n == nil {
+			db.Close()
+			t.Fatalf("查询 #%d 失败：%v", id, nerr)
+		}
+		if n.State != "rejected" {
+			db.Close()
+			t.Fatalf("并发写下列表中的 #%d 也应被拒绝（不丢条目），得到 %s", id, n.State)
+		}
+	}
+	db.Close()
 }

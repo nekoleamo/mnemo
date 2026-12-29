@@ -214,3 +214,60 @@ func TestBenchRerankDegradedRawKept(t *testing.T) {
 		t.Fatalf("原始值要完整保留（on-local/9），拿到 %q/%d", r.RerankRaw, r.RerankDegradedRaw)
 	}
 }
+
+// TestSaveBenchResultsEmbedModelGating 守 embed_model 的两条不变量：
+//  1. base 档不调模型 → 就算库里配了 embed_model 也必须写空串（不能伪造归因）；
+//  2. 搬运行（CreatedAt>0）的空 embed_model 必须保持空（不可归因），不得回落当前配置；
+//  3. 对照组：pro 档新测量行回落当前配置，行自带非空值原样保留。
+//
+// 改坏这两条会静默伪造归因（2026-12-29 审查）。
+func TestSaveBenchResultsEmbedModelGating(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.MetaSet("embed_model", "m1"); err != nil {
+		t.Fatal(err)
+	}
+	row := []BenchResult{{Kind: "合计", N: 1, Hit1: 1}}
+	prov := BenchProvenance{Version: "v9"}
+
+	if err := db.SaveBenchResults("/x/base.jsonl", "base", "", row, 1, prov); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("/x/pro-new.jsonl", "pro", "", row, 1, prov); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("/x/pro-carried.jsonl", "pro", "", []BenchResult{
+		{Kind: "合计", N: 1, Hit1: 1, CreatedAt: 1700000000000},
+	}, 1, prov); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SaveBenchResults("/x/pro-given.jsonl", "pro", "", []BenchResult{
+		{Kind: "合计", N: 1, Hit1: 1, EmbedModel: "snap-model"},
+	}, 1, prov); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := db.LatestBenchResults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bySet := map[string]BenchResult{}
+	for _, r := range rows {
+		bySet[r.Set] = r
+	}
+	if got := bySet["/x/base.jsonl"].EmbedModel; got != "" {
+		t.Fatalf("base 档不调模型，embed_model 必须写空串，拿到 %q", got)
+	}
+	if got := bySet["/x/pro-carried.jsonl"].EmbedModel; got != "" {
+		t.Fatalf("搬运行的空 embed_model 必须保持空（不可归因），拿到 %q", got)
+	}
+	if got := bySet["/x/pro-new.jsonl"].EmbedModel; got != "m1" {
+		t.Fatalf("pro 档新测量应回落当前配置 m1，拿到 %q", got)
+	}
+	if got := bySet["/x/pro-given.jsonl"].EmbedModel; got != "snap-model" {
+		t.Fatalf("行自带 embed_model 应原样保留，拿到 %q", got)
+	}
+}

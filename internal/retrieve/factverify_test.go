@@ -9,9 +9,11 @@ import (
 // 失效/被取代的行不算（否则「曾经有过结论」会被当成「现在有结论」）。
 func TestFactVerifyModes(t *testing.T) {
 	db := newDB(t)
+	// invalid 事实挂在命中的 s0 上（不是命中集外的 s3）：否则 got["s3"] 永不存在，
+	// 「invalid 不得打标」这条核心语义就是空跑（2026-12-29 审查）。
 	if _, err := db.W().Exec(`INSERT INTO facts(project, subject, subject_raw, claim, state, session_id, event_ids, built_at, model)
 		VALUES ('/tmp/p','沙箱','沙箱','沙箱执行用 tools/sandbox.sh','active','s1','',1,'m'),
-		       ('/tmp/p','构建','构建','旧结论','invalid','s3','',1,'m')`); err != nil {
+		       ('/tmp/p','构建','构建','旧结论','invalid','s0','',1,'m')`); err != nil {
 		t.Fatal(err)
 	}
 	r := New(db)
@@ -48,11 +50,14 @@ func TestFactVerifyModes(t *testing.T) {
 	if !got["s1"] {
 		t.Fatalf("s1 有 active 事实，应打标：%v", got)
 	}
-	if got["s0"] {
-		t.Fatalf("s0 没有事实，不该打标：%v", got)
+	if _, ok := got["s0"]; !ok {
+		t.Fatalf("s0 应在命中集里（否则下面 invalid 不打标的断言是空跑）：%v", got)
 	}
-	if v, ok := got["s3"]; ok && v {
-		t.Fatalf("s3 只有 invalid 事实，不该打标：%v", got)
+	if got["s0"] {
+		t.Fatalf("s0 只有 invalid 事实，不该打标：%v", got)
+	}
+	if len(got) != 2 {
+		t.Fatalf("命中集应恰好是 s0/s1 两个会话：%v", got)
 	}
 
 	// filter：丢掉没有 active 事实支撑的会话命中，s1 留下。
@@ -76,6 +81,22 @@ func TestFactVerifyModes(t *testing.T) {
 		t.Fatalf("filter 丢掉的条数要记进 Stats.Cands：%v", st.Cands)
 	}
 
+	// 伪会话（note:）与尾挂文档不参与事实核验过滤：filter 下必须原样保留
+	// （这条分支以前零覆盖，2026-12-29 审查）。
+	kept := r.fillFactVerify([]Hit{
+		{SessionID: "s1"},
+		{SessionID: "note:42"},
+		{SessionID: "doc:readme", Tail: true},
+		{SessionID: "s0"},
+	}, 0)
+	var ids []string
+	for _, h := range kept {
+		ids = append(ids, h.SessionID)
+	}
+	if len(kept) != 3 || kept[0].SessionID != "s1" || kept[1].SessionID != "note:42" || kept[2].SessionID != "doc:readme" {
+		t.Fatalf("filter 只应丢掉无事实支撑的真实会话 s0，伪会话/尾挂文档要留：%v", ids)
+	}
+
 	// 未知值按 off 处理（保守值优先，别让拼错的值默默变成 filter）。
 	t.Setenv("MNEMO_FACT_VERIFY_MODE", "filtre")
 	hits, _, err = r.Recall(ctx, "沙箱", Options{Limit: 5, Snippet: 40})
@@ -85,6 +106,41 @@ func TestFactVerifyModes(t *testing.T) {
 	for _, h := range hits {
 		if h.HasActiveFact {
 			t.Fatalf("非法模式值应按 off 处理：%+v", h)
+		}
+	}
+}
+
+// TestFactVerifyHonorsAsOf as-of 召回下事实核验走双时间轴（FactsOfSessionsAt）：
+// as-of 之后才成立的事实不算支撑，as-of 当时为真、后来 invalid 的仍算（2026-12-29 审计）。
+func TestFactVerifyHonorsAsOf(t *testing.T) {
+	db := newDB(t)
+	if _, err := db.W().Exec(`INSERT INTO facts(project, subject, subject_raw, claim, state, session_id, event_ids, built_at, model, valid_at, invalid_at)
+		VALUES ('/tmp/p','a','a','c1','active','s1','',1,'m',2000,0),
+		       ('/tmp/p','b','b','c2','invalid','s0','',1,'m',1000,3000)`); err != nil {
+		t.Fatal(err)
+	}
+	r := New(db)
+	t.Setenv("MNEMO_FACT_VERIFY_MODE", "annotate")
+	// as-of=1500：s1 的事实还没成立（valid_at=2000）；s0 的事实当时为真（1000~3000）
+	hits := r.fillFactVerify([]Hit{{SessionID: "s1"}, {SessionID: "s0"}}, 1500)
+	got := map[string]bool{}
+	for _, h := range hits {
+		got[h.SessionID] = h.HasActiveFact
+	}
+	if got["s1"] {
+		t.Fatalf("as-of 1500 时 s1 的事实（valid_at=2000）还没成立，不该打标：%v", got)
+	}
+	if !got["s0"] {
+		t.Fatalf("as-of 1500 时 s0 的事实仍为真（invalid_at=3000），应打标：%v", got)
+	}
+	// as-of=0（当下）：回到 state=active 口径 —— s1 true、s0 false
+	hits = r.fillFactVerify([]Hit{{SessionID: "s1"}, {SessionID: "s0"}}, 0)
+	for _, h := range hits {
+		if h.SessionID == "s1" && !h.HasActiveFact {
+			t.Fatalf("当下 s1 是 active，应打标：%+v", h)
+		}
+		if h.SessionID == "s0" && h.HasActiveFact {
+			t.Fatalf("当下 s0 是 invalid，不该打标：%+v", h)
 		}
 	}
 }

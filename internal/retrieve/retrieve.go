@@ -787,7 +787,7 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 	// 事实级核验（P0）：默认 off = 不查库、不打标（行为与历史完全一致）。
 	if len(hits) > 0 {
 		before := len(hits)
-		hits = r.fillFactVerify(hits)
+		hits = r.fillFactVerify(hits, opt.AsOf)
 		if n := before - len(hits); n > 0 {
 			st.Cands["fact_verify_dropped"] = n
 		}

@@ -749,7 +749,7 @@ func factLsCmd() *cobra.Command {
 func parseWhen(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return 0, fmt.Errorf("--at 需要时间：2026-03-01 / 2026-03 / 7d")
+		return 0, fmt.Errorf("需要时间：2026-03-01 / 2026-03 / 7d（空值不能解析）")
 	}
 	for _, layout := range []string{"2006-01-02", "2006-01-02 15:04", time.RFC3339} {
 		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {

@@ -47,9 +47,13 @@ func (r *Recaller) FactLinesAt(ctx context.Context, query string, hits []Hit, as
 	if len(sids) == 0 {
 		return nil
 	}
-	facts, err := r.db.ActiveFactsOfSessions(sids)
+	// asOf > 0 只查 as-of 口径（以前先查一遍 Active 再覆盖，注入热路径白打一条 SQL，2026-12-29 审计）。
+	var facts map[string][]store.Fact
+	var err error
 	if asOf > 0 {
 		facts, err = r.db.FactsOfSessionsAt(sids, asOf)
+	} else {
+		facts, err = r.db.ActiveFactsOfSessions(sids)
 	}
 	if err != nil || len(facts) == 0 {
 		return nil // 这几条会话没有结论：不付 embedding 的钱

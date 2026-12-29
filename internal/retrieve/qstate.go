@@ -11,16 +11,18 @@ package retrieve
 // 所以它随查询走：`Recall` 里 new 一个，一层层往下传。旁路调用（离线归因 `Coverage`、
 // 覆盖度 lane、覆盖打分）不关心这些信号，传 nil 即可 —— nil 时按"空状态"读。
 type queryState struct {
-	evCovMax map[string]float64 // 会话 → 单条事件内的最大实词覆盖
-	evCount  map[string]int     // 会话 → 事件数（长度归一用）
-	vecSims  map[string]float64 // 会话 → 向量路给出的余弦
+	evCovMax  map[string]float64 // 会话 → 单条事件内的最大实词覆盖
+	evCovWMax map[string]float64 // 会话 → 单条事件内的最大**加权**实词覆盖（词频闸门）
+	evCount   map[string]int     // 会话 → 事件数（长度归一用）
+	vecSims   map[string]float64 // 会话 → 向量路给出的余弦
 }
 
 func newQueryState() *queryState {
 	return &queryState{
-		evCovMax: map[string]float64{},
-		evCount:  map[string]int{},
-		vecSims:  map[string]float64{},
+		evCovMax:  map[string]float64{},
+		evCovWMax: map[string]float64{},
+		evCount:   map[string]int{},
+		vecSims:   map[string]float64{},
 	}
 }
 
@@ -31,6 +33,14 @@ func (q *queryState) covMax(sid string) float64 {
 		return 0
 	}
 	return q.evCovMax[sid]
+}
+
+// covWMax 同 covMax，但是按词权（词频闸门）加权的事件级覆盖。
+func (q *queryState) covWMax(sid string) float64 {
+	if q == nil {
+		return 0
+	}
+	return q.evCovWMax[sid]
 }
 
 func (q *queryState) eventCount(sid string) int {

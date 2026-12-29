@@ -70,6 +70,11 @@ func (s *FactVectorSet) Top(q []float32, min float64, top int) []vecmath.Scored 
 			continue
 		}
 		seg := s.Data[i]
+		// 行长度边界：Int8Dot(q, seg) 要求 len(seg) <= len(q)，长度异常的行跳过该行
+		// （与 VectorSet.TopSessions 同一道守卫），不让越界 panic 把整条召回打挂。
+		if len(seg) != s.Dim {
+			continue
+		}
 		dot := vecmath.Int8Dot(q, seg)
 		cos := float64(dot) / (float64(qn) * float64(s.Norms[i]))
 		if cos < min {
