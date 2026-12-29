@@ -65,6 +65,17 @@ func injectCmd() *cobra.Command {
 			if h := strings.TrimSpace(injectHook); h != "" && !slices.Contains(store.HookNames, h) {
 				return fmt.Errorf("--hook 只能是 %s（拿到 %q）", strings.Join(store.HookNames, " / "), injectHook)
 			}
+			// 参数校验不看输入形态：--as-of 必须在这里解析（早于空输入/预过滤/任何早退），
+			// 否则 `inject --as-of 不是时间` 配空 stdin 或一条被预过滤拦下的输入都会静默成功
+			// （2026-12-29 审查 low）。与 `fact ls --at` 共用 parseWhen。
+			var asOfMS int64
+			if asOf != "" {
+				ms, perr := parseWhen(asOf)
+				if perr != nil {
+					return perr
+				}
+				asOfMS = ms
+			}
 			q := strings.Join(args, " ")
 			if strings.TrimSpace(q) == "" {
 				raw, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 64<<10))
@@ -88,17 +99,6 @@ func injectCmd() *cobra.Command {
 			// 报的是默认值而不是真正生效的预算（2026-12-29 审查）。
 			if !cmd.Flags().Changed("budget") {
 				budget = envIntDefault("MNEMO_INJECT_BUDGET_BYTES", budget)
-			}
-			// P5：--as-of 与 `fact ls --at` 用同一个 parseWhen（日期格式与边界口径一致）。
-			// 同样要在 skip 早退**之前**解析：参数校验不该看这条输入走没走到召回，
-			// 否则被预过滤拦下的输入配非法 --as-of 会静默成功（2026-12-29 审查 low）。
-			var asOfMS int64
-			if asOf != "" {
-				ms, perr := parseWhen(asOf)
-				if perr != nil {
-					return perr
-				}
-				asOfMS = ms
 			}
 			// 探针输入预过滤（阶段 1，2026-12-17）：harness 钩子每轮都递东西进来，其中一块
 			// 根本不是人在说话（'}'、粘贴的 git 命令、'Task: 审查范围是…'、file.go: sym:123）。

@@ -502,13 +502,30 @@ func TestInjectAsOfFiltersHits(t *testing.T) {
 	if out, err := runCLI(t, "inject", q, "--db", dbPath, "--as-of", "不是时间"); err == nil {
 		t.Fatalf("非法 --as-of 应报错：%s", out)
 	}
-	// 参数校验不依赖输入走没走到召回：被探针预过滤拦下的 skip 路径同样要报非法 --as-of
-	// （2026-12-29 审查 low：skip 早退在解析之前，非法时间静默成功）。
+	// 参数校验不依赖输入形态：空输入早退与预过滤 skip 早退之前就要报非法 --as-of
+	// （2026-12-29 审查 low：以前校验在早退之后，非法时间静默成功）。
+	if out, err := runCLIStdin(t, "", "inject", "", "--db", dbPath, "--as-of", "不是时间"); err == nil {
+		t.Fatalf("空输入 + 非法 --as-of 也应报错：%s", out)
+	}
 	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--as-of", "不是时间"); err == nil {
 		t.Fatalf("skip 路径上的非法 --as-of 也应报错：%s", out)
+	} else if !strings.Contains(err.Error(), "看不懂的时间") {
+		t.Fatalf("错误应来自 parseWhen（看不懂的时间），实际：%v", err)
 	}
-	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--as-of", "2026-09"); err != nil {
-		t.Fatalf("skip 路径上的合法 --as-of 应照常静默跳过：%v\n%s", err, out)
+	// 合法 --as-of 走 skip 分支：用 --json 确认确实被预过滤拦下（skipped 非空）
+	skipOut, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--json", "--as-of", "2026-09")
+	if err != nil {
+		t.Fatalf("skip 路径上的合法 --as-of 应照常跳过：%v\n%s", err, skipOut)
+	}
+	var skipGot struct {
+		Empty   bool   `json:"empty"`
+		Skipped string `json:"skipped"`
+	}
+	if err := json.Unmarshal([]byte(skipOut), &skipGot); err != nil {
+		t.Fatalf("解析 skip --json: %v\n%s", err, skipOut)
+	}
+	if !skipGot.Empty || skipGot.Skipped == "" {
+		t.Fatalf("该用例应走探针预过滤 skip 分支（empty=true + skipped 非空），得到：%s", skipOut)
 	}
 }
 
