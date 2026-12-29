@@ -404,6 +404,16 @@ func TestInjectFilterFileReplay(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "feedback.jsonl")); !os.IsNotExist(err) {
 		t.Fatal("--filter-file 不该记账")
 	}
+	// 参数校验不依赖输入形态：--filter-file 早退之前就要报非法 --as-of / --hook
+	// （2026-12-29 审查 low：实测 --filter-file + 非法 --as-of 返回 0 无报错）。
+	if out, err := runCLI(t, "inject", "--filter-file", path, "--as-of", "不是时间"); err == nil {
+		t.Fatalf("--filter-file + 非法 --as-of 应报错：%s", out)
+	} else if !strings.Contains(err.Error(), "看不懂的时间") {
+		t.Fatalf("错误应来自 parseWhen（看不懂的时间），实际：%v", err)
+	}
+	if out, err := runCLI(t, "inject", "--filter-file", path, "--hook", "bogus"); err == nil {
+		t.Fatalf("--filter-file + 非法 --hook 应报错：%s", out)
+	}
 }
 
 // TestInjectAnswerGateDiagnosticOnly answer existence gate 只做诊断：

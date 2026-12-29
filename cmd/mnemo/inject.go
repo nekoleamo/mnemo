@@ -55,19 +55,14 @@ func injectCmd() *cobra.Command {
   echo "$USER_MESSAGE" | mnemo inject --db ~/.mnemo/mnemo.db --budget 1200   # 默认值见 DefaultInjectBudget`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// 复量入口（阶段 1 验收用）：把 sqlite3 -json 导出的样本喂进来，逐行打印原因码。
-			// 不读库、不记账：它只回答“这条输入要不要发查询”，所以能在任何快照上重复跑。
-			if filterFile != "" {
-				return replayProbeFilter(cmd, filterFile)
-			}
 			// --hook 拼错不许静默落回默认值（2026-12-08 审查）：NormalizeHook 会把未知值变成
 			// session_start，于是"手动跑却记成钩子"这种最不该出现的组合被当成正常结果记账。
+			// 参数校验不看输入形态：--hook / --as-of 都必须在 --filter-file 与空输入/预过滤
+			// 等**任何早退之前**校验，否则 `inject --filter-file x --as-of 不是时间` 会静默成功
+			// （2026-12-29 审查 low）。--as-of 与 `fact ls --at` 共用 parseWhen。
 			if h := strings.TrimSpace(injectHook); h != "" && !slices.Contains(store.HookNames, h) {
 				return fmt.Errorf("--hook 只能是 %s（拿到 %q）", strings.Join(store.HookNames, " / "), injectHook)
 			}
-			// 参数校验不看输入形态：--as-of 必须在这里解析（早于空输入/预过滤/任何早退），
-			// 否则 `inject --as-of 不是时间` 配空 stdin 或一条被预过滤拦下的输入都会静默成功
-			// （2026-12-29 审查 low）。与 `fact ls --at` 共用 parseWhen。
 			var asOfMS int64
 			if asOf != "" {
 				ms, perr := parseWhen(asOf)
@@ -75,6 +70,11 @@ func injectCmd() *cobra.Command {
 					return perr
 				}
 				asOfMS = ms
+			}
+			// 复量入口（阶段 1 验收用）：把 sqlite3 -json 导出的样本喂进来，逐行打印原因码。
+			// 不读库、不记账：它只回答“这条输入要不要发查询”，所以能在任何快照上重复跑。
+			if filterFile != "" {
+				return replayProbeFilter(cmd, filterFile)
 			}
 			q := strings.Join(args, " ")
 			if strings.TrimSpace(q) == "" {
