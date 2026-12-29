@@ -13,12 +13,13 @@ import (
 // （人工复查/救回还来得及），更老的才进归档文件，恢复靠 `mnemo archive --restore <file>`。
 
 // ArchiveCandidates 返回可以归档的笔记（按 updated_at 新→旧，跳过最新的 keep 条）。
+// days/keep 非法直接报错，不在 store 内部静默改写成默认值（否则调用方打印的仍是原值）。
 func (d *DB) ArchiveCandidates(days, keep int) ([]Note, error) {
 	if days <= 0 {
-		days = 180
+		return nil, fmt.Errorf("days 必须 >= 1，拿到 %d", days)
 	}
 	if keep < 0 {
-		keep = 0
+		return nil, fmt.Errorf("keep 必须 >= 0，拿到 %d", keep)
 	}
 	cutoff := NowMS() - int64(days)*86400000
 	notes, err := d.scanNotes(`SELECT `+noteCols+` FROM notes

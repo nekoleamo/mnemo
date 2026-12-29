@@ -23,6 +23,7 @@ mode:
 """
 import argparse
 import json
+from datetime import datetime, timezone
 import os
 import random
 import re
@@ -50,6 +51,33 @@ def parse_lme_date(s):
         return "2023-01-01T00:00:00Z"
     y, mo, d, h, mi = m.groups()
     return f"{y}-{int(mo):02d}-{int(d):02d}T{int(h):02d}:{mi}:00Z"
+
+
+def normalize_ts(v, default="2023-01-01T00:00:00Z"):
+    """会话时间戳归一化成 pi 适配器认的 RFC3339 UTC 字符串。
+
+    BEAM 的别名 timestamp/date/date_time 写法不一（ISO、斜杠日期、unix 秒/毫秒），
+    原样透传给 parseTS 会认不出→0；统一走这里，缺省/认不出回落到 default。
+    """
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v:
+        sec = float(v) / 1000.0 if abs(v) >= 1e12 else float(v)
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(sec))
+    s = str(v or "").strip()
+    if not s:
+        return default
+    iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        pass
+    m = re.search(r"(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[^\d]*(\d{1,2}):(\d{2}))?", s)
+    if m:
+        y, mo, d, h, mi = m.groups()
+        return f"{y}-{int(mo):02d}-{int(d):02d}T{int(h or 0):02d}:{mi or '00'}:00Z"
+    return default
 
 
 def keywords(q):
@@ -130,7 +158,8 @@ def load_beam(path):
         sessions = []
         for j, s in enumerate(sess_raw):
             sid = str(s.get("id") or s.get("session_id") or f"{gid}_s{j}")
-            ts = s.get("timestamp") or s.get("date") or s.get("date_time") or "2024-01-01T00:00:00Z"
+            ts = normalize_ts(s.get("timestamp") or s.get("date") or s.get("date_time"),
+                              "2024-01-01T00:00:00Z")
             turns_raw = s.get("turns") or s.get("messages") or []
             turns = []
             for t in turns_raw:
@@ -356,10 +385,38 @@ def summarize(res, k):
     return "\n".join(lines)
 
 
+def selftest():
+    """load_beam 时间戳归一化回归：别名 date/date_time 不能原样透传。"""
+    import tempfile
+    sample = [{
+        "id": "b0",
+        "sessions": [
+            {"id": "s1", "timestamp": "2024-03-04T05:06:07Z", "turns": [{"role": "user", "content": "a"}]},
+            {"id": "s2", "date": "2024/03/04 (Mon) 05:06", "turns": [{"role": "user", "content": "b"}]},
+            {"id": "s3", "date_time": "2024-03-04 05:06:07", "turns": [{"role": "user", "content": "c"}]},
+            {"id": "s4", "turns": [{"role": "user", "content": "d"}]},
+        ],
+        "qa": [{"question": "q", "evidence": ["s1"]}],
+    }]
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(sample, f)
+        path = f.name
+    try:
+        rows = load_beam(path)
+    finally:
+        os.unlink(path)
+    got = [s[1] for s in rows[0]["sessions"]]
+    want = ["2024-03-04T05:06:07Z", "2024-03-04T05:06:00Z",
+            "2024-03-04T05:06:07Z", "2024-01-01T00:00:00Z"]
+    if got != want:
+        sys.exit(f"load_beam 时间戳归一化自检失败：got={got} want={want}")
+    print("eval-ext selftest OK")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", choices=["lme", "locomo", "beam"], default="lme")
-    ap.add_argument("--set", required=True)
+    ap.add_argument("--set", default="")
     ap.add_argument("--n", type=int, default=60)
     ap.add_argument("--type", default="")
     ap.add_argument("--group", default="", help="只跑某些 group（逗号分隔前缀）")
@@ -377,7 +434,13 @@ def main():
     ap.add_argument("--workdir", default="/tmp/mnemo-eval")
     ap.add_argument("--out", default="")
     ap.add_argument("--summary-json", default="", help="把摘要写成一行 JSON（run-eval-ext.sh 用）")
+    ap.add_argument("--selftest", action="store_true", help="只跑 load_beam 时间戳归一化自检")
     args = ap.parse_args()
+    if args.selftest:
+        selftest()
+        return
+    if not args.set:
+        ap.error("--set 必填")
 
     if args.dataset == "lme":
         rows = load_lme(args.set)

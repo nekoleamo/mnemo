@@ -53,11 +53,14 @@ func (r *Recaller) fillFactVerify(hits []Hit, asOf int64) []Hit {
 			}
 			return r.db.ActiveFactsOfSessions(sids)
 		}
-		if facts, err := load(); err == nil {
-			for sid, fs := range facts {
-				if len(fs) > 0 {
-					have[sid] = true
-				}
+		facts, err := load()
+		if err != nil {
+			// 核验是增强位：查询失败时原样退回命中集合（filter 模式也不能把真实会话全丢掉）。
+			return hits
+		}
+		for sid, fs := range facts {
+			if len(fs) > 0 {
+				have[sid] = true
 			}
 		}
 	}

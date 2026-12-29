@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -222,6 +223,8 @@ func TestBenchRerankDegradedRawKept(t *testing.T) {
 //
 // 改坏这两条会静默伪造归因（2026-12-29 审查）。
 func TestSaveBenchResultsEmbedModelGating(t *testing.T) {
+	// 本机可能设了 MNEMO_EMBED_MODEL：测试要验证「env 为空才回落库内 meta」口径，先隔离。
+	t.Setenv("MNEMO_EMBED_MODEL", "")
 	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -269,5 +272,42 @@ func TestSaveBenchResultsEmbedModelGating(t *testing.T) {
 	}
 	if got := bySet["/x/pro-given.jsonl"].EmbedModel; got != "snap-model" {
 		t.Fatalf("行自带 embed_model 应原样保留，拿到 %q", got)
+	}
+}
+
+// TestArchiveCandidatesRejectsInvalidArgs 非法 days/keep 不再静默改写成默认值：
+// store 直接报错，避免调用方输出打印的原值与实际生效值不一致。
+func TestArchiveCandidatesRejectsInvalidArgs(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.AddNote(Note{Kind: "decision", State: "rejected", Text: "老结论"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`UPDATE notes SET updated_at = 1`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		days, keep int
+		want       string
+	}{
+		{0, 0, "days 必须 >= 1"},
+		{-5, 0, "days 必须 >= 1"},
+		{30, -1, "keep 必须 >= 0"},
+	} {
+		_, err := db.ArchiveCandidates(tc.days, tc.keep)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("days=%d keep=%d 应报 %q，拿到 %v", tc.days, tc.keep, tc.want, err)
+		}
+	}
+	// 边界合法值：days=1/keep=0 正常工作。
+	cands, err := db.ArchiveCandidates(1, 0)
+	if err != nil {
+		t.Fatalf("合法参数不该报错：%v", err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("应有 1 条候选，拿到 %d", len(cands))
 	}
 }

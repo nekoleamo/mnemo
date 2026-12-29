@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,18 +19,56 @@ import (
 )
 
 // MNEMO_ARCHIVE_DAYS / KEEP 的默认值：只归档很久以前的失效结论，最近的留着人工复查。
-func archiveDays() int {
-	n := envIntDefault("MNEMO_ARCHIVE_DAYS", 180)
+// 非法值不再静默改写成默认值：解析失败或越界返回错误（status 的 int 包装只把
+// 越界值交给 store.ArchiveCandidates 报错，不在这里回落）。
+func envIntChecked(key string, def int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s 不是合法整数：%q", key, v)
+	}
+	return n, nil
+}
+
+func archiveDaysChecked() (int, error) {
+	n, err := envIntChecked("MNEMO_ARCHIVE_DAYS", 180)
+	if err != nil {
+		return 0, err
+	}
 	if n < 1 {
-		n = 1
+		return 0, fmt.Errorf("MNEMO_ARCHIVE_DAYS 必须 >= 1，拿到 %d", n)
+	}
+	return n, nil
+}
+
+func archiveKeepChecked() (int, error) {
+	n, err := envIntChecked("MNEMO_ARCHIVE_KEEP", 50)
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("MNEMO_ARCHIVE_KEEP 必须 >= 0，拿到 %d", n)
+	}
+	return n, nil
+}
+
+// archiveDays/archiveKeep 供 status.go 的 int 调用签名用：环境变量非法时返回越界哨兵
+// （0 / -1），让 store.ArchiveCandidates 统一报错，而不是静默换成默认值。
+func archiveDays() int {
+	n, err := archiveDaysChecked()
+	if err != nil {
+		return 0
 	}
 	return n
 }
 
 func archiveKeep() int {
-	n := envIntDefault("MNEMO_ARCHIVE_KEEP", 50)
-	if n < 0 {
-		n = 0
+	n, err := archiveKeepChecked()
+	if err != nil {
+		return -1
 	}
 	return n
 }
@@ -133,10 +172,22 @@ func archiveCmd() *cobra.Command {
 			}
 
 			if !cmd.Flags().Changed("days") {
-				days = archiveDays()
+				d, err := archiveDaysChecked()
+				if err != nil {
+					return err
+				}
+				days = d
+			} else if days < 1 {
+				return fmt.Errorf("--days 必须 >= 1，拿到 %d", days)
 			}
 			if !cmd.Flags().Changed("keep") {
-				keep = archiveKeep()
+				k, err := archiveKeepChecked()
+				if err != nil {
+					return err
+				}
+				keep = k
+			} else if keep < 0 {
+				return fmt.Errorf("--keep 必须 >= 0，拿到 %d", keep)
 			}
 			cands, err := db.ArchiveCandidates(days, keep)
 			if err != nil {
@@ -477,13 +528,16 @@ func splitArchiveLines(b []byte) [][]byte {
 // restoreArchive 恢复归档文件里的笔记与声明边。
 // archiveRestoreResult `archive --restore` 的结构化结果（`--json` 用；人读路径由文案输出）。
 type archiveRestoreResult struct {
-	Restored      int    `json:"restored"`
-	RelsRestored  int    `json:"rels_restored"`
-	NoteFailed    int    `json:"note_failed"`
-	RefFailed     int    `json:"ref_failed"`
-	EdgeFailed    int    `json:"edge_failed"`
-	Legacy        bool   `json:"legacy,omitempty"`
-	ChecksumAdded bool   `json:"checksum_added,omitempty"`
+	Restored      int  `json:"restored"`
+	RelsRestored  int  `json:"rels_restored"`
+	NoteFailed    int  `json:"note_failed"`
+	RefFailed     int  `json:"ref_failed"`
+	EdgeFailed    int  `json:"edge_failed"`
+	Legacy        bool `json:"legacy,omitempty"`
+	ChecksumAdded bool `json:"checksum_added,omitempty"`
+	// 旧归档补写校验行前的内容行数与摘要：--json 路径也带出来，避免静默盖章。
+	BodyLines     int    `json:"body_lines,omitempty"`
+	ContentSHA256 string `json:"content_sha256,omitempty"`
 	Path          string `json:"path"`
 }
 
@@ -496,6 +550,8 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 	}
 	var restored, noteFailed, refFailed, edgeFailed, relsRestored int
 	checksumAdded := false
+	var legacyBodyLines int
+	var legacyContentSHA string
 	idMap := map[int64]int64{}     // 归档里的原 id → 恢复后的 id（id 冲突时会换新号）
 	inFile := map[int64]bool{}     // 本文件里出现过的原 id（含恢复失败/冲突换号的）
 	refIdent := map[int64]string{} // 归档时记下的引用目标正文 sha256（旧 id → hash）
@@ -650,6 +706,7 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 			mk.DST = dst
 		}
 		if !seen[mk] {
+			seen[mk] = true
 			edgeFailed++
 		}
 	}
@@ -661,8 +718,10 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 			body = append(body, '\n')
 		}
 		sum := sha256.Sum256(body)
+		legacyBodyLines = len(lines)
+		legacyContentSHA = hex.EncodeToString(sum[:])
 		fmt.Fprintf(out, "⚠ 待补写校验行的旧归档：内容 %d 行 · 正文 sha256=%s（请人工核对来源）\n",
-			len(lines), hex.EncodeToString(sum[:]))
+			legacyBodyLines, legacyContentSHA)
 		if err := appendArchiveChecksum(path, raw); err != nil {
 			fmt.Fprintf(out, "⚠ 未能为旧归档文件补写 sha256 校验行（后续恢复仍需 --allow-legacy）：%v\n", err)
 		} else {
@@ -675,7 +734,8 @@ func restoreArchive(db *store.DB, out io.Writer, path string, allowLegacy bool) 
 	return archiveRestoreResult{
 		Restored: restored, RelsRestored: relsRestored, NoteFailed: noteFailed,
 		RefFailed: refFailed, EdgeFailed: edgeFailed, Legacy: legacy,
-		ChecksumAdded: checksumAdded, Path: path,
+		ChecksumAdded: checksumAdded, BodyLines: legacyBodyLines,
+		ContentSHA256: legacyContentSHA, Path: path,
 	}, nil
 }
 
