@@ -72,17 +72,14 @@ func noteQuoteCmd() *cobra.Command {
 				}
 				return json.NewEncoder(out).Encode(sugs)
 			}
-			var keep []store.QuoteSuggestion
-			for _, s := range sugs {
-				if s.Coverage >= minCov {
-					keep = append(keep, s)
-				}
-			}
+			// 覆盖率下限已在 SuggestQuotes 里过滤（--json 与人类可读共用同一库口径），
+			// 调任方不再重筛 —— 两边各筛一遍很容易只改一边（2026-12-29：--json 漏筛）。
+			keep := sugs
 			if len(keep) == 0 {
-				fmt.Fprintf(out, "没有可补引文的结论（扫了 %d 条候选，覆盖率下限 %.2f）\n", len(sugs), minCov)
+				fmt.Fprintf(out, "没有可补引文的结论（覆盖率下限 %.2f）\n", minCov)
 				return nil
 			}
-			fmt.Fprintf(out, "可补引文 %d 条（扫了 %d 条无引文的结论，下限 %.2f）：\n\n", len(keep), len(sugs), minCov)
+			fmt.Fprintf(out, "可补引文 %d 条（覆盖率下限 %.2f）：\n\n", len(keep), minCov)
 			for i, s := range keep {
 				if show > 0 && i >= show {
 					fmt.Fprintf(out, "  …还有 %d 条（--show 0 全部列出，或加 --apply 一次写完）\n", len(keep)-show)

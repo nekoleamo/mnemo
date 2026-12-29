@@ -63,6 +63,9 @@ func (d *DB) SuggestQuotes(limit int, min float64) ([]QuoteSuggestion, error) {
 	}
 	notes.Close()
 
+	// 覆盖率下限在这里统一过滤（不在 bestQuoteFor 里卡：那里要留下 0.01 以上的最高覆盖，
+	// 供调用方/诊断看到真实数值）；调用方（CLI 人类可读分支与 --json 分支）不必再筛一遍，
+	// 否则两个分支的过滤口径容易走偏（2026-12-29：--json 分支漏筛）。
 	var out []QuoteSuggestion
 	for _, n := range pending {
 		full, ok := d.ResolveSessionID(n.SourceSession)
@@ -70,7 +73,7 @@ func (d *DB) SuggestQuotes(limit int, min float64) ([]QuoteSuggestion, error) {
 			continue
 		}
 		sug, ok := d.bestQuoteFor(full, n)
-		if !ok {
+		if !ok || sug.Coverage < min {
 			continue
 		}
 		out = append(out, sug)

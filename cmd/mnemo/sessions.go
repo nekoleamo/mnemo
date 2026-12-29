@@ -148,7 +148,9 @@ func querySessionRows(db *store.DB, f sessionListFilter) ([]sessionRow, int, err
 		return nil, 0, err
 	}
 	defer rows.Close()
-	var out []sessionRow
+	// 空结果也返回非 nil 切片（[] 而不是 null）：JSON 输出是给脚本/GUI 读的契约，
+	// `sessions ls --json` 空库时不能吐 null。
+	out := []sessionRow{}
 	for rows.Next() {
 		var r sessionRow
 		if err := rows.Scan(&r.ID, &r.Project, &r.Harness, &r.Title, &r.StartedAt, &r.Turns, &r.Events); err != nil {
@@ -245,12 +247,22 @@ func sessionsShowCmd(dbPath *string) *cobra.Command {
 				}
 			}
 			children, _ := db.SessionChildren(sid, 10)
+			if children == nil {
+				children = []store.SessionChild{}
+			}
 
 			w := cmd.OutOrStdout()
 			if jsonOut {
 				enc := json.NewEncoder(w)
 				enc.SetIndent("", "  ")
 				files, _ := db.SessionFiles(sid, 50)
+				// 空结果必须是 [] 而不是 null（events / children / files 同理）
+				if evs == nil {
+					evs = []evRow{}
+				}
+				if files == nil {
+					files = []string{}
+				}
 				return enc.Encode(map[string]any{"session": meta, "parent": parent, "children": children,
 					"files": files, "events": evs})
 			}
