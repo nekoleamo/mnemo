@@ -23,8 +23,18 @@ func TestProIsSupersetOfBase(t *testing.T) {
 	}
 }
 
+// clearCapEnv 隔离 MNEMO_CAP_* 总开关：外部环境（做消融时导出的 `MNEMO_CAP_<KEY>=0`）会让
+// Allows 全部返回 false，下面断言「档位 × 能力表」的用例就会假失败。
+func clearCapEnv(t *testing.T) {
+	t.Helper()
+	for _, c := range all {
+		t.Setenv(KillSwitchEnv(c.Key), "")
+	}
+}
+
 // TestBaseHasNoModelCapability base 档里**一项需要模型的能力都不能有**。
 func TestBaseHasNoModelCapability(t *testing.T) {
+	clearCapEnv(t)
 	for _, c := range For(Base) {
 		if c.Kind.NeedsModel() {
 			t.Fatalf("base 档混进了需要模型的能力：%s（%s/%s）", c.Key, c.Name, c.Kind)
@@ -41,6 +51,7 @@ func TestBaseHasNoModelCapability(t *testing.T) {
 // 于是 `model on/off` 对它没意义、GUI 的 needs_model 是假话。Kind 与 Gate 分开之后，
 // "要不要 pro"与"要不要模型"是两个问题，不许再互相冒充。
 func TestProOnlyCapIsNotModel(t *testing.T) {
+	clearCapEnv(t)
 	var found bool
 	for _, c := range all {
 		if c.Gate != GatePro {
@@ -67,6 +78,7 @@ func TestProOnlyCapIsNotModel(t *testing.T) {
 
 // TestModelCapsAreOptIn 需要模型的能力必须 Default=false（pro 也不许默认偷偷调模型）。
 func TestModelCapsAreOptIn(t *testing.T) {
+	clearCapEnv(t)
 	for _, c := range ModelCaps() {
 		if c.Default {
 			// 例外必须登记理由（defaultOnModelCaps）；没登记的默认开 = 偷偷花钱
@@ -85,6 +97,7 @@ func TestModelCapsAreOptIn(t *testing.T) {
 
 // TestRegistryIntegrity 能力表本身的自洽性：key 唯一、都有名字、登记了模型与否。
 func TestRegistryIntegrity(t *testing.T) {
+	clearCapEnv(t)
 	seen := map[string]bool{}
 	for _, c := range all {
 		if c.Key == "" || c.Name == "" {

@@ -346,6 +346,8 @@ func TestVectorCommands(t *testing.T) {
 // base 档只打一行中性覆盖率、doctor 仍 exit 0（与 checkEmbedLayer「base 档不调模型」同口径）。
 func TestDoctorDerivedLayers(t *testing.T) {
 	t.Setenv("MNEMO_TIER", "")
+	// pro 档的向量路受能力总开关控制：不隔离的话外部 MNEMO_CAP_VECTOR_EMBED=0 会让告警全部消失。
+	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "1")
 	dbPath, _ := fixtureDB(t)
 
 	// 一个都没建：只提示，不当问题（doctor 仍 exit 0）
@@ -515,7 +517,13 @@ func TestDoctorBenchSameSnapshotBaseProNotCrossGen(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	out, err := runCLI(t, "doctor", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("同一快照的 base+pro 不该让 doctor 非零退出: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "代次") {
+		t.Fatalf("doctor 应打出成绩代次行（不然下面的否定断言无从谈起）：\n%s", out)
+	}
 	if strings.Contains(out, "个代次") {
 		t.Fatalf("同快照的 base+pro 是同一代次，不该报跨代次提示：\n%s", out)
 	}

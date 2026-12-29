@@ -109,6 +109,9 @@ func benchResolveEmbedModel(d *DB) string {
 }
 
 func (d *DB) SaveBenchResults(set, tierName, mode string, rows []BenchResult, sessionsAt int, p BenchProvenance) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	// 写路径**不改写**调用方给的 provenance：盘上就该是「当时测到什么」。
 	// base 档恒 off 这条不变量放在读路径归一（LatestBenchResults 同时留 RerankRaw），
 	// 否则备份库/文档/工具输出三方不一致时没人说得清是谁改的（2026-12-08 审查）。

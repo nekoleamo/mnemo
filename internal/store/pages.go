@@ -103,6 +103,9 @@ func shortHash(s string) string {
 
 // AddPage 新建一页（成员会话一并写入）。
 func (d *DB) AddPage(p Page) (int64, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
 	p.Question = strings.TrimSpace(p.Question)
 	if p.Question == "" {
 		return 0, fmt.Errorf("page question（页标题）不能为空：它是这一页的身份")
@@ -209,6 +212,9 @@ type PagePatch struct {
 // UpdatePage 改一页：revision +1，并留一条 page_revisions 历史（v1 就有的设计，
 // 之前没有写入路径，现在接上 —— 页的价值就在于"这句话是谁、什么时候写下的"）。
 func (d *DB) UpdatePage(id int64, p PagePatch) (bool, error) {
+	if d.w == nil {
+		return false, ErrReadOnly
+	}
 	cur, err := d.PageByID(id)
 	if err != nil || cur == nil {
 		return false, err
@@ -452,6 +458,9 @@ func (d *DB) PagesByIDs(ids []int64) (map[int64]Page, error) {
 
 // DeletePage 删一页（成员与修订一并删，不动会话本身）。
 func (d *DB) DeletePage(id int64) (bool, error) {
+	if d.w == nil {
+		return false, ErrReadOnly
+	}
 	tx, err := d.w.Begin()
 	if err != nil {
 		return false, err
@@ -475,6 +484,9 @@ func (d *DB) DeletePage(id int64) (bool, error) {
 
 // ReindexPages 重算 text_bigram（改过归一化规则后跑一次）。
 func (d *DB) ReindexPages() (int, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
 	pages, err := d.ListPages("", 100000)
 	if err != nil {
 		return 0, err

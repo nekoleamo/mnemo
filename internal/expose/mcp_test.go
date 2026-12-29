@@ -13,10 +13,21 @@ import (
 
 	"github.com/nekoleamo/mnemo/internal/modelcfg"
 	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/tier"
 )
+
+// clearCapEnv 隔离 MNEMO_CAP_* 总开关：外部消融环境里导出的 `MNEMO_CAP_<KEY>=0`
+// 会让 remember / deep 等能力静默关闭，这些用例就会假失败。
+func clearCapEnv(t *testing.T) {
+	t.Helper()
+	for _, c := range tier.All() {
+		t.Setenv(tier.KillSwitchEnv(c.Key), "")
+	}
+}
 
 func seedDB(t *testing.T) *store.DB {
 	t.Helper()
+	clearCapEnv(t)
 	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
 	if err != nil {
 		t.Fatal(err)

@@ -230,6 +230,9 @@ func (d *DB) SyncStats() (SyncStats, error) {
 
 // MarkSynced 记下最近一次同步时间（只记录，不参与正确性判断）。
 func (d *DB) MarkSynced(at int64) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	_, err := d.w.Exec(`INSERT INTO meta(key, value) VALUES('sync_last_at', ?1)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, fmt.Sprintf("%d", at))
 	return err
@@ -279,6 +282,9 @@ func (d *DB) NoteByTextKind(project, kind, text string) (*Note, error) {
 //   - 本机 `pinned`（人编辑过）的笔记不接受对端更新 —— pinned 的意思就是"人定过，别再改"；
 //   - `pinned` 只增不减：对端钉住的，导进来不钉；对端没钉的，也不能把本机钉住的解钉。
 func (d *DB) UpdateNoteFromSync(id int64, state, tags string, updatedAt int64) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	_, err := d.w.Exec(`UPDATE notes SET state = ?2, tags_json = NULLIF(?3,''), updated_at = ?4 WHERE id = ?1`,
 		id, state, tags, updatedAt)
 	return err
@@ -309,6 +315,9 @@ func (d *DB) PageBySlug(project, folder, slug string) (*Page, error) {
 // 召回时会把用户引到空会话（比不导更糟）。等那台机器的会话同步过来再说 —— 这也是
 // "原始语料不搬"的直接后果，命令输出里会统计"因会话不存在而跳过"的条数。
 func (d *DB) ImportQuery(s SyncQuery) (ImportResult, error) {
+	if d.w == nil {
+		return ImportFailed, ErrReadOnly
+	}
 	var exists int
 	if err := d.r[0].QueryRow(`SELECT 1 FROM sessions WHERE id = ?1`, s.SessionID).Scan(&exists); err == sql.ErrNoRows {
 		return ImportNoSession, nil
@@ -355,6 +364,9 @@ func (d *DB) SyncOrigin() string {
 
 // SetSyncOrigin 记录本机标识（init 时写一次，之后不再变）。
 func (d *DB) SetSyncOrigin(name string) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	if strings.TrimSpace(name) == "" {
 		return nil
 	}
@@ -441,6 +453,9 @@ func (d *DB) SessionExists(id string) (bool, error) {
 // ImportFact 导入一条事实（按上面的三条规则）。返回 ImportFactDangling 表示
 // "导进来了，但来源会话不在本机、session_id 已置空"。
 func (d *DB) ImportFact(f Fact) (ImportResult, error) {
+	if d.w == nil {
+		return ImportFailed, ErrReadOnly
+	}
 	claim := strings.TrimSpace(f.Claim)
 	subject := strings.TrimSpace(f.Subject)
 	if claim == "" || subject == "" {

@@ -402,13 +402,18 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 		}
 	}
 	// 2.6 体积归档候选（P7）：只报告，不动库（`mnemo archive --apply` 才写）。
-	if cands, aerr := db.ArchiveCandidates(archiveDays(), archiveKeep()); aerr == nil && len(cands) > 0 {
+	// 环境变量非法/查询失败都报出来，不静默跳过（不再用哨兵把错误吞成「没有候选」）。
+	if days, keep, aerr := archiveParams(); aerr != nil {
+		warn("归档候选检查失败：%v", aerr)
+	} else if cands, cerr := db.ArchiveCandidates(days, keep); cerr != nil {
+		warn("归档候选检查失败：%v", cerr)
+	} else if len(cands) > 0 {
 		var reclaim int
 		for _, n := range cands {
 			reclaim += len(n.Text) + 256
 		}
 		fmt.Fprintf(w, "· 归档候选 %d 条（过期失效结论，预留最近 %d 条）· 预计回收 %d B：`mnemo archive` 默认 dry-run 可看详情\n",
-			len(cands), archiveKeep(), reclaim)
+			len(cands), keep, reclaim)
 	}
 
 	// 3. 各源健康度

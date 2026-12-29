@@ -121,6 +121,9 @@ func NowMS() int64 { return time.Now().UTC().UnixMilli() }
 
 // UpsertSource 登记采集源（存在则只更新路径）。
 func (d *DB) UpsertSource(s Source) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	_, err := d.w.Exec(`INSERT INTO sources(id, kind, root, enabled, cursor_json)
 		VALUES (?1, ?2, ?3, 1, '{}')
 		ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, root = excluded.root`,
@@ -143,6 +146,9 @@ func (d *DB) LoadCursor(sourceID string) (string, error) {
 
 // SaveCursor 写游标并标记一次成功索引（last_ok_at 驱动 doctor 的停更告警）。
 func (d *DB) SaveCursor(sourceID, cursorJSON string) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	_, err := d.w.Exec(`UPDATE sources SET cursor_json = ?2, last_ok_at = ?3, last_error = NULL
 		WHERE id = ?1`, sourceID, cursorJSON, NowMS())
 	return err
@@ -150,6 +156,9 @@ func (d *DB) SaveCursor(sourceID, cursorJSON string) error {
 
 // FailCursor 记录一次失败：last_error 必须落库，静默失败是头号敌人。
 func (d *DB) FailCursor(sourceID string, cause error) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	msg := ""
 	if cause != nil {
 		msg = cause.Error()
@@ -161,6 +170,9 @@ func (d *DB) FailCursor(sourceID string, cause error) error {
 
 // UpsertSession 写会话元信息（重复索引时只补变化字段，不覆盖已算出的摘要）。
 func (d *DB) UpsertSession(s SessionRow) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	// B0：sessions.project 在 adapter 里就是裸 cwd（adapter.go:247），写路径统一过 Normalize。
 	// 不归一的话 `--project mnemo` 筛不到会话，而笔记/事实已经归一一半，两边判断还不一致。
 	s.Project = project.Normalize(s.Project)
@@ -227,6 +239,9 @@ func (d *DB) inheritProject(id, parentID string) error {
 
 // InsertEvents 批量写事件，返回真正新增的条数（hash 冲突的重复事件被忽略）。
 func (d *DB) InsertEvents(evs []EventRow) (int, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
 	if len(evs) == 0 {
 		return 0, nil
 	}

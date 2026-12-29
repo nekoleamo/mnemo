@@ -118,6 +118,9 @@ func (s *DocVectorSet) TopChunks(q []float32, min float64, top, perDoc int) []ve
 // —— `--limit` 的部分构建如果也清表，剩下的段会被静默清掉（session 侧踩过这个坑，
 // 见 SaveVectorsPartial 的注释）。
 func (d *DB) SaveDocVectors(model string, rows []DocVectorRow, partial bool) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	if len(rows) == 0 && partial {
 		return nil
 	}
@@ -260,6 +263,9 @@ func (d *DB) DocVectorModels() ([]DocVectorModel, error) {
 // （它按 chunk_id 存，没有外键到 doc_chunks）。孤儿不会算错余弦（LoadDocVectors 会 JOIN
 // 过滤），但会让 volume/覆盖率数字撒谎，也让"库里到底有多少向量"永远对不上。
 func (d *DB) PruneDocVectors() (int64, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
 	res, err := d.w.Exec(`DELETE FROM embeddings WHERE chunk_kind = 'doc'
 		AND chunk_id NOT IN (SELECT id FROM doc_chunks)`)
 	if err != nil {
@@ -274,6 +280,9 @@ func (d *DB) PruneDocVectors() (int64, error) {
 
 // ClearDocVectors 删掉全部 doc 段向量（回滚用），返回删了多少行。
 func (d *DB) ClearDocVectors() (int64, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
 	res, err := d.w.Exec(`DELETE FROM embeddings WHERE chunk_kind = 'doc'`)
 	if err != nil {
 		if strings.Contains(err.Error(), "no such table") {

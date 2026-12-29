@@ -50,8 +50,11 @@ func noteVerifyCmd() *cobra.Command {
 			defer db.Close()
 			out := cmd.OutOrStdout()
 			// P4 批量入口：--batch 用 MNEMO_BATCH_LIMIT 限制条数；--recheck --batch 默认 dry-run（--apply 才写）。
-			if batch && !cmd.Flags().Changed("limit") {
-				limit = batchLimit()
+			// 显式 --limit 不能绕过 MNEMO_BATCH_LIMIT（batchLimitFor 越界直接报错）。
+			if batch {
+				if limit, err = batchLimitFor(limit, cmd.Flags().Changed("limit")); err != nil {
+					return err
+				}
 			}
 			if recheck && batch && !apply {
 				fmt.Fprintf(out, "批量预演：将重跑引文核验（上限 %d 条，dry-run，未写库）；确认后加 --apply\n", limit)

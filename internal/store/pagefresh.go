@@ -53,6 +53,9 @@ func (d *DB) PageStaleness() ([]PageStaleness, error) {
 
 // SetPageStale 打/清过期标记（只动 stale 列，不动 revision —— 它不是一次内容修改）。
 func (d *DB) SetPageStale(id int64, stale bool) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	_, err := d.w.Exec(`UPDATE pages SET stale = ? WHERE id = ?`, boolInt(stale), id)
 	return err
 }

@@ -23,6 +23,9 @@ func vectorDoctorFixture(t *testing.T) (string, *store.DB, string) {
 	t.Setenv("MNEMO_TIER", "")
 	t.Setenv("MNEMO_EMBED_URL", "")
 	t.Setenv("MNEMO_EMBED_MODEL", "")
+	// vector-embed 能力总开关：外部环境（如做消融时设的 MNEMO_CAP_VECTOR_EMBED=0）会把 pro 档的
+	// 向量路关掉，doctor 告警与 bench 归因全部静默消失——不隔离就会假失败（或假绿）。
+	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "1")
 	dbPath, _ := fixtureDB(t)
 	db, err := store.Open(dbPath)
 	if err != nil {
@@ -280,7 +283,8 @@ func TestDoctorVectorLayerLegacyF32(t *testing.T) {
 	if err == nil {
 		t.Fatalf("旧 f32 段应让 doctor 非零退出:\n%s", out)
 	}
-	for _, want := range []string{"段旧 f32", "vector build --rebuild"} {
+	// 必须校验「1 段旧 f32」而不是只查「段旧 f32」：误分类成「0 段旧 f32 + 1 段异常」也会包含后者
+	for _, want := range []string{"1 段旧 f32", "vector build --rebuild"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("旧 f32 告警缺 %q:\n%s", want, out)
 		}

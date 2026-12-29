@@ -160,6 +160,9 @@ type NotePatch struct {
 // `SupersededBy=id` 会顺手把 state 设成 superseded —— 被取代的结论不该再被召回，
 // 两个字段分开改很容易只改一半（库里就会留一批"被取代但仍然是 accepted"的笔记）。
 func (d *DB) UpdateNote(id int64, p NotePatch) (bool, error) {
+	if d.w == nil {
+		return false, ErrReadOnly
+	}
 	sets := []string{"updated_at = ?"}
 	args := []any{NowMS()}
 	if strings.TrimSpace(p.Text) != "" {
@@ -309,6 +312,9 @@ func (d *DB) ListNotes(project, kind, state string, limit int) ([]Note, error) {
 
 // DeleteNote 硬删一条笔记，返回是否存在。笔记是人工资产，删了就是删了（不写墓碑）。
 func (d *DB) DeleteNote(id int64) (bool, error) {
+	if d.w == nil {
+		return false, ErrReadOnly
+	}
 	res, err := d.w.Exec(`DELETE FROM notes WHERE id = ?1`, id)
 	if err != nil {
 		return false, err
@@ -370,7 +376,12 @@ func (d *DB) NoteByID(id int64) (*Note, error) {
 
 // ReindexNotes 重算全部笔记的 bigram（手工 SQL 改过 text、或从备份搬回来之后用）。
 // 返回处理的条数。
-func (d *DB) ReindexNotes() (int, error) { return reindexNotes(d.w) }
+func (d *DB) ReindexNotes() (int, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
+	return reindexNotes(d.w)
+}
 
 func reindexNotes(db *sql.DB) (int, error) {
 	rows, err := db.Query(`SELECT id, text FROM notes`)

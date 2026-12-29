@@ -183,6 +183,7 @@ func TestServeRememberOverRPC(t *testing.T) {
 // 这条是端到端冒烟时真踩出来的：只读句柄直接调 AddNote 会 nil 解引用 panic（常驻进程里
 // 等于整条记忆服务掉线）。现在 AddNote 对只读句柄返回 ErrReadOnly，expose 侧另开写连接。
 func TestRememberThroughReadOnlyHandle(t *testing.T) {
+	clearCapEnv(t)
 	path := filepath.Join(t.TempDir(), "mnemo.db")
 	seed, err := store.Open(path)
 	if err != nil {

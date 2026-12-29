@@ -107,6 +107,9 @@ func (d *DB) DocFileState(root, rel string) (id int64, mtime int64, size int, ok
 // 为什么整份替换而不是按行 diff：文件改一处，行号全变；按行 diff 会让"在第几行"错位，
 // 而"在哪一行"正是文档段最有用的信息。
 func (d *DB) ReplaceDoc(doc Doc, chunks []DocChunk) (int64, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
 	tx, err := d.w.Begin()
 	if err != nil {
 		return 0, err
@@ -152,6 +155,9 @@ func (d *DB) ReplaceDoc(doc Doc, chunks []DocChunk) (int64, error) {
 
 // DeleteDoc 删一个文件的索引（文件已不存在时用）。
 func (d *DB) DeleteDoc(root, rel string) (bool, error) {
+	if d.w == nil {
+		return false, ErrReadOnly
+	}
 	var id int64
 	err := d.r[0].QueryRow(`SELECT id FROM docs WHERE root = ? AND rel = ?`, root, rel).Scan(&id)
 	if err == sql.ErrNoRows {
@@ -176,6 +182,9 @@ func (d *DB) DeleteDoc(root, rel string) (bool, error) {
 
 // DeleteDocRoot 摘掉一整棵树。
 func (d *DB) DeleteDocRoot(root string) (docs, chunks int, err error) {
+	if d.w == nil {
+		return 0, 0, ErrReadOnly
+	}
 	tx, err := d.w.Begin()
 	if err != nil {
 		return 0, 0, err

@@ -11,6 +11,14 @@ import (
 
 // 这组测试守的是同一件事：**配置优先级**。它是"某个功能悄悄开着在花钱"的唯一防线 ——
 // 优先级写反了（meta 压过环境变量）就会出现"我明明 export 关掉了它还在跑"。
+// clearCapEnv 隔离 MNEMO_CAP_* 总开关（外部消融环境会让 Enabled 全返回 false）。
+func clearCapEnv(t *testing.T) {
+	t.Helper()
+	for _, c := range tier.All() {
+		t.Setenv(tier.KillSwitchEnv(c.Key), "")
+	}
+}
+
 func testDB(t *testing.T) *store.DB {
 	t.Helper()
 	db, err := store.Open(filepath.Join(t.TempDir(), "m.db"))
@@ -74,6 +82,7 @@ func TestSetRejectsUnknownKey(t *testing.T) {
 
 // TestEnabled 开关的三层优先级 + 默认关。
 func TestEnabled(t *testing.T) {
+	clearCapEnv(t)
 	db := testDB(t)
 	t.Setenv("MNEMO_VECTOR", "")
 	t.Setenv("MNEMO_DEEP", "")
@@ -239,6 +248,7 @@ func validProbe(p string) bool {
 // 如果 Enabled 还认 meta，`model on rerank-local` 就会写下一条谁也不读的 cap_ 键，
 // 而 `model ls` 乐呵呵地显示「开」—— 本仓最想避免的那种死键。
 func TestEnvOnlyCapIgnoresMeta(t *testing.T) {
+	clearCapEnv(t)
 	db := testDB(t)
 	t.Setenv("MNEMO_RERANK_URL", "")
 	if err := db.MetaSet(keyCapPrefix+"rerank-local", "1"); err != nil {

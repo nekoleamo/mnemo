@@ -336,7 +336,11 @@ func noteAcceptCmd() *cobra.Command {
 				if len(rels) > 0 {
 					return errors.New("--batch 不能配 --rel（关系只能对单条声明）")
 				}
-				ids, err = pendingIDs(db, batchLimit())
+				lim, err := batchLimit()
+				if err != nil {
+					return err
+				}
+				ids, err = pendingIDs(db, lim)
 				if err != nil {
 					return err
 				}
@@ -472,7 +476,11 @@ func noteRejectCmd() *cobra.Command {
 				if len(args) > 0 {
 					return errors.New("--batch 不接受 id 参数（批量按 pending 队列选；单条请去掉 --batch）")
 				}
-				ids, err = pendingIDs(db, batchLimit())
+				lim, err := batchLimit()
+				if err != nil {
+					return err
+				}
+				ids, err = pendingIDs(db, lim)
 				if err != nil {
 					return err
 				}

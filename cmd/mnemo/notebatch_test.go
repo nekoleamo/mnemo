@@ -190,6 +190,61 @@ func TestNoteBatchQuoteAndRecheckDryRun(t *testing.T) {
 	}
 }
 
+// TestNoteBatchLimitInvalidErrors 非法 MNEMO_BATCH_LIMIT 必须在**每个** --batch 入口直接报错，
+// 不能吐 0 哨兵让 store 把 <=0 当默认上限（那样 verify 还会打「最近 0 条」与实际扫的 200 条不符）。
+func TestNoteBatchLimitInvalidErrors(t *testing.T) {
+	for _, bad := range []string{"abc", "0", "-3"} {
+		for _, args := range [][]string{
+			{"note", "accept", "--batch"},
+			{"note", "reject", "--batch"},
+			{"note", "quote", "--batch"},
+			{"note", "verify", "--recheck", "--batch"},
+		} {
+			t.Run(bad+"/"+args[1], func(t *testing.T) {
+				dbPath, _ := fixtureDB(t)
+				seedBatchNotes(t, dbPath)
+				t.Setenv("MNEMO_BATCH_LIMIT", bad)
+				full := append(append([]string{}, args...), "--db", dbPath)
+				out, err := runCLI(t, full...)
+				if err == nil || !strings.Contains(err.Error(), "MNEMO_BATCH_LIMIT") {
+					t.Fatalf("MNEMO_BATCH_LIMIT=%s 应直接报错并点出变量名：err=%v\n%s", bad, err, out)
+				}
+			})
+		}
+	}
+}
+
+// TestNoteBatchLimitExplicitFlagCapped 显式 --limit 不能绕过 --batch 的 MNEMO_BATCH_LIMIT 上限
+// （flag 帮助承诺「批量模式受 MNEMO_BATCH_LIMIT 限制」）：超出直接报错，不静默夹小；
+// 在上限内则正常生效。
+func TestNoteBatchLimitExplicitFlagCapped(t *testing.T) {
+	for _, cmdName := range []string{"quote", "verify"} {
+		t.Run(cmdName, func(t *testing.T) {
+			dbPath, _ := fixtureDB(t)
+			seedBatchNotes(t, dbPath)
+			t.Setenv("MNEMO_BATCH_LIMIT", "5")
+			base := []string{"note", cmdName, "--batch", "--db", dbPath}
+			if cmdName == "verify" {
+				base = []string{"note", cmdName, "--recheck", "--batch", "--db", dbPath}
+			}
+			// 超出上限：报错并说清上限值
+			out, err := runCLI(t, append(append([]string{}, base...), "--limit", "9")...)
+			if err == nil || !strings.Contains(err.Error(), "MNEMO_BATCH_LIMIT=5") {
+				t.Fatalf("%s --batch --limit 9 应报超上限：err=%v\n%s", cmdName, err, out)
+			}
+			// limit <= 0：报错
+			if out, err := runCLI(t, append(append([]string{}, base...), "--limit", "0")...); err == nil || !strings.Contains(err.Error(), "--limit") {
+				t.Fatalf("%s --batch --limit 0 应报错：err=%v\n%s", cmdName, err, out)
+			}
+			// 在上限内：正常跑完（verify --recheck --batch 仍 dry-run）
+			out, err = runCLI(t, append(append([]string{}, base...), "--limit", "3")...)
+			if err != nil {
+				t.Fatalf("%s --batch --limit 3（<=5）应正常：%v\n%s", cmdName, err, out)
+			}
+		})
+	}
+}
+
 // TestNoteBatchWithConcurrentWriter 批量写入与并发写（维护进程）共存：
 // WAL + busy_timeout 下批量 accept 不应报错或丢条目。
 func TestNoteBatchWithConcurrentWriter(t *testing.T) {

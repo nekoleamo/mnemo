@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nekoleamo/mnemo/internal/store"
+	"github.com/nekoleamo/mnemo/internal/tier"
 	"github.com/nekoleamo/mnemo/internal/vector"
 )
 
@@ -42,6 +43,11 @@ func seed(t *testing.T, db *store.DB) {
 
 func newDB(t *testing.T) *store.DB {
 	t.Helper()
+	// 隔离能力总开关：外部消融环境里导出的 MNEMO_CAP_<KEY>=0 会把合成问/向量/文档通道静默关掉，
+	// 下面断言召回通道的用例就会假失败。
+	for _, c := range tier.All() {
+		t.Setenv(tier.KillSwitchEnv(c.Key), "")
+	}
 	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
 	if err != nil {
 		t.Fatal(err)

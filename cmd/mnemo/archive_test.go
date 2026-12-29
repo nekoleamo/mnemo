@@ -715,3 +715,27 @@ func TestArchiveRestoreJSON(t *testing.T) {
 		t.Fatalf("恢复结果不对：%+v", res)
 	}
 }
+
+// TestArchiveEnvInvalidNotSwallowed 非法 MNEMO_ARCHIVE_DAYS/KEEP 不能被 status/doctor 静默吞掉：
+// 归档参数改回 (int, int, error) 后，非法值必须报出来（以前用 0/-1 哨兵 + aerr==nil 吞掉了）。
+func TestArchiveEnvInvalidNotSwallowed(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	t.Setenv("MNEMO_ARCHIVE_DAYS", "abc")
+	// 报成 ⚠ 告警（算问题）→ doctor 非零退出，和别的配置错误同口径
+	out, err := runCLI(t, "doctor", "--db", dbPath)
+	if err == nil {
+		t.Fatalf("非法 MNEMO_ARCHIVE_DAYS 应让 doctor 报问题并非零退出:\n%s", out)
+	}
+	if !strings.Contains(out, "归档候选检查失败") || !strings.Contains(out, "MNEMO_ARCHIVE_DAYS") {
+		t.Fatalf("非法 MNEMO_ARCHIVE_DAYS 应报出来（含变量名），而不是静默跳过：\n%s", out)
+	}
+	t.Setenv("MNEMO_ARCHIVE_DAYS", "30")
+	t.Setenv("MNEMO_ARCHIVE_KEEP", "-5")
+	out, err = runCLI(t, "doctor", "--db", dbPath)
+	if err == nil {
+		t.Fatalf("非法 MNEMO_ARCHIVE_KEEP 应让 doctor 非零退出:\n%s", out)
+	}
+	if !strings.Contains(out, "归档候选检查失败") || !strings.Contains(out, "MNEMO_ARCHIVE_KEEP") {
+		t.Fatalf("非法 MNEMO_ARCHIVE_KEEP 应报出来（含变量名）：\n%s", out)
+	}
+}

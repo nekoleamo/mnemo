@@ -55,22 +55,16 @@ func archiveKeepChecked() (int, error) {
 	return n, nil
 }
 
-// archiveDays/archiveKeep 供 status.go 的 int 调用签名用：环境变量非法时返回越界哨兵
-// （0 / -1），让 store.ArchiveCandidates 统一报错，而不是静默换成默认值。
-func archiveDays() int {
-	n, err := archiveDaysChecked()
-	if err != nil {
-		return 0
+// archiveParams 归档参数（MNEMO_ARCHIVE_DAYS / MNEMO_ARCHIVE_KEEP）：非法值原样报错，
+// 不再回越界哨兵让调用方把非法值静默当成「没有候选」。
+func archiveParams() (days, keep int, err error) {
+	if days, err = archiveDaysChecked(); err != nil {
+		return 0, 0, err
 	}
-	return n
-}
-
-func archiveKeep() int {
-	n, err := archiveKeepChecked()
-	if err != nil {
-		return -1
+	if keep, err = archiveKeepChecked(); err != nil {
+		return 0, 0, err
 	}
-	return n
+	return days, keep, nil
 }
 
 // archiveRels 归档文件里跟在笔记行后面的「声明边」行（判别键 rels_of）。

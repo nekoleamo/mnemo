@@ -47,8 +47,11 @@ func noteQuoteCmd() *cobra.Command {
 			}
 			defer db.Close()
 			// P4 批量入口：--batch 用 MNEMO_BATCH_LIMIT 限制扫描条数（默认仍是 dry-run，--apply 才写）。
-			if batch && !cmd.Flags().Changed("limit") {
-				limit = batchLimit()
+			// 显式 --limit 不能绕过 MNEMO_BATCH_LIMIT（batchLimitFor 越界直接报错）。
+			if batch {
+				if limit, err = batchLimitFor(limit, cmd.Flags().Changed("limit")); err != nil {
+					return err
+				}
 			}
 			sugs, err := db.SuggestQuotes(limit, minCov)
 			if err != nil {

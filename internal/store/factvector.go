@@ -95,6 +95,9 @@ func (s *FactVectorSet) Top(q []float32, min float64, top int) []vecmath.Scored 
 
 // SaveFactVectors 写入事实向量（partial=true 只覆盖本次给出的 id，不整表清空）。
 func (d *DB) SaveFactVectors(model string, rows []FactVectorRow, partial bool) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	if len(rows) == 0 && partial {
 		return nil
 	}

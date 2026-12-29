@@ -12,6 +12,9 @@ import "time"
 // 为什么整批重建而不是增量：583 行的量级，重建一次几毫秒；而增量要处理
 // "标题变了 / 会话被 forget 了 / 老库升级时表为空"三种情况，出错的代价比省下的几毫秒大。
 func (d *DB) RebuildSessionTitles() (int, error) {
+	if d.w == nil {
+		return 0, ErrReadOnly
+	}
 	tx, err := d.w.Begin()
 	if err != nil {
 		return 0, err

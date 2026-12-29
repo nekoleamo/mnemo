@@ -89,6 +89,9 @@ func (d *DB) SaveVectors(model string, rows []VectorRow) error {
 // 落盘形态是 int8：归一化 → QuantizeInt8 → [4B scale][dim B int8]（与 doc 段/fact 同口径，
 // 见 vecmath.EncodeInt8Vec）。dim 列含义不变（原始维度，不是字节数）。
 func (d *DB) SaveVectorsPartial(model string, rows []VectorRow, partial bool) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	dim := 0
 	if len(rows) > 0 {
 		dim = len(rows[0].Vec)

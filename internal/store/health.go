@@ -101,6 +101,9 @@ func (d *DB) Tier() string {
 
 // SetTier 改档位（只写 meta，不动数据；已有派生数据保持，切回 base 只是不再调用）。
 func (d *DB) SetTier(t string) error {
+	if d.w == nil {
+		return ErrReadOnly
+	}
 	_, err := d.w.Exec(`INSERT INTO meta(key, value) VALUES('tier', ?1)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, t)
 	return err
