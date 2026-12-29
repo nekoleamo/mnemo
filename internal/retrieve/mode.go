@@ -87,8 +87,12 @@ func (r *Recaller) SearchWith(ctx context.Context, query string, mode Mode, opt 
 	// 先按 mode 的条数取，渲染时再按字节裁
 	// 把 mode 透传下去：pro 档向量路只对 fix/orient 生效，主链路 recall 不受影响
 	opt.Mode = string(mode)
-	hits, st, err := r.Recall(ctx, query, Options{Limit: b.Limit, Snippet: b.FullBytes, ExcludeSince: opt.ExcludeSince,
-		Mode: opt.Mode, Project: opt.Project, Exclude: opt.Exclude})
+	// 整体接过调用方的 Options，只覆盖本层决定的 Limit/Snippet/Mode ——
+	// 手写字面量会静默丢字段（--as-of 在 --mode 路径就是这么没生效的，2026-12-29 审查 high）。
+	sub := opt
+	sub.Limit = b.Limit
+	sub.Snippet = b.FullBytes
+	hits, st, err := r.Recall(ctx, query, sub)
 	if err != nil {
 		return Result{}, err
 	}

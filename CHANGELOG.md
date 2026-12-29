@@ -9,6 +9,14 @@
 
 ## 未发布（待发版）· 2026-12-28
 
+- **`mnemo archive`（失效结论归档）**：把久未动的失效结论从主表挪进归档文件（默认 updated_at 早于 180 天、
+  主表留最近 50 条，可用 `--days`/`--keep` 或 `MNEMO_ARCHIVE_DAYS`/`MNEMO_ARCHIVE_KEEP` 调）；
+  **默认只 dry-run**，`--apply` 才真归档。归档文件带声明边与 sha256 校验行，`--restore <文件>` 恢复
+  （没有校验行的旧归档要显式 `--allow-legacy`）；`doctor` 会对可归档候选告警。
+- **`beam-long-30` 评测集入册**：长程会话取真值（`scripts/gen-beam-long.py`，默认只取最老的一半会话；
+  软删会话不进真值），评测集白名单 9 → 10 套，`docs/实测与基线.md` 已按 10 套 × 2 档重钉。
+- **schema v25**：`bench_results.embed_model` 归位正式迁移（schema.sql 加列 + `ensureColumns` 清单 + 版本 25），
+  去掉写路径的临时补列；存量库打开时自动补列，旧行该列为空串（不可归因）。
 - **换 embedding 模型成为受支持选项**：`docs/实测与基线.md` 新增「换 embedding 模型 runbook」
   （四层重建顺序、4B/8B 预估表、`mnemo model test vector-embed` 实测步骤、超时阈值复核）；
   本机仍维持 `Qwen3-Embedding-0.6B`。

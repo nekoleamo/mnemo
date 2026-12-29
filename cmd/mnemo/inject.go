@@ -83,6 +83,12 @@ func injectCmd() *cobra.Command {
 			if q == "" {
 				return nil // 空输入 = 什么都不注入
 			}
+			// 注入预算：默认 1200 B 不变（MNEMO_INJECT_BUDGET_BYTES 与它同源）；
+			// 必须在探针预过滤的 skip 早退**之前**定下来 —— 否则 skip 路径的 --json
+			// 报的是默认值而不是真正生效的预算（2026-12-29 审查）。
+			if !cmd.Flags().Changed("budget") {
+				budget = envIntDefault("MNEMO_INJECT_BUDGET_BYTES", budget)
+			}
 			// 探针输入预过滤（阶段 1，2026-12-17）：harness 钩子每轮都递东西进来，其中一块
 			// 根本不是人在说话（'}'、粘贴的 git 命令、'Task: 审查范围是…'、file.go: sym:123）。
 			// 这类输入结构上打不出词法命中，却每条都在 query_log 留一行 result_n=0 ——
@@ -134,11 +140,8 @@ func injectCmd() *cobra.Command {
 			if exclFile != "" {
 				excl = evalExcludes(exclFile)
 			}
-			// P1 注入预算：默认 1200 B 不变（MNEMO_INJECT_BUDGET_BYTES 与它同源）；
-			// 实验性 token 预算（MNEMO_INJECT_TOKEN_BUDGET）只在 A/B 实验模式（MNEMO_INJECT_AB_MODE=1）下启用。
-			if !cmd.Flags().Changed("budget") {
-				budget = envIntDefault("MNEMO_INJECT_BUDGET_BYTES", budget)
-			}
+			// P1 注入预算的 token 侧：实验性 token 预算（MNEMO_INJECT_TOKEN_BUDGET）
+			// 只在 A/B 实验模式（MNEMO_INJECT_AB_MODE=1）下启用。
 			tokenBudget := 0
 			if envIntDefault("MNEMO_INJECT_AB_MODE", 0) == 1 {
 				tokenBudget = envIntDefault("MNEMO_INJECT_TOKEN_BUDGET", 0)

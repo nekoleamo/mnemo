@@ -35,6 +35,40 @@ func seedMany(t *testing.T) *store.DB {
 	return db
 }
 
+// TestSearchWithHonorsAsOf --mode 渲染路径（SearchWith）必须把调用方的过滤参数带进 Recall：
+// 以前这里手写 Options 字面量，丢了 AsOf/NoLog —— `recall --as-of X --mode recall` 静默不过滤
+// （2026-12-29 审查 high）。
+func TestSearchWithHonorsAsOf(t *testing.T) {
+	db := seedMany(t)
+	r := New(db)
+	before := int64(1600000000000) // seedMany 的会话在 1700000000000+（2023-11）
+	after := int64(1800000000000)
+	for _, m := range []Mode{ModeRecall, ModeContext, ModeInject} {
+		res, err := r.SearchWith(context.Background(), "沙箱", m, Options{AsOf: before, NoLog: true})
+		if err != nil {
+			t.Fatalf("mode=%s as-of 之前: %v", m, err)
+		}
+		if len(res.Hits) != 0 {
+			t.Errorf("mode=%s as-of 之前的会话不该被召回，得到 %d 条", m, len(res.Hits))
+		}
+		res, err = r.SearchWith(context.Background(), "沙箱", m, Options{AsOf: after, NoLog: true})
+		if err != nil {
+			t.Fatalf("mode=%s as-of 之后: %v", m, err)
+		}
+		if len(res.Hits) == 0 {
+			t.Errorf("mode=%s as-of 之后的会话应该能召回", m)
+		}
+	}
+	// NoLog 也要透传（否则评测查询会污染 query_log 的零命中名单）
+	var n int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM query_log`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("NoLog=true 时不该写 query_log，实际 %d 行", n)
+	}
+}
+
 // TestModeBudgets 每个 mode 的返回必须落在自己的硬预算内。
 func TestModeBudgets(t *testing.T) {
 	db := seedMany(t)

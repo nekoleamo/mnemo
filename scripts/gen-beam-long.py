@@ -58,8 +58,11 @@ def main():
     con = sqlite3.connect(uri, uri=True)
     excl = load_excludes(args.exclude_file)
 
+    # deleted_at IS NULL：软删会话事件还在 events 里，但召回侧（retrieve.go）按它丢弃 ——
+    # 选它作真值就是结构性不可答的题（2026-12-29 审查）。
     sessions = con.execute(
-        "SELECT id, COALESCE(started_at,0) FROM sessions ORDER BY started_at ASC, id"
+        "SELECT id, COALESCE(started_at,0) FROM sessions WHERE deleted_at IS NULL"
+        " ORDER BY started_at ASC, id"
     ).fetchall()
     if not sessions:
         sys.exit("库里没有会话")

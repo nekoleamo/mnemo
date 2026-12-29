@@ -470,6 +470,93 @@ func TestInjectAnswerGateDiagnosticOnly(t *testing.T) {
 	}
 }
 
+// TestInjectAsOfFiltersHits inject --as-of 与 recall 同一套时间口径：
+// 早于会话的 as-of 丢命中、晚于会话的保留、非法值报错（2026-12-29 审查 medium）。
+func TestInjectAsOfFiltersHits(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	q := "沙箱里跑构建脚本总失败"
+	kept := func(asOf string) int {
+		t.Helper()
+		out, err := runCLI(t, "inject", q, "--db", dbPath, "--min-score", "0", "--json", "--as-of", asOf)
+		if err != nil {
+			t.Fatalf("inject --as-of %s: %v\n%s", asOf, err, out)
+		}
+		var got struct {
+			Kept int `json:"kept"`
+		}
+		start := strings.Index(out, "{")
+		if start < 0 {
+			t.Fatalf("--json 输出里没有 JSON：\n%s", out)
+		}
+		if err := json.Unmarshal([]byte(out[start:]), &got); err != nil {
+			t.Fatalf("解析 --json: %v\n%s", err, out)
+		}
+		return got.Kept
+	}
+	if n := kept("2020-01-01"); n != 0 {
+		t.Fatalf("inject --as-of 2020 不该有命中（fixture 在 2026-09），得到 %d", n)
+	}
+	if n := kept("2030-01-01"); n == 0 {
+		t.Fatal("inject --as-of 2030 应能命中 fixture 会话")
+	}
+	if out, err := runCLI(t, "inject", q, "--db", dbPath, "--as-of", "不是时间"); err == nil {
+		t.Fatalf("非法 --as-of 应报错：%s", out)
+	}
+}
+
+// TestInjectBudgetEnvAndSkipPath MNEMO_INJECT_BUDGET_BYTES 的入口与优先级：
+// env 生效、显式 --budget 优先，且被探针预过滤拦下的 skip 路径也要报真正生效的预算
+// （2026-12-29 审查：env 覆盖写在 skip 早退之后，skip 的 --json 永远报默认 1200）。
+func TestInjectBudgetEnvAndSkipPath(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	budgetOf := func(envBudget string, extra ...string) int {
+		t.Helper()
+		t.Setenv("MNEMO_INJECT_BUDGET_BYTES", envBudget)
+		args := append([]string{"inject", "沙箱里跑构建脚本总失败", "--db", dbPath, "--min-score", "0", "--json"}, extra...)
+		out, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatalf("inject %v: %v\n%s", extra, err, out)
+		}
+		var got struct {
+			Budget int `json:"budget"`
+		}
+		start := strings.Index(out, "{")
+		if start < 0 {
+			t.Fatalf("--json 输出里没有 JSON：\n%s", out)
+		}
+		if err := json.Unmarshal([]byte(out[start:]), &got); err != nil {
+			t.Fatalf("解析 --json: %v\n%s", err, out)
+		}
+		return got.Budget
+	}
+	if b := budgetOf("300"); b != 300 {
+		t.Fatalf("MNEMO_INJECT_BUDGET_BYTES=300 应生效，得到 %d", b)
+	}
+	if b := budgetOf("300", "--budget", "1200"); b != 1200 {
+		t.Fatalf("显式 --budget 应优先于 env，得到 %d", b)
+	}
+
+	// skip 路径：钩子侧递进来一个被预过滤拦下的输入，--json 报的预算也要是 env 那个
+	t.Setenv("MNEMO_INJECT_BUDGET_BYTES", "300")
+	out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--json")
+	if err != nil {
+		t.Fatalf("inject skip: %v\n%s", err, out)
+	}
+	var got struct {
+		Budget  int    `json:"budget"`
+		Skipped string `json:"skipped"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("解析 skip --json: %v\n%s", err, out)
+	}
+	if got.Skipped == "" {
+		t.Fatalf("应被预过滤拦下：%s", out)
+	}
+	if got.Budget != 300 {
+		t.Fatalf("skip 路径的 --json 也应报生效预算 300，得到 %d", got.Budget)
+	}
+}
+
 // TestInjectTokenBudgetClip token 预算（P1 实验口径）按行截断：保留首行提示，
 // 从末尾丢整行，预算内原样返回。
 func TestInjectTokenBudgetClip(t *testing.T) {

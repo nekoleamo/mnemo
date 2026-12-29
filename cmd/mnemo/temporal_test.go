@@ -86,6 +86,40 @@ func TestRecallAsOfMatchesFactLsAt(t *testing.T) {
 	}
 }
 
+// TestRecallModePathHonorsAsOf --mode 渲染路径也要吃 --as-of：
+// 以前 SearchWith 手写 Options 字面量丢了 AsOf，`recall --as-of 2020 --mode recall`
+// 静默不过滤（2026-12-29 审查 high）。
+func TestRecallModePathHonorsAsOf(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	const q = "沙箱里跑构建脚本总失败"
+	hits := func(mode, asOf string) int {
+		t.Helper()
+		out, err := runCLI(t, "recall", q, "--db", dbPath, "--mode", mode, "--json", "--as-of", asOf)
+		if err != nil {
+			t.Fatalf("recall --mode %s --as-of %s: %v\n%s", mode, asOf, err, out)
+		}
+		start := strings.Index(out, "{")
+		if start < 0 {
+			t.Fatalf("recall --mode %s --json 没输出 JSON：\n%s", mode, out)
+		}
+		var got struct {
+			Hits []map[string]any `json:"hits"`
+		}
+		if err := json.Unmarshal([]byte(out[start:]), &got); err != nil {
+			t.Fatalf("解析 recall --mode %s --json: %v\n%s", mode, err, out)
+		}
+		return len(got.Hits)
+	}
+	for _, mode := range []string{"recall", "context", "inject"} {
+		if n := hits(mode, "2020-01-01"); n != 0 {
+			t.Errorf("recall --mode %s --as-of 2020 不该返回命中（fixture 在 2026-09），得到 %d 条", mode, n)
+		}
+		if n := hits(mode, "2030-01-01"); n == 0 {
+			t.Errorf("recall --mode %s --as-of 2030 应能看到 fixture 会话", mode)
+		}
+	}
+}
+
 // TestRecallTemporalRerankDefaultOff 时间方向重排默认关闭：
 // 不带旋钮时带时间词的查询顺序与不带时间词时一致（八套/在册集无回归的前提）。
 func TestRecallTemporalRerankDefaultOff(t *testing.T) {
