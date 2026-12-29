@@ -80,9 +80,11 @@ func TestRecallAsOfMatchesFactLsAt(t *testing.T) {
 	if n := hitsAt("2026-08"); n != 0 {
 		t.Fatalf("as-of=2026-08 应看不到 9/10 的 fixture 会话，得到 %d 条", n)
 	}
-	// 非法值两边都报错（不是静默按 0 处理）
-	if _, err := runCLI(t, "recall", q, "--db", dbPath, "--as-of", "不是时间"); err == nil {
-		t.Fatal("非法 --as-of 应报错")
+	// 非法值两边都报错（不是静默按 0 处理），且错误来自 parseWhen
+	if out, err := runCLI(t, "recall", q, "--db", dbPath, "--as-of", "不是时间"); err == nil {
+		t.Fatalf("非法 --as-of 应报错：%s", out)
+	} else if !strings.Contains(err.Error(), "看不懂的时间") {
+		t.Fatalf("错误应来自 parseWhen（看不懂的时间），实际：%v", err)
 	}
 }
 

@@ -413,6 +413,8 @@ func TestInjectFilterFileReplay(t *testing.T) {
 	}
 	if out, err := runCLI(t, "inject", "--filter-file", path, "--hook", "bogus"); err == nil {
 		t.Fatalf("--filter-file + 非法 --hook 应报错：%s", out)
+	} else if !strings.Contains(err.Error(), "--hook 只能是") {
+		t.Fatalf("错误应来自 --hook 白名单校验（--hook 只能是），实际：%v", err)
 	}
 }
 
@@ -511,11 +513,15 @@ func TestInjectAsOfFiltersHits(t *testing.T) {
 	}
 	if out, err := runCLI(t, "inject", q, "--db", dbPath, "--as-of", "不是时间"); err == nil {
 		t.Fatalf("非法 --as-of 应报错：%s", out)
+	} else if !strings.Contains(err.Error(), "看不懂的时间") {
+		t.Fatalf("错误应来自 parseWhen（看不懂的时间），实际：%v", err)
 	}
 	// 参数校验不依赖输入形态：空输入早退与预过滤 skip 早退之前就要报非法 --as-of
 	// （2026-12-29 审查 low：以前校验在早退之后，非法时间静默成功）。
 	if out, err := runCLIStdin(t, "", "inject", "", "--db", dbPath, "--as-of", "不是时间"); err == nil {
 		t.Fatalf("空输入 + 非法 --as-of 也应报错：%s", out)
+	} else if !strings.Contains(err.Error(), "看不懂的时间") {
+		t.Fatalf("错误应来自 parseWhen（看不懂的时间），实际：%v", err)
 	}
 	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--as-of", "不是时间"); err == nil {
 		t.Fatalf("skip 路径上的非法 --as-of 也应报错：%s", out)
