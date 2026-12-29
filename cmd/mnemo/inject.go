@@ -89,6 +89,17 @@ func injectCmd() *cobra.Command {
 			if !cmd.Flags().Changed("budget") {
 				budget = envIntDefault("MNEMO_INJECT_BUDGET_BYTES", budget)
 			}
+			// P5：--as-of 与 `fact ls --at` 用同一个 parseWhen（日期格式与边界口径一致）。
+			// 同样要在 skip 早退**之前**解析：参数校验不该看这条输入走没走到召回，
+			// 否则被预过滤拦下的输入配非法 --as-of 会静默成功（2026-12-29 审查 low）。
+			var asOfMS int64
+			if asOf != "" {
+				ms, perr := parseWhen(asOf)
+				if perr != nil {
+					return perr
+				}
+				asOfMS = ms
+			}
 			// 探针输入预过滤（阶段 1，2026-12-17）：harness 钩子每轮都递东西进来，其中一块
 			// 根本不是人在说话（'}'、粘贴的 git 命令、'Task: 审查范围是…'、file.go: sym:123）。
 			// 这类输入结构上打不出词法命中，却每条都在 query_log 留一行 result_n=0 ——
@@ -145,14 +156,6 @@ func injectCmd() *cobra.Command {
 			tokenBudget := 0
 			if envIntDefault("MNEMO_INJECT_AB_MODE", 0) == 1 {
 				tokenBudget = envIntDefault("MNEMO_INJECT_TOKEN_BUDGET", 0)
-			}
-			// P5：--as-of 与 `fact ls --at` 用同一个 parseWhen（日期格式与边界口径一致）。
-			var asOfMS int64
-			if asOf != "" {
-				asOfMS, err = parseWhen(asOf)
-				if err != nil {
-					return err
-				}
 			}
 			r, err := runInjectQuery(cmd.Context(), db, injectOpts{
 				Query: q, Budget: budget, Limit: limit, MinScore: minScore,

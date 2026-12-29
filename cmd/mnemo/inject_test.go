@@ -502,6 +502,14 @@ func TestInjectAsOfFiltersHits(t *testing.T) {
 	if out, err := runCLI(t, "inject", q, "--db", dbPath, "--as-of", "不是时间"); err == nil {
 		t.Fatalf("非法 --as-of 应报错：%s", out)
 	}
+	// 参数校验不依赖输入走没走到召回：被探针预过滤拦下的 skip 路径同样要报非法 --as-of
+	// （2026-12-29 审查 low：skip 早退在解析之前，非法时间静默成功）。
+	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--as-of", "不是时间"); err == nil {
+		t.Fatalf("skip 路径上的非法 --as-of 也应报错：%s", out)
+	}
+	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--as-of", "2026-09"); err != nil {
+		t.Fatalf("skip 路径上的合法 --as-of 应照常静默跳过：%v\n%s", err, out)
+	}
 }
 
 // TestInjectBudgetEnvAndSkipPath MNEMO_INJECT_BUDGET_BYTES 的入口与优先级：
