@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"strings"
 )
 
@@ -32,11 +33,13 @@ type QuoteSuggestion struct {
 // min: 覆盖率下限（0.7 = 正文里七成的二字组要出现在那条事件里）。低于它的不给 ——
 // 硬凑一句"看起来相关"的原话，比没有引文更坏（核验会通过，但核的是错的证据）。
 func (d *DB) SuggestQuotes(limit int, min float64) ([]QuoteSuggestion, error) {
-	if limit <= 0 {
-		limit = 500
+	// limit / min 越界不再静默换成默认值（500 / 0.7）：调用方打印的「下限 %.2f」
+	// 与实际过滤口径必须一致，否则输出在撒谎。
+	if limit < 1 {
+		return nil, fmt.Errorf("limit 必须 >= 1，拿到 %d", limit)
 	}
 	if min <= 0 || min > 1 {
-		min = 0.7
+		return nil, fmt.Errorf("min（覆盖率下限）必须在 (0,1] 内，拿到 %g", min)
 	}
 	notes, err := d.r[0].Query(`SELECT `+noteCols+` FROM notes
 		WHERE state IN ('accepted','provisional','pending') AND (quote IS NULL OR quote = '')

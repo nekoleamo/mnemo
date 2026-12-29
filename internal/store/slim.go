@@ -87,7 +87,8 @@ var slimTriggersByName = map[string]string{
 // events_trgm 建回来也永远不进料(子串路恒空且不报错)。反序执行就会得到这个假象。
 func (d *DB) SlimIndex() error {
 	if d.ro || d.w == nil {
-		return fmt.Errorf("SlimIndex: 需要读写连接")
+		// 统一成 ErrReadOnly（同包写方法同一个口径），附上「需要读写连接」的成因
+		return fmt.Errorf("SlimIndex: %w（需要读写连接）", ErrReadOnly)
 	}
 	// 已瘦身就什么都不做（见上面的注释：这是 Open 路径上的常见调用）。
 	// “已瘦身”包括三条触发器都在且都是无 trgm 版：只判表的话，丢了一条触发器之后

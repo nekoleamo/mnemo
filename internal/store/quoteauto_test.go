@@ -112,3 +112,23 @@ func TestSuggestQuotesIncludesPending(t *testing.T) {
 	}
 	t.Fatalf("pending 笔记 #%d 也该拿到引文建议：%+v", id, sugs)
 }
+
+// TestSuggestQuotesRejectsBadArgs limit < 1 / min 越界不再静默换成默认值（500 / 0.7）：
+// CLI 打印的「下限 %.2f」必须就是实际过滤用的那个数，静默替换会让输出撒谎。
+func TestSuggestQuotesRejectsBadArgs(t *testing.T) {
+	db, _ := quoteFixture(t)
+	for _, bad := range []int{0, -1} {
+		if _, err := db.SuggestQuotes(bad, 0.7); err == nil || !strings.Contains(err.Error(), "limit 必须 >= 1") {
+			t.Fatalf("SuggestQuotes(%d, 0.7) 应报 limit 越界，得到 %v", bad, err)
+		}
+	}
+	for _, bad := range []float64{0, -0.5, 1.5, 2} {
+		if _, err := db.SuggestQuotes(10, bad); err == nil || !strings.Contains(err.Error(), "min") {
+			t.Fatalf("SuggestQuotes(10, %v) 应报 min 越界，得到 %v", bad, err)
+		}
+	}
+	// 合法边界：min=1.0 允许（只给逐字相同的）
+	if _, err := db.SuggestQuotes(10, 1.0); err != nil {
+		t.Fatalf("min=1.0 是合法边界：%v", err)
+	}
+}

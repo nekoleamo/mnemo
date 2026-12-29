@@ -134,7 +134,8 @@ func (d *DB) UpsertSource(s Source) error {
 // LoadCursor 读某源上次成功索引的游标。
 func (d *DB) LoadCursor(sourceID string) (string, error) {
 	var c sql.NullString
-	err := d.w.QueryRow(`SELECT cursor_json FROM sources WHERE id = ?1`, sourceID).Scan(&c)
+	// 读路径走读连接：d.w 在只读句柄（MCP 常驻进程默认）上是 nil，会 nil 解引用 panic。
+	err := d.r[0].QueryRow(`SELECT cursor_json FROM sources WHERE id = ?1`, sourceID).Scan(&c)
 	if err != nil {
 		return "", err
 	}
@@ -355,7 +356,8 @@ func nullIfEmpty(s string) any {
 // MaxTurnIdx 读某会话已入库的最大轮次（增量索引时接着编号）。
 func (d *DB) MaxTurnIdx(sessionID string) (int, error) {
 	var n int
-	err := d.w.QueryRow(`SELECT COALESCE(MAX(turn_idx), 0) FROM events WHERE session_id = ?1`, sessionID).Scan(&n)
+	// 读路径走读连接（同上：只读句柄上 d.w 是 nil）
+	err := d.r[0].QueryRow(`SELECT COALESCE(MAX(turn_idx), 0) FROM events WHERE session_id = ?1`, sessionID).Scan(&n)
 	return n, err
 }
 

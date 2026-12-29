@@ -53,6 +53,14 @@ func noteQuoteCmd() *cobra.Command {
 					return err
 				}
 			}
+			// 非 --batch 的 --limit < 1 与越界的 --min 也不能静默换成默认值：
+			// 下面输出的「下限 %.2f」必须就是实际过滤用的那个数。
+			if limit < 1 {
+				return fmt.Errorf("--limit 必须 >= 1，拿到 %d", limit)
+			}
+			if minCov <= 0 || minCov > 1 {
+				return fmt.Errorf("--min（覆盖率下限）必须在 (0,1] 内，拿到 %g", minCov)
+			}
 			sugs, err := db.SuggestQuotes(limit, minCov)
 			if err != nil {
 				return err

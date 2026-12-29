@@ -552,6 +552,9 @@ func noteReviewCmd() *cobra.Command {
 			defer db.Close()
 			out := cmd.OutOrStdout()
 			var pend []store.Note
+			if limit < 1 {
+				return fmt.Errorf("--limit 必须 >= 1，拿到 %d", limit)
+			}
 			if acceptedMode {
 				cut, cerr := parseSince(olderThan)
 				if cerr != nil {

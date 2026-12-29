@@ -66,8 +66,9 @@ func sessionsLsCmd(dbPath *string) *cobra.Command {
 				return err
 			}
 			defer db.Close()
-			if limit <= 0 {
-				limit = 20
+			// 越界值直接报错，不静默换成默认 20（否则输出条数与用户给的 --limit 对不上）
+			if limit < 1 {
+				return fmt.Errorf("--limit 必须 >= 1，拿到 %d", limit)
 			}
 			var sinceMS int64
 			if since != "" {
@@ -191,8 +192,8 @@ func sessionsShowCmd(dbPath *string) *cobra.Command {
 			}
 			meta.Short = shortSession(meta.ID)
 			meta.When = agoText(meta.StartedAt)
-			if limit <= 0 {
-				limit = 50
+			if limit < 1 {
+				return fmt.Errorf("--limit 必须 >= 1，拿到 %d", limit)
 			}
 			type evRow struct {
 				ID    int64  `json:"id"`

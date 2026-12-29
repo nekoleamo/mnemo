@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,8 +50,10 @@ func (i NoteIssue) Hard() bool { return i.Code != "unverified" }
 // root 是"路径类结论按哪个目录解析"（调用方给 cwd 或 --root）。库里的 project 存的是归一化
 // 后的短名（`mnemo` 而不是 `/Users/x/mnemo`），所以不能拿它当根 —— 见 missingPaths。
 func (d *DB) AuditNotes(limit int, root string) ([]NoteIssue, error) {
-	if limit <= 0 {
-		limit = 200
+	// limit < 1 不再静默回落默认值：调用方拿 0/负数（典型是 --limit 0）时，
+	// 它打印/JSON 里的条数会与实际扫描的条数不符。
+	if limit < 1 {
+		return nil, fmt.Errorf("limit 必须 >= 1，拿到 %d", limit)
 	}
 	rows, err := d.r[0].Query(`SELECT id, project, kind, state, COALESCE(text,''), COALESCE(source_session,''),
 		COALESCE(quote,''), COALESCE(verified_at,0), COALESCE(source_foreign,0)
@@ -306,8 +309,8 @@ func (d *DB) NoteQuoteOK(id int64) (bool, error) {
 // 不做"对不上就作废"：引文对不上有很多原因（来源事件被编辑过、结论是后来改写的），
 // 自动降级会把"人写的正确结论"误杀。这一步只负责把"核对过"记下来，作废仍是人的决定。
 func (d *DB) RecheckQuotes(limit int) (int, []int64, error) {
-	if limit <= 0 {
-		limit = 200
+	if limit < 1 {
+		return 0, nil, fmt.Errorf("limit 必须 >= 1，拿到 %d", limit)
 	}
 	// accepted 与 provisional 都要核：provisional 也以半权重参与召回，引文对不上同样是隐患。
 	notes, err := d.ListNotes("", "", "accepted", limit)

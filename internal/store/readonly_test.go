@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -164,11 +165,57 @@ func TestReadOnlyWriteGuards(t *testing.T) {
 		{"SetSyncOrigin", func(db *DB) error { err := db.SetSyncOrigin("me"); return err }},
 		{"ImportFact", func(db *DB) error { _, err := db.ImportFact(Fact{}); return err }},
 		{"RebuildSessionTitles", func(db *DB) error { _, err := db.RebuildSessionTitles(); return err }},
+		{"SaveVectors", func(db *DB) error { err := db.SaveVectors("m", nil); return err }},
+		{"SlimIndex", func(db *DB) error { err := db.SlimIndex(); return err }},
 		{"SaveVectorsPartial", func(db *DB) error { err := db.SaveVectorsPartial("m", nil, false); return err }},
 	}
 	for _, tc := range cases {
 		if err := tc.call(db); !errors.Is(err, ErrReadOnly) {
 			t.Fatalf("只读句柄上 %s 应报 ErrReadOnly，得到 %v", tc.name, err)
 		}
+	}
+}
+
+// TestReadOnlyReadPathsUseReadConn 读方法不许走写连接 d.w（只读句柄上它是 nil，会 panic）：
+// LoadCursor / MaxTurnIdx 以前直接 d.w.QueryRow，只读句柄（MCP 常驻进程默认打开方式）一调就崩。
+func TestReadOnlyReadPathsUseReadConn(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mnemo.db")
+	w, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.UpsertSource(Source{ID: "src1", Kind: "jsonl", Root: "/tmp"}); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	if err := w.SaveCursor("src1", `{"cursor":"c1"}`); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	if err := w.UpsertSession(SessionRow{ID: "s1", SourceID: "src1", Harness: "pi", Project: "/tmp/p"}); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	if _, err := w.InsertEvents([]EventRow{{SessionID: "s1", TurnIdx: 3, TS: 1, Role: "user", Kind: "turn", Text: "x"}}); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	w.Close()
+
+	db, err := OpenRead(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cur, err := db.LoadCursor("src1")
+	if err != nil {
+		t.Fatalf("只读句柄上 LoadCursor 不该 panic/报错：%v", err)
+	}
+	if !strings.Contains(cur, "c1") {
+		t.Fatalf("LoadCursor 应读回游标，得到 %q", cur)
+	}
+	if n, err := db.MaxTurnIdx("s1"); err != nil || n != 3 {
+		t.Fatalf("只读句柄上 MaxTurnIdx 应读回 3，得到 %d %v", n, err)
 	}
 }

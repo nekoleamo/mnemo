@@ -299,3 +299,24 @@ func TestAuditResolvesShortSessionID(t *testing.T) {
 	}
 	_ = sid
 }
+
+// TestAuditLimitRejected limit < 1 不再被静默夹成默认 200：调用方拿到错误，
+// 不会出现「JSON 里 checked_limit:0、实际扫了 200 条」这种自相矛盾的输出。
+func TestAuditLimitRejected(t *testing.T) {
+	db := declTestDB(t)
+	for _, bad := range []int{0, -1, -100} {
+		if _, err := db.AuditNotes(bad, ""); err == nil || !strings.Contains(err.Error(), "limit 必须 >= 1") {
+			t.Fatalf("AuditNotes(%d) 应报 limit 越界，得到 %v", bad, err)
+		}
+		if _, _, err := db.RecheckQuotes(bad); err == nil || !strings.Contains(err.Error(), "limit 必须 >= 1") {
+			t.Fatalf("RecheckQuotes(%d) 应报 limit 越界，得到 %v", bad, err)
+		}
+	}
+	// 合法值照常工作（确认上面的错误来自校验，不是查询坏了）
+	if _, err := db.AuditNotes(1, ""); err != nil {
+		t.Fatalf("AuditNotes(1) 应正常：%v", err)
+	}
+	if _, _, err := db.RecheckQuotes(1); err != nil {
+		t.Fatalf("RecheckQuotes(1) 应正常：%v", err)
+	}
+}

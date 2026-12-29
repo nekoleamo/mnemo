@@ -56,17 +56,30 @@ func noteVerifyCmd() *cobra.Command {
 					return err
 				}
 			}
+			// 非 --batch 的 --limit < 1 也不能静默回落默认条数（否则 JSON 的 checked_limit 与实际扫描不符）
+			if limit < 1 {
+				return fmt.Errorf("--limit 必须 >= 1，拿到 %d", limit)
+			}
 			if recheck && batch && !apply {
+				if jsonOut {
+					return json.NewEncoder(out).Encode(map[string]any{
+						"dry_run": true, "recheck": true, "checked_limit": limit,
+					})
+				}
 				fmt.Fprintf(out, "批量预演：将重跑引文核验（上限 %d 条，dry-run，未写库）；确认后加 --apply\n", limit)
 				return nil
 			}
+			rechecked := 0
 			if recheck {
 				// 只把"引文对得上"的标成已核验：不改正文、不改状态 —— 核验是记一笔，不是篡改结论。
 				n, _, err := db.RecheckQuotes(limit)
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(out, "已核验 %d 条（引文在来源会话里逐字命中）；引文对不上的仍然留在清单里\n", n)
+				rechecked = n
+				if !jsonOut {
+					fmt.Fprintf(out, "已核验 %d 条（引文在来源会话里逐字命中）；引文对不上的仍然留在清单里\n", n)
+				}
 				if n > 0 && !jsonOut {
 					return nil // 只核验不列清单：没有新可疑项时不必再刷一遍
 				}
@@ -81,22 +94,30 @@ func noteVerifyCmd() *cobra.Command {
 				return err
 			}
 			if jsonOut {
-				if err := json.NewEncoder(out).Encode(map[string]any{
-					"checked_limit": limit, "issues": issues, "n": len(issues),
-				}); err != nil {
+				// JSON 保持全量（GUI 自己分档）；issues 必须是 [] 而不是 null（空结果也是合法 JSON 文档）
+				if issues == nil {
+					issues = []store.NoteIssue{}
+				}
+				payload := map[string]any{"checked_limit": limit, "issues": issues, "n": len(issues)}
+				if recheck {
+					payload["rechecked"] = rechecked
+				}
+				if err := json.NewEncoder(out).Encode(payload); err != nil {
 					return err
 				}
+				hard, _ := splitIssues(issues)
+				if len(hard) > 0 {
+					return errStatus{len(hard)}
+				}
+				return nil
 			}
 			hard, soft := splitIssues(issues)
-			if jsonOut {
-				// JSON 保持全量（GUI 自己分档），但把两档数也给出来
-				_ = hard
-				_ = soft
-			} else if len(hard) == 0 && len(soft) == 0 {
+			switch {
+			case len(hard) == 0 && len(soft) == 0:
 				fmt.Fprintf(out, "✓ 没有发现可疑结论（最近 %d 条 accepted/provisional）\n", limit)
-			} else if len(hard) == 0 {
+			case len(hard) == 0:
 				fmt.Fprintf(out, "✓ 没有对不上现实的结论（最近 %d 条里）\n", limit)
-			} else {
+			default:
 				fmt.Fprintf(out, "⚠ %d 条结论对不上现实（最近 %d 条里）：\n\n", len(hard), limit)
 				for _, it := range hard {
 					fmt.Fprintf(out, "  #%d [%s] %s · %s\n", it.NoteID, it.Code, it.Project, it.Kind)

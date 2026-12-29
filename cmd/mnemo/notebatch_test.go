@@ -296,3 +296,50 @@ func TestNoteBatchWithConcurrentWriter(t *testing.T) {
 	}
 	db.Close()
 }
+
+// TestLimitFlagRejectedAcrossCmds 同类扫到的其它 --limit 静默夹值点：
+// note quote / note review --accepted / sessions ls / sessions show 的 --limit < 1 都直接报错，
+// 不再静默换成默认值（那样输出条数与用户给的 flag 对不上）。
+func TestLimitFlagRejectedAcrossCmds(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	seedBatchNotes(t, dbPath)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sid string
+	if err := db.R().QueryRow(`SELECT id FROM sessions LIMIT 1`).Scan(&sid); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	cases := [][]string{
+		{"note", "quote"},
+		{"note", "review", "--accepted", "--older-than", "90d", "--dry"},
+		{"sessions", "ls"},
+		{"sessions", "show", sid},
+	}
+	for _, base := range cases {
+		t.Run(strings.Join(base, " "), func(t *testing.T) {
+			full := append(append([]string{}, base...), "--limit", "0", "--db", dbPath)
+			out, err := runCLI(t, full...)
+			if err == nil || !strings.Contains(err.Error(), "--limit") {
+				t.Fatalf("%s --limit 0 应报错并点出 flag：err=%v\n%s", strings.Join(base, " "), err, out)
+			}
+			// 合法值照常工作
+			ok := append(append([]string{}, base...), "--limit", "5", "--db", dbPath)
+			if out, err := runCLI(t, ok...); err != nil {
+				t.Fatalf("%s --limit 5 应正常：%v\n%s", strings.Join(base, " "), err, out)
+			}
+		})
+	}
+
+	// note quote --min 越界同样报错（不再静默换成 0.7，否则输出的「下限」与实际不符）
+	for _, bad := range []string{"0", "-0.5", "1.5"} {
+		out, err := runCLI(t, "note", "quote", "--min", bad, "--db", dbPath)
+		if err == nil || !strings.Contains(err.Error(), "--min") {
+			t.Fatalf("note quote --min %s 应报错：err=%v\n%s", bad, err, out)
+		}
+	}
+}

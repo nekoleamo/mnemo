@@ -232,3 +232,65 @@ func TestNoteVerifyRecheck(t *testing.T) {
 		t.Fatal("没写回 verified_at")
 	}
 }
+
+// TestNoteVerifyLimitAndJSONContract three contract points of `note verify`:
+//
+//  1. --limit < 1 must error (not silently fall back to 200 while JSON reports checked_limit:0);
+//  2. --recheck --batch --json (dry-run) must emit a parseable JSON document, not plain text;
+//  3. --recheck --json stdout must be one JSON document (no prose line before it) and
+//     "issues" must be [] rather than null when there is nothing suspicious.
+func TestNoteVerifyLimitAndJSONContract(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+
+	// 1) --limit < 1 直接报错，不静默回落
+	for _, bad := range []string{"0", "-1"} {
+		out, err := runCLI(t, "note", "verify", "--db", dbPath, "--limit", bad)
+		if err == nil || !strings.Contains(err.Error(), "--limit") {
+			t.Fatalf("note verify --limit %s 应报错并点出 flag：err=%v\n%s", bad, err, out)
+		}
+		out, err = runCLI(t, "note", "verify", "--db", dbPath, "--limit", bad, "--json")
+		if err == nil {
+			t.Fatalf("note verify --limit %s --json 也应报错：\n%s", bad, out)
+		}
+	}
+
+	// 2) --recheck --batch --json 干跑分支必须是 JSON
+	out, err := runCLI(t, "note", "verify", "--recheck", "--batch", "--json", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("recheck --batch --json dry-run: %v\n%s", err, out)
+	}
+	var dry struct {
+		DryRun       bool `json:"dry_run"`
+		CheckedLimit int  `json:"checked_limit"`
+	}
+	if jerr := json.Unmarshal([]byte(out), &dry); jerr != nil {
+		t.Fatalf("--recheck --batch --json 干跑输出不是单个 JSON 文档：%v\n%s", jerr, out)
+	}
+	if !dry.DryRun || dry.CheckedLimit < 1 {
+		t.Fatalf("干跑 JSON 应含 dry_run=true 与合法 checked_limit：%+v", dry)
+	}
+
+	// 3) --recheck --json：stdout 必须整体可解析（不能先打一行中文），且 issues 不是 null
+	out, err = runCLI(t, "note", "verify", "--db", dbPath, "--recheck", "--json")
+	if err != nil {
+		t.Fatalf("verify --recheck --json: %v\n%s", err, out)
+	}
+	var res struct {
+		CheckedLimit int               `json:"checked_limit"`
+		Rechecked    *int              `json:"rechecked"`
+		Issues       []store.NoteIssue `json:"issues"`
+		N            int               `json:"n"`
+	}
+	if jerr := json.Unmarshal([]byte(out), &res); jerr != nil {
+		t.Fatalf("verify --recheck --json 应是单个可解析 JSON（不能混纯文本）：%v\n%s", jerr, out)
+	}
+	if res.Issues == nil {
+		t.Fatalf("issues 应为 [] 而不是 null：\n%s", out)
+	}
+	if res.Rechecked == nil {
+		t.Fatalf("--recheck 时应带出 rechecked 计数：\n%s", out)
+	}
+	if res.CheckedLimit < 1 {
+		t.Fatalf("checked_limit 应与实际扫描条数一致（>=1）：%d", res.CheckedLimit)
+	}
+}
