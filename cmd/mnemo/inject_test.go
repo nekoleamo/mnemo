@@ -133,7 +133,10 @@ func TestInjectProbeFilterWiring(t *testing.T) {
 	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--min-score", "0"); err != nil {
 		t.Fatalf("inject cli: %v\n%s", err, out)
 	}
-	raw, _ = os.ReadFile(fb)
+	raw, err = os.ReadFile(fb)
+	if err != nil {
+		t.Fatalf("读 feedback.jsonl 失败（不能吞 err）：%v", err)
+	}
 	if !strings.Contains(string(raw), `"kind":"inject"`) || strings.Contains(string(raw), "inject_skip") {
 		t.Fatalf("手动跑不该被过滤：%s", raw)
 	}
@@ -143,7 +146,10 @@ func TestInjectProbeFilterWiring(t *testing.T) {
 	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--no-probe-filter", "--min-score", "0"); err != nil {
 		t.Fatalf("inject off: %v\n%s", err, out)
 	}
-	raw, _ = os.ReadFile(fb)
+	raw, err = os.ReadFile(fb)
+	if err != nil {
+		t.Fatalf("读 feedback.jsonl 失败（不能吞 err）：%v", err)
+	}
 	if strings.Contains(string(raw), "inject_skip") {
 		t.Fatalf("--no-probe-filter 之后不该再过滤：%s", raw)
 	}
@@ -154,7 +160,10 @@ func TestInjectProbeFilterWiring(t *testing.T) {
 	if out, err := runCLI(t, "inject", "}", "--db", dbPath, "--hook", "per_turn", "--min-score", "0"); err != nil {
 		t.Fatalf("inject env: %v\n%s", err, out)
 	}
-	raw, _ = os.ReadFile(fb)
+	raw, err = os.ReadFile(fb)
+	if err != nil {
+		t.Fatalf("读 feedback.jsonl 失败（不能吞 err）：%v", err)
+	}
 	if strings.Contains(string(raw), "inject_skip") {
 		t.Fatalf("MNEMO_INJECT_FILTER=0 之后不该再过滤：%s", raw)
 	}

@@ -111,6 +111,9 @@ func dump(t *testing.T, db *store.DB) []string {
 			itoa(started), itoa(ended), itoa(int64(turns)), title}, "|"))
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 sessions 失败（不能吞 rows.Err）：%v", err)
+	}
 
 	evs, err := db.R().Query(`SELECT session_id, turn_idx, ts, role, kind, text, COALESCE(tool_name,''),
 		COALESCE(path,''), COALESCE(exit_code,-999) FROM events

@@ -188,7 +188,10 @@ func TestKilledRerankWarnedWithoutHome(t *testing.T) {
 	}
 }
 
-// runDoctorJSON 跑一次 `doctor --json`，返回 problems 数与全部 ⚠ 行正文（保留重数）。
+// runDoctorRows 跑一次 `doctor --json`，返回 problems 数与全部分类行（checkRow，保留 level 与重数）。
+//
+// 为什么返回全量行而不是只返回 ⚠ 正文：info 行（如「注入钩子未安装」「家目录不可解析」）
+// 也要能按重数断言；⚠ 正文由 warnTexts 从行里挑。
 //
 // 为什么不用整段输出做子串/Count 断言：空库 doctor 本就因缺源/0 事件/0 会话非零退出，
 // 而开发机上还可能多出与 kill 无关的 ⚠（如 embedding 目标没配），
@@ -396,8 +399,9 @@ func TestEntryChecksRunInEmptyDB(t *testing.T) {
 	if n := len(rowsWith(noHomeRows, "warn", "手工旧版")); n != 0 {
 		t.Fatalf("HOME 不可解析时钩子体检已跳过，不该再出「手工旧版」⚠，实际 %d 次：%+v", n, noHomeRows)
 	}
-	if noHomeProblems > killedProblems {
-		t.Fatalf("HOME 不可解析只应少报（跳过钩子体检），problems 不该增加：之前 %d，现在 %d",
+	// 精确口径：HOME="" 只少掉「手工旧版」那一条 ⚠（上文已钉死它恰好 +1），别的 ⚠ 一条都不该多
+	if noHomeProblems != killedProblems-1 {
+		t.Fatalf("HOME 不可解析时 problems 应恰好少一条（跳过钩子体检）：之前 %d，现在 %d",
 			killedProblems, noHomeProblems)
 	}
 }
@@ -511,6 +515,21 @@ func TestCapKillWritePathStatusAndUIUndertoned(t *testing.T) {
 	if strings.Contains(err.Error(), "MNEMO_CAP_MCP_REMEMBER") {
 		t.Fatalf("没关总开关不该提开关名：%v", err)
 	}
+	// 边界（low）：库内档位是 pro、但 MNEMO_TIER=base 覆盖成 base —— 提示里的档位必须说「当前 base」
+	// （旧实现用 db.Tier() 会说成 pro，与真实生效档位不符；2026-12-30 审查 · model.go:315）。
+	t.Setenv("MNEMO_TIER", "")
+	if err := db.MetaSet("tier", "pro"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_TIER", "base")
+	_, err = capPing(context.Background(), db, "mcp-remember", time.Second)
+	if err == nil {
+		t.Fatal("MNEMO_TIER=base 覆盖库内 pro 档时探活应报档位提示")
+	}
+	if !strings.Contains(err.Error(), "只在 pro 档可用（当前 base）") {
+		t.Fatalf("档位提示应按生效档位（MNEMO_TIER=base）说，不能报库内 tier=pro：%v", err)
+	}
+
 	// 恢复 pro 档给后面的体检步骤用
 	if err := db.MetaSet("tier", "pro"); err != nil {
 		t.Fatal(err)

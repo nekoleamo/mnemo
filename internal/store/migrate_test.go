@@ -103,6 +103,9 @@ func TestSchemaFresh(t *testing.T) {
 		views = append(views, name)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 sqlite_master 失败（不能吞 rows.Err）：%v", err)
+	}
 	if len(views) == 0 {
 		t.Fatal("v_source_health 是唯一要留的视图，怎么一个都没了")
 	}
@@ -160,13 +163,22 @@ func TestSchemaFresh(t *testing.T) {
 	}
 	if trig != 9 {
 		names := []string{}
-		rows, _ := db.R().Query(`SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name`)
+		rows, err := db.R().Query(`SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name`)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for rows.Next() {
 			var n string
-			_ = rows.Scan(&n)
+			if err := rows.Scan(&n); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
 			names = append(names, n)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("遍历触发器失败（不能吞 rows.Err）：%v", err)
+		}
 		sort.Strings(names)
 		t.Fatalf("FTS 触发器应齐 9 支，得到 %d：%s", trig, strings.Join(names, ","))
 	}

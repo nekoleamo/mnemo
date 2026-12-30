@@ -898,6 +898,9 @@ func TestCoverageFilter(t *testing.T) {
 			}
 			out = append(out, id)
 		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("遍历 events 失败（不能吞 rows.Err）：%v", err)
+		}
 		return out
 	}
 	t1, t2 := eventsOf("t1"), eventsOf("t2")

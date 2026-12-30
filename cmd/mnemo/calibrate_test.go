@@ -148,13 +148,22 @@ func TestCalibrateApplyWritesDB(t *testing.T) {
 		}
 	}
 	var sids []string
-	rows, _ := db.R().Query(`SELECT id FROM sessions ORDER BY id`)
+	rows, err := db.R().Query(`SELECT id FROM sessions ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for rows.Next() {
 		var id string
-		_ = rows.Scan(&id)
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
 		sids = append(sids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 sessions 失败（不能吞 rows.Err）：%v", err)
+	}
 	db.Close()
 
 	dir := t.TempDir()
@@ -369,13 +378,22 @@ func TestCalibrateVetoSetRefusesApply(t *testing.T) {
 		}
 	}
 	var sids []string
-	rows, _ := db.R().Query(`SELECT id FROM sessions ORDER BY id`)
+	rows, err := db.R().Query(`SELECT id FROM sessions ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for rows.Next() {
 		var id string
-		_ = rows.Scan(&id)
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
 		sids = append(sids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 sessions 失败（不能吞 rows.Err）：%v", err)
+	}
 	db.Close()
 
 	dir := t.TempDir()
@@ -470,13 +488,22 @@ func TestCalibrateDefaultVetoApplies(t *testing.T) {
 		}
 	}
 	var sids []string
-	rows, _ := db.R().Query(`SELECT id FROM sessions ORDER BY id`)
+	rows, err := db.R().Query(`SELECT id FROM sessions ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for rows.Next() {
 		var id string
-		_ = rows.Scan(&id)
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
 		sids = append(sids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 sessions 失败（不能吞 rows.Err）：%v", err)
+	}
 	db.Close()
 
 	dir := t.TempDir()
@@ -588,13 +615,22 @@ func TestCalibrateVetoInSearchSearch(t *testing.T) {
 		}
 	}
 	var sids []string
-	rows, _ := db.R().Query(`SELECT id FROM sessions ORDER BY id`)
+	rows, err := db.R().Query(`SELECT id FROM sessions ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for rows.Next() {
 		var id string
-		_ = rows.Scan(&id)
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
 		sids = append(sids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 sessions 失败（不能吞 rows.Err）：%v", err)
+	}
 	db.Close()
 
 	dir := t.TempDir()

@@ -133,7 +133,10 @@ func TestDBBackupConsistentAndPrunes(t *testing.T) {
 			t.Fatalf("第 %d 次备份失败：%v", i+2, err)
 		}
 	}
-	ents, _ = os.ReadDir(dir)
+	ents, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("读备份目录失败（不能吞 err）：%v", err)
+	}
 	var backs int
 	for _, e := range ents {
 		if strings.HasPrefix(e.Name(), "mnemo-v") && strings.HasSuffix(e.Name(), ".db") {
@@ -148,5 +151,40 @@ func TestDBBackupConsistentAndPrunes(t *testing.T) {
 	}
 	if _, err := os.Stat(rollback); err != nil {
 		t.Fatal("迁移前快照（回滚点）被 db backup 的保留策略删了")
+	}
+}
+
+// TestDoctorEmptyDBReportsSchemaDrift 空库（0 会话）也必须报 schema 漂移与库级体检。
+//
+// 为什么单独钉（2026-12-30 审查 · class=kill-warn-dropped 同根因）：dbLayerCheck 里的
+// checkSchemaDrift / checkNotesHealth / checkDocLayer 等只读 schema 与元数据，不依赖会话数；
+// 以前它们被 derivedGapCheck 的 `counts.Sessions > 0` 门住，实测空库 DROP TABLE
+// session_vectors 后 doctor 一声不吭，只能等召回悄悄变差。
+func TestDoctorEmptyDBReportsSchemaDrift(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_TIER", "")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	t.Setenv("MNEMO_RERANK_URL", "")
+	dbPath := filepath.Join(t.TempDir(), "empty.db")
+	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", "", "--claude-root", "", "--tier", "base"); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db := openTestDB(t, dbPath)
+	if _, err := db.W().Exec(`DROP TABLE session_vectors`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	problems, rows := runDoctorRows(t, dbPath)
+	if n := len(rowsWith(rows, "warn", "库缺 schema.sql 声明的")); n != 1 {
+		t.Fatalf("空库上 schema 漂移必须恰好报一条 ⚠（不能被 counts.Sessions > 0 门住），实际 %d 条：%+v", n, rows)
+	}
+	if n := len(rowsWith(rows, "info", "笔记 0 条")); n != 1 {
+		t.Fatalf("空库上库级体检（笔记/页/文档层）也要跑，应有「笔记 0 条」中性行一条，实际 %d 条：%+v", n, rows)
+	}
+	if problems == 0 {
+		t.Fatal("空库 + schema 漂移时 doctor problems 不该为 0")
 	}
 }

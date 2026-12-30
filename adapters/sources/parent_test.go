@@ -84,6 +84,9 @@ func TestIndexWritesParentID(t *testing.T) {
 		}
 		got[id] = struct{ proj, parent string }{proj, parent}
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 sessions 失败（不能吞 rows.Err）：%v", err)
+	}
 	child := got["01a00009-0000-7000-8000-000000000002"]
 	if child.parent != "01a00006-0000-7000-8000-000000000001" {
 		t.Fatalf("子会话的 parent_id 不对：%+v", child)

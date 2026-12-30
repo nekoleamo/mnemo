@@ -70,6 +70,11 @@ func vectorBuildCmd() *cobra.Command {
 			if rebuild && cmd.Flags().Changed("limit") && limit > 0 {
 				return fmt.Errorf("--rebuild 是全量重建，不能与 --limit 同用（要全量去掉 --limit，要部分别加 --rebuild）")
 			}
+			// --concurrency 只作用于 session 层（doc 层 docs.BuildVectors 只有 Batch/Limit）：
+			// 显式给了就必须说清，不能静默无效（2026-12-30 审查 · class=flag-silent-override）。
+			if kind == "doc" && cmd.Flags().Changed("concurrency") && conc > 0 {
+				return fmt.Errorf("--concurrency 只作用于 session 层；--kind doc 按文件串行建向量，去掉 --concurrency 再跑")
+			}
 			switch kind {
 			case "doc":
 				return buildDocVectors(cmd, db, url, model, batch, limit, timeout, force, rebuild)
@@ -139,7 +144,7 @@ func vectorBuildCmd() *cobra.Command {
 	c.Flags().StringVar(&url, "url", "", "embedding 服务地址（OpenAI 兼容；默认取库里的配置 / 环境变量 / 本机 18201）")
 	c.Flags().StringVar(&model, "model", "", "模型名（同上）")
 	c.Flags().IntVar(&batch, "batch", 16, "每批多少条")
-	c.Flags().IntVar(&conc, "concurrency", 0, "并发请求数（0=自动：本机 1、线上 4。见 docs/embedding-选型.md）")
+	c.Flags().IntVar(&conc, "concurrency", 0, "并发请求数（仅 session 层；0=自动：本机 1、线上 4。见 docs/embedding-选型.md）")
 	c.Flags().DurationVar(&timeout, "timeout", 120*time.Second, "单批请求超时")
 	c.Flags().IntVar(&limit, "limit", 0, "最多处理多少个会话 / 文件（0=全部）")
 	c.Flags().StringVar(&kind, "kind", "session", "哪一层：session（会话画像，默认）| doc（文档段）")

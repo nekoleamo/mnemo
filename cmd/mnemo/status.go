@@ -483,6 +483,7 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 	}
 
 	capLayerCheck(w, warn, ok, db)
+	dbLayerCheck(w, warn, ok, db)
 	if counts.Sessions > 0 {
 		derivedGapCheck(w, warn, ok, int(counts.Sessions), derivedGap, time.Duration(derivedStaleHours)*time.Hour, db)
 		// 评测成绩也当派生层看：它是"某时刻对某份语料"的快照，语料变了就不再代表现状
@@ -572,6 +573,30 @@ func capLayerCheck(out io.Writer, warn func(string, ...any), ok func(string, ...
 	checkSkill(out, warn, ok, home)
 }
 
+// dbLayerCheck 不依赖会话数据、只看库结构与元数据的体检项。
+//
+// 为什么从 derivedGapCheck 里搬出来（2026-12-30 审查 · class=kill-warn-dropped 同根因）：
+// 这些检查只读 schema / meta / 笔记 / 页 / 文档表，库里有 0 个会话（刚 init、只配了 MCP、
+// 或者 `session_vectors` 真丢了）时同样必须报 —— 以前它们被 `counts.Sessions > 0` 门住，
+// 空库上连「库缺 schema.sql 声明的对象」都不出（实测 DROP TABLE session_vectors 后 doctor
+// 一声不吭，只能等召回悄悄变差）。
+func dbLayerCheck(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	checkNotesHealth(out, warn, ok, db)
+	checkPagesHealth(out, warn, ok, db)
+	checkFactsHealth(out, warn, ok, db)
+	checkMemoryHealth(out, warn, ok, db)
+	checkDeepCacheHealth(out, ok, db)
+	checkDocLayer(out, warn, ok, db)
+	checkProjectNormalized(out, warn, ok, db)
+	checkRedactHealth(out, warn, ok, db)
+	checkDeadTables(out, warn, ok, db)
+	checkSchemaDrift(out, warn, db)
+	checkBinaryMismatch(out, warn, db)
+	// checkEntryChain / checkInjectHook / checkClaudeHook / checkSkill 只用家目录路径 +
+	// 环境变量，不依赖会话数据，由 capLayerCheck 在外层无条件调用（空库也跑）。
+	fmt.Fprintf(out, "· %s\n", maint.Status(db, time.Now()))
+}
+
 // derivedGapCheck 检查三个派生层的覆盖率与新鲜度。
 // 只在"这一层本来就在用"时检查（0 行 = 没启用，不当问题报）。
 func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, ...any),
@@ -640,11 +665,6 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	// 真正要抓的是"整层没了"（重建库后典型）和"只剩零头"。
 	// checkEmbedLayer / checkCapabilityHealth / checkRerankLayer 不依赖会话数据，
 	// 统一由 capLayerCheck 在外层无条件调用（库为空时也要报被总开关关掉的能力）。
-	checkNotesHealth(out, warn, ok, db)
-	checkPagesHealth(out, warn, ok, db)
-	checkFactsHealth(out, warn, ok, db)
-	checkMemoryHealth(out, warn, ok, db)
-	checkDeepCacheHealth(out, ok, db)
 	// 英文合成问（§62）：中文模板/doc2query prompt 让英文查询在 base 档没有"预先写好的说法"，
 	// base 英文复述只有 7/14/20（pro 42/50/52 全靠向量路）。有了这条数字，缺口才是可执行的。
 	if en, covered, enQ, err := db.EnglishCoverage(); err == nil && en > 0 {
@@ -666,15 +686,6 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 			ok("英文合成问 %d 条，覆盖 %d/%d 个英文会话%s", enQ, covered, en, hint)
 		}
 	}
-	checkDocLayer(out, warn, ok, db)
-	checkProjectNormalized(out, warn, ok, db)
-	checkRedactHealth(out, warn, ok, db)
-	checkDeadTables(out, warn, ok, db)
-	checkSchemaDrift(out, warn, db)
-	checkBinaryMismatch(out, warn, db)
-	// checkEntryChain / checkInjectHook / checkClaudeHook / checkSkill 只用家目录路径 +
-	// 环境变量，不依赖会话数据，由 capLayerCheck 在外层无条件调用（空库也跑）。
-	fmt.Fprintf(out, "· %s\n", maint.Status(db, time.Now()))
 	if n, builtAt, err := db.QueryCoverage("doc2query"); err == nil {
 		// 待补数必须与 `synth export` 的候选条件同源（store.Doc2QueryBacklog）——
 		// “报告缺 95 个”与“导出了 95 个”对不上就又是一个假数字。

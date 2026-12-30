@@ -99,6 +99,9 @@ func digest(t *testing.T, db *store.DB) string {
 		n++
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 events 失败（不能吞 rows.Err）：%v", err)
+	}
 	sess, err := db.R().Query(`SELECT id, COALESCE(project,''), COALESCE(cwd,''), started_at, ended_at,
 		turn_count, COALESCE(title,'') FROM sessions ORDER BY id`)
 	if err != nil {
