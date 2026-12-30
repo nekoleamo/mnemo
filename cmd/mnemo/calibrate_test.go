@@ -44,6 +44,9 @@ func TestCalibrateWritesRollbackableWeights(t *testing.T) {
 		sids = append(sids, id)
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 sessions 失败（不能吞 rows.Err）：%v", err)
+	}
 	db.Close()
 	if len(sids) < 2 {
 		t.Fatalf("fixture 会话太少：%v", sids)

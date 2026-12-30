@@ -119,6 +119,9 @@ func digest(t *testing.T, db *store.DB) string {
 		fmt.Fprintf(h, "S|%s|%s|%s|%s|%d|%d|%s\n", id, proj, cwd, maskNow(started), ended, turns, title)
 		n++
 	}
+	if err := sess.Err(); err != nil {
+		t.Fatalf("遍历 sessions 失败（不能吞 rows.Err）：%v", err)
+	}
 	return fmt.Sprintf("%d 行 / %s", n, hex.EncodeToString(h.Sum(nil))[:16])
 }
 

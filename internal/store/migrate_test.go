@@ -150,6 +150,10 @@ func TestSchemaFresh(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := docFTS.Err(); err != nil {
+		docFTS.Close()
+		t.Fatalf("读 doc_chunks_fts 列信息失败（不能吞 rows.Err）：%v", err)
+	}
 	docFTS.Close()
 	if nf != 4 {
 		t.Fatalf("doc_chunks_fts 应有 4 列（heading/text/text_rel/text_bigram），得到 %d", nf)
@@ -163,7 +167,11 @@ func TestSchemaFresh(t *testing.T) {
 	}
 	if trig != 9 {
 		names := []string{}
-		rows, err := db.R().Query(`SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name`)
+		// 诊断名单必须与上面的计数同一口径（只列这 9 支）：schema 现有 21 支触发器，
+		// 全表列出会把无关名字糊进排查信息（2026-12-30 审查）。
+		rows, err := db.R().Query(`SELECT name FROM sqlite_master WHERE type='trigger' AND name IN
+			('notes_ai','notes_ad','notes_au','events_ai','events_ad','events_au','cards_ai','cards_ad','cards_au')
+			ORDER BY name`)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -187,4 +187,12 @@ func TestDoctorEmptyDBReportsSchemaDrift(t *testing.T) {
 	if problems == 0 {
 		t.Fatal("空库 + schema 漂移时 doctor problems 不该为 0")
 	}
+	// 周回归留痕 / 评测快照 / 域包↔评测集 这几项也不读会话表：0 会话时照样必须出现
+	// （2026-12-30 审查 · 同 kill-warn-dropped 根因：它们以前被 counts.Sessions > 0 门住）。
+	if n := len(rowsWith(rows, "info", "周任务：")); n != 1 {
+		t.Fatalf("空库上「周任务」体检行也要出现（不依赖会话数），实际 %d 条：%+v", n, rows)
+	}
+	if n := len(rowsWith(rows, "ok", "域包 ")); n != 1 {
+		t.Fatalf("空库上「域包」体检行也要出现（不依赖会话数），实际 %d 条：%+v", n, rows)
+	}
 }

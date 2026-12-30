@@ -489,22 +489,8 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 		// 评测成绩也当派生层看：它是"某时刻对某份语料"的快照，语料变了就不再代表现状
 		benchFreshCheck(w, warn, ok, db, int(counts.Sessions), derivedGap,
 			time.Duration(derivedStaleHours)*time.Hour)
-		// 代次提示（db_snapshot + embed_model）：不同代次不跨代比，只提示，不算问题
-		benchGenerationCheck(w, db)
-		// 快照卫生：临时目录里躺着的评测快照（>7 天就该清，因为"库里有成绩"可能是假象）
-		checkEvalSnapshots(w, warn, ok)
-		// 文档里的基线表必须与库逐格一致（它是"数字口径唯一出处"，漂了就是第二套数）
-		checkBaselineDoc(w, warn, ok, db)
 		// 父子边 + 每个非内置源的库增重（"已启用"这三个字不算信息）
 		checkSessionTree(w, warn, ok, db)
-		// 周回归的"上次成功时间"（trend/weekly.jsonl）：没有它，停摆只能靠人发现
-		checkWeeklyRun(w, warn, ok)
-		// 域包 ↔ 评测集成对（§5.8 第一条失败模式：换域后没人量）
-		domainFreshCheck(w, warn, ok, db)
-		// 注入质量趋势：每轮都付的成本，改好改坏靠这两条命中率才能看见
-		injectFreshCheck(w, warn, ok, db)
-		// 磁盘：DELETE 不会缩文件，长期用得知道什么时候该 vacuum
-		dbSizeCheck(w, warn, ok, db)
 	}
 	return problems
 }
@@ -592,6 +578,20 @@ func dbLayerCheck(out io.Writer, warn func(string, ...any), ok func(string, ...a
 	checkDeadTables(out, warn, ok, db)
 	checkSchemaDrift(out, warn, db)
 	checkBinaryMismatch(out, warn, db)
+	// 快照卫生：临时目录里躺着的评测快照（>7 天就该清，因为"库里有成绩"可能是假象）
+	checkEvalSnapshots(out, warn, ok)
+	// 文档里的基线表必须与库逐格一致（它是"数字口径唯一出处"，漂了就是第二套数）
+	checkBaselineDoc(out, warn, ok, db)
+	// 代次提示（db_snapshot + embed_model）：不同代次不跨代比，只提示，不算问题
+	benchGenerationCheck(out, db)
+	// 周回归的"上次成功时间"（trend/weekly.jsonl）：没有它，停摆只能靠人发现
+	checkWeeklyRun(out, warn, ok)
+	// 域包 ↔ 评测集成对（§5.8 第一条失败模式：换域后没人量）
+	domainFreshCheck(out, warn, ok, db)
+	// 注入质量趋势：每轮都付的成本，改好改坏靠这两条命中率才能看见
+	injectFreshCheck(out, warn, ok, db)
+	// 磁盘：DELETE 不会缩文件，长期用得知道什么时候该 vacuum
+	dbSizeCheck(out, warn, ok, db)
 	// checkEntryChain / checkInjectHook / checkClaudeHook / checkSkill 只用家目录路径 +
 	// 环境变量，不依赖会话数据，由 capLayerCheck 在外层无条件调用（空库也跑）。
 	fmt.Fprintf(out, "· %s\n", maint.Status(db, time.Now()))

@@ -86,6 +86,8 @@ MNEMO_VECTOR=1 ./bin/mnemo bench eval --db /tmp/upgrade.db --set bench/golden/ne
 
 `vector build --concurrency` 默认 **0 = 自动**：本机端点 1，线上端点 4。
 
+**仅 session 层**：`--kind doc` 按文件串行建向量，显式给 `--concurrency` 会直接报错（不是静默忽略）。
+
 本机 80 个会话的实测（0.6B）：
 
 | 服务启动参数 | 客户端并发 | 耗时 |

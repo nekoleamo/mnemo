@@ -131,6 +131,9 @@ func dump(t *testing.T, db *store.DB) []string {
 		out = append(out, "E|"+strings.Join([]string{sid, itoa(int64(turn)), itoa(int64(ts)),
 			role, kind, text, tool, path, itoa(int64(exit))}, "|"))
 	}
+	if err := evs.Err(); err != nil {
+		t.Fatalf("遍历 events 失败（不能吞 rows.Err）：%v", err)
+	}
 	sort.Strings(out) // 会话行与事件行混排后统一排序，golden 才稳定
 	return out
 }
