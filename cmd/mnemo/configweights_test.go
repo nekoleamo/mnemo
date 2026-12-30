@@ -87,3 +87,27 @@ func TestConfigWeights(t *testing.T) {
 		}
 	}
 }
+
+// TestConfigWeightsAllJSONIsArray `config weights all --json` 的 rows 必须是数组（空也得是 []）。
+func TestConfigWeightsAllJSONIsArray(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	out, err := runCLI(t, "config", "weights", "all", "--json", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("config weights all --json: %v\n%s", err, out)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("config weights all --json 不是合法数组：%v\n%s", err, out)
+	}
+	if len(rows) == 0 {
+		t.Fatalf("全量旋钮表不该为空：%s", out)
+	}
+	// 过滤到不存在的通道：空结果必须是 [] 而不是 null
+	out, err = runCLI(t, "config", "weights", "all", "--json", "--channel", "不存在的通道", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("config weights all --json --channel: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(out); got != "[]" {
+		t.Fatalf("空结果应输出 []，得到 %q", got)
+	}
+}

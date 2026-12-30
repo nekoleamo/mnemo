@@ -145,7 +145,7 @@ func configWeightsAllCmd() *cobra.Command {
 			if asJSON {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
-				return enc.Encode(rows)
+				return enc.Encode(jsonSlice(rows))
 			}
 			cur := ""
 			for _, r := range rows {

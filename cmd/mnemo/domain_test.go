@@ -111,3 +111,22 @@ extract:
 		t.Fatalf("报错应指出 kind 不在 extract.kinds：%v", err)
 	}
 }
+
+// TestDomainLsJSONEmptyIsArray 空结果 JSON 契约：`domain ls --json` 的列表必须是 [] 而不是 null。
+func TestDomainLsJSONEmptyIsArray(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	out, err := runCLI(t, "domain", "ls", "--json", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("domain ls --json: %v\n%s", err, out)
+	}
+	if strings.TrimSpace(out) == "null" || strings.HasPrefix(strings.TrimSpace(out), "null") {
+		t.Fatalf("domain ls --json 不能输出 null：\n%s", out)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("domain ls --json 不是合法数组：%v\n%s", err, out)
+	}
+	if len(rows) == 0 {
+		t.Fatal("内置域包至少应有几条")
+	}
+}

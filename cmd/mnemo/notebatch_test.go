@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -340,6 +341,86 @@ func TestLimitFlagRejectedAcrossCmds(t *testing.T) {
 		out, err := runCLI(t, "note", "quote", "--min", bad, "--db", dbPath)
 		if err == nil || !strings.Contains(err.Error(), "--min") {
 			t.Fatalf("note quote --min %s 应报错：err=%v\n%s", bad, err, out)
+		}
+	}
+}
+
+// TestNoteQuoteJSONAppliesMin `--json` 也必须吃 `--min`：覆盖率低于下限的引文一条都不许出
+// （以前 --json 分支没筛，--min 0.95 照样吐覆盖率 0.02 的引文）。顺带钉住「空结果是 [] 不是 null」。
+func TestNoteQuoteJSONAppliesMin(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertSource(store.Source{ID: "pi", Kind: "jsonl", Root: "/tmp/pi"}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	sid := "01a00000-dddd-7000-8000-000000000004"
+	if err := db.UpsertSession(store.SessionRow{ID: sid, SourceID: "pi", Harness: "pi", Project: "/p", StartedAt: 1}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: sid, TurnIdx: 1, TS: 1, Role: "assistant", Kind: "turn", Text: "决定：构建一律走 tools/sandbox.sh，别直跑宿主"},
+	}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.AddNote(store.Note{Project: "p", Kind: "decision", State: "pending", SourceSession: sid,
+		Text: "构建一律走 tools/sandbox.sh，另外还要补两段跟这句话完全无关的说明文字用来稀释覆盖率，再加一串与事件没有任何重合的字眼比如调度器和面板"}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	// 低限：--json 应给出候选，且覆盖率都 >= 下限
+	out, err := runCLI(t, "note", "quote", "--json", "--min", "0.05", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("note quote --json --min 0.05: %v\n%s", err, out)
+	}
+	var sugs []store.QuoteSuggestion
+	if err := json.Unmarshal([]byte(out), &sugs); err != nil {
+		t.Fatalf("--json 输出不是合法 JSON 数组：%v\n%s", err, out)
+	}
+	if len(sugs) == 0 {
+		t.Fatalf("--min 0.05 应至少给一条候选：%s", out)
+	}
+	for _, s := range sugs {
+		if s.Coverage < 0.05 {
+			t.Fatalf("--min 0.05 吐出覆盖率 %.2f 的引文：%+v", s.Coverage, s)
+		}
+	}
+	// 高限（0.99）：--json 必须给空数组 []（不是 null，也不是全部候选），人类可读分支口径相同
+	high, err := runCLI(t, "note", "quote", "--json", "--min", "0.99", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("note quote --json --min 0.99: %v\n%s", err, high)
+	}
+	if got := strings.TrimSpace(high); got != "[]" {
+		t.Fatalf("--min 0.99 下 --json 应输出 []（不只是空），得到 %q", got)
+	}
+	human, err := runCLI(t, "note", "quote", "--min", "0.99", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("note quote --min 0.99: %v\n%s", err, human)
+	}
+	if strings.Contains(human, "sandbox.sh") {
+		t.Fatalf("--min 0.99 下人类可读分支也不该列出低覆盖率引文：\n%s", human)
+	}
+}
+
+// TestNoteQuoteShowNegativeRejected `--show` 负值不能被静默当成 0（全列）：0 是合法的「全列」，
+// 负值说明 flag 用错了，必须报错而不是改口径。
+func TestNoteQuoteShowNegativeRejected(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	out, err := runCLI(t, "note", "quote", "--show", "-1", "--db", dbPath)
+	if err == nil || !strings.Contains(err.Error(), "--show") {
+		t.Fatalf("note quote --show -1 应报错并点出 flag：err=%v\n%s", err, out)
+	}
+	// 合法边界：0 = 全列、正值照常
+	for _, ok := range []string{"0", "5"} {
+		if out, err := runCLI(t, "note", "quote", "--show", ok, "--db", dbPath); err != nil {
+			t.Fatalf("note quote --show %s 应正常：%v\n%s", ok, err, out)
 		}
 	}
 }

@@ -116,7 +116,7 @@ func entFindCmd() *cobra.Command {
 				kept = append(kept, r)
 			}
 			if format == "json" {
-				return json.NewEncoder(out).Encode(kept)
+				return json.NewEncoder(out).Encode(jsonSlice(kept))
 			}
 			if len(kept) == 0 {
 				if hidden > 0 {
@@ -194,7 +194,7 @@ func entLsCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			if format == "json" {
-				return json.NewEncoder(out).Encode(rows)
+				return json.NewEncoder(out).Encode(jsonSlice(rows))
 			}
 			if len(rows) == 0 {
 				fmt.Fprintf(out, "[%s] 没有 ≥%d 次提及的实体（先 mnemo ent build）\n", kind, minN)
@@ -234,7 +234,7 @@ func entStatsCmd() *cobra.Command {
 			out := cmd.OutOrStdout()
 			if format == "json" {
 				return json.NewEncoder(out).Encode(map[string]any{
-					"entities": total, "mentions": mentions, "by_kind": byKind,
+					"entities": total, "mentions": mentions, "by_kind": jsonSlice(byKind),
 					"backlog": map[string]int{"notes": notesBG, "facts": factsBG, "cards": cardsBG, "doc_chunks": docBG},
 				})
 			}
@@ -289,7 +289,7 @@ func entGraphCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			if format == "json" {
-				return json.NewEncoder(out).Encode(map[string]any{"center": center, "relations": rels})
+				return json.NewEncoder(out).Encode(map[string]any{"center": jsonSlice(center), "relations": jsonSlice(rels)})
 			}
 			if len(center) == 0 {
 				fmt.Fprintln(out, "没有命中（先 mnemo ent build --relations）")

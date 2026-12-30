@@ -132,3 +132,42 @@ func TestSuggestQuotesRejectsBadArgs(t *testing.T) {
 		t.Fatalf("min=1.0 是合法边界：%v", err)
 	}
 }
+
+// TestSuggestQuotesFiltersBelowMin 覆盖率下限必须由 SuggestQuotes 自己过滤（两个输出分支共用一套口径）：
+// 以前 CLI 的人类可读分支单独按 s.Coverage >= minCov 筛，--json 分支直接灌出去，
+// 结果 `note quote --json --min 0.95` 照样吐出覆盖率 0.02 的引文。
+func TestSuggestQuotesFiltersBelowMin(t *testing.T) {
+	db, sid := quoteFixture(t) // 事件：「决定：构建一律走 tools/sandbox.sh，别直跑宿主」
+	// 与事件只有一小截重叠：覆盖率落在 (0, 0.7) 之间，既非零也不够高
+	text := "构建一律走 tools/sandbox.sh，另外还要补两段跟这句话完全无关的说明文字用来稀释覆盖率，再加一串与事件没有任何重合的字眼比如调度器和面板"
+	if _, err := db.AddNote(Note{Project: "p", Kind: "decision", SourceSession: sid, Text: text}); err != nil {
+		t.Fatal(err)
+	}
+	loose, err := db.SuggestQuotes(50, 0.01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loose) == 0 {
+		t.Fatal("低限 0.01 下应能看到这条候选（覆盖率 > 0）")
+	}
+	cov := loose[0].Coverage
+	if cov <= 0.01 || cov >= 0.7 {
+		t.Fatalf("用例构造的覆盖率应落在 (0.01,0.7) 之间，实际 %.2f", cov)
+	}
+	// 下限刚好等于覆盖率：>= 保留
+	at, err := db.SuggestQuotes(50, cov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(at) != 1 {
+		t.Fatalf("下限 == 覆盖率(%.2f) 应保留，得到 %d 条", cov, len(at))
+	}
+	// 下限略高于覆盖率：必须过滤掉（JSON 与人类可读分支都拿到同一个结果）
+	above, err := db.SuggestQuotes(50, cov+0.01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(above) != 0 {
+		t.Fatalf("下限 %.2f 高于覆盖率 %.2f 时应一条都不给，得到 %+v", cov+0.01, cov, above)
+	}
+}

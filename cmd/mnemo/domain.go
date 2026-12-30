@@ -82,7 +82,7 @@ func domainLsCmd(dbPath *string) *cobra.Command {
 			if asJSON {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
-				return enc.Encode(rows)
+				return enc.Encode(jsonSlice(rows))
 			}
 			fmt.Fprintf(out, "当前生效：%s\n\n", active)
 			for _, r := range rows {

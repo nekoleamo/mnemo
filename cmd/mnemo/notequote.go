@@ -61,6 +61,10 @@ func noteQuoteCmd() *cobra.Command {
 			if minCov <= 0 || minCov > 1 {
 				return fmt.Errorf("--min（覆盖率下限）必须在 (0,1] 内，拿到 %g", minCov)
 			}
+			// --show 负值不能静默当 0（全列）：0 是合法的「全列」，负值则说明 flag 用错了
+			if show < 0 {
+				return fmt.Errorf("--show 必须 >= 0，拿到 %d", show)
+			}
 			sugs, err := db.SuggestQuotes(limit, minCov)
 			if err != nil {
 				return err

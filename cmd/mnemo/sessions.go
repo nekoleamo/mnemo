@@ -90,7 +90,7 @@ func sessionsLsCmd(dbPath *string) *cobra.Command {
 			if jsonOut {
 				enc := json.NewEncoder(w)
 				enc.SetIndent("", "  ")
-				return enc.Encode(out)
+				return enc.Encode(jsonSlice(out))
 			}
 			for _, r := range out {
 				fmt.Fprintf(w, "%s  %-10s %-28s %5d 事件  %s\n", r.Short, r.When,
@@ -247,9 +247,6 @@ func sessionsShowCmd(dbPath *string) *cobra.Command {
 				}
 			}
 			children, _ := db.SessionChildren(sid, 10)
-			if children == nil {
-				children = []store.SessionChild{}
-			}
 
 			w := cmd.OutOrStdout()
 			if jsonOut {
@@ -257,14 +254,8 @@ func sessionsShowCmd(dbPath *string) *cobra.Command {
 				enc.SetIndent("", "  ")
 				files, _ := db.SessionFiles(sid, 50)
 				// 空结果必须是 [] 而不是 null（events / children / files 同理）
-				if evs == nil {
-					evs = []evRow{}
-				}
-				if files == nil {
-					files = []string{}
-				}
-				return enc.Encode(map[string]any{"session": meta, "parent": parent, "children": children,
-					"files": files, "events": evs})
+				return enc.Encode(map[string]any{"session": meta, "parent": parent, "children": jsonSlice(children),
+					"files": jsonSlice(files), "events": jsonSlice(evs)})
 			}
 			fmt.Fprintf(w, "%s  %s · %s · %s\n", meta.Short, meta.When, meta.Project, meta.Harness)
 			if meta.Title != "" {

@@ -327,3 +327,35 @@ func TestRelCandidatesGroundEvidence(t *testing.T) {
 	}
 	_ = ev
 }
+
+// TestEntJSONEmptyIsArray 实体层空结果 JSON 契约：ent find / ent ls / ent graph / ent stats
+// 的数组字段必须是 [] 而不是 null（空库直接跑这几个命令）。
+func TestEntJSONEmptyIsArray(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	cases := [][]string{
+		{"ent", "find", "不存在的词", "--format", "json"},
+		{"ent", "ls", "--kind", "path", "--format", "json"},
+		{"ent", "graph", "不存在的词", "--format", "json"},
+	}
+	for _, c := range cases {
+		args := append(append([]string{}, c...), "--db", dbPath)
+		out, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", strings.Join(c, " "), err, out)
+		}
+		var raw json.RawMessage
+		if err := json.Unmarshal([]byte(out), &raw); err != nil {
+			t.Fatalf("%s 输出不是合法 JSON：%v\n%s", strings.Join(c, " "), err, out)
+		}
+		if strings.Contains(string(raw), "null") {
+			t.Fatalf("%s 空结果不该出现 null：\n%s", strings.Join(c, " "), out)
+		}
+	}
+	out, err := runCLI(t, "ent", "stats", "--format", "json", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("ent stats --format json: %v\n%s", err, out)
+	}
+	if strings.Contains(out, `"by_kind":null`) || strings.Contains(out, `"by_kind": null`) {
+		t.Fatalf("ent stats 的 by_kind 应是 [] 而不是 null：\n%s", out)
+	}
+}
