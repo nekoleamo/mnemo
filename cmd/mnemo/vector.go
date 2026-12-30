@@ -65,11 +65,16 @@ func vectorBuildCmd() *cobra.Command {
 			if err := requireTierFor(db, "vector-build"); err != nil {
 				return err
 			}
+			// --rebuild 是全量重建：不能同时给 --limit（以前静默把 limit 置 0，
+			// 用户以为只重建前 N 个，实际整张表被清空重建）。
+			if rebuild && cmd.Flags().Changed("limit") && limit > 0 {
+				return fmt.Errorf("--rebuild 是全量重建，不能与 --limit 同用（要全量去掉 --limit，要部分别加 --rebuild）")
+			}
 			switch kind {
 			case "doc":
 				return buildDocVectors(cmd, db, url, model, batch, limit, timeout, force, rebuild)
 			case "", "session":
-				// --rebuild = 全量重建：清空整表（--limit 只是部分覆盖，不能与 rebuild 同用）
+				// --rebuild = 全量重建：清空整表
 				if rebuild {
 					limit = 0
 				}

@@ -16,6 +16,7 @@ func TestReadyKilledNotAttributedToPro(t *testing.T) {
 	for _, c := range tier.All() {
 		t.Setenv(tier.KillSwitchEnv(c.Key), "")
 	}
+	t.Setenv("MNEMO_TIER", "") // 别让宿主环境变量的 pro 把 base 档抬上去
 	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
 	if err != nil {
 		t.Fatal(err)

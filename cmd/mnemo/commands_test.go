@@ -311,6 +311,11 @@ func TestVectorCommands(t *testing.T) {
 		t.Fatalf("base 档应被档位拦截，得到：%v", err)
 	}
 	t.Setenv("MNEMO_TIER", "pro")
+	// --rebuild 与 --limit 同用必须报错（以前静默把 limit 置 0 → 用户以为只重建前 N 个，实际整表清空重建）
+	if _, err := runCLI(t, "vector", "build", "--db", dbPath, "--rebuild", "--limit", "3", "--url", "http://127.0.0.1:1"); err == nil ||
+		!strings.Contains(err.Error(), "--rebuild") {
+		t.Fatalf("--rebuild 与 --limit 同用应报错，得到：%v", err)
+	}
 	// 服务连不上：错误里要带地址（排查第一步就是确认端口）
 	_, err = runCLI(t, "vector", "build", "--db", dbPath, "--url", "http://127.0.0.1:1", "--timeout", "300ms")
 	if err == nil {

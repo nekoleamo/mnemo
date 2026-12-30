@@ -4,6 +4,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/nekoleamo/mnemo/internal/vecmath"
 )
 
 // TestVectorsRoundTrip 向量层的核心约定：
@@ -244,6 +246,48 @@ func TestLoadVectorsByBytes(t *testing.T) {
 	// 预算刚好 40：全装下
 	if p, err := db.VectorBudgetPlan(40); err != nil || p.DroppedSessions != 0 || p.KeptRows != 5 {
 		t.Fatalf("预算 40 应全装下: %+v err=%v", p, err)
+	}
+}
+
+// TestVectorBudgetPlanCountsLegacyF32Bytes 过渡期混存（int8 新行 + 旧 f32 行）：
+// 预算按落盘 blob 的实际字节算（旧 f32 段 = 4*dim，不是 dim+4）
+// （VectorBudgetPlan 文档承诺的口径，2026-12-30 审查 low）。
+func TestVectorBudgetPlanCountsLegacyF32Bytes(t *testing.T) {
+	db := openTest(t)
+	mustSession(t, db, "s1")
+	mustSession(t, db, "s2")
+	if _, err := db.W().Exec(`UPDATE sessions SET started_at = 100 WHERE id = 's1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`UPDATE sessions SET started_at = 200 WHERE id = 's2'`); err != nil {
+		t.Fatal(err)
+	}
+	rows := []VectorRow{
+		{SessionID: "s1", Seg: "title", Vec: []float32{1, 0, 0, 0}},
+		{SessionID: "s2", Seg: "title", Vec: []float32{0, 1, 0, 0}},
+	}
+	if err := db.SaveVectors("m", rows); err != nil {
+		t.Fatal(err)
+	}
+	// 把 s1 的那段改写成旧 f32 落盘形态（dim=4 → 4*dim = 16 B；int8 是 dim+4 = 8 B）
+	if _, err := db.W().Exec(`UPDATE session_vectors SET vec = ? WHERE session_id = 's1'`,
+		vecmath.EncodeVec([]float32{1, 0, 0, 0})); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := db.VectorBudgetPlan(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.TotalBytes != 16+8 || plan.KeptBytes != 16+8 || plan.KeptRows != 2 {
+		t.Fatalf("旧 f32 段应按 4*dim=16 字节计入预算（int8 = 8）：%+v", plan)
+	}
+	// 预算 23：装得下 s2（8 B）、装不下 s1（16 B）→ 整会话丢 s1
+	plan, err = db.VectorBudgetPlan(23)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.KeptSessions != 1 || plan.KeptRows != 1 || plan.DroppedSessions != 1 || plan.TotalBytes != 24 {
+		t.Fatalf("预算应按实际字节截断：%+v", plan)
 	}
 }
 

@@ -312,7 +312,7 @@ func capPing(ctx context.Context, db *store.DB, key string, timeout time.Duratio
 			if reason := tier.KillReason(key); reason != "" {
 				return "", fmt.Errorf("%s", reason)
 			}
-			return "", fmt.Errorf("%s 只在 pro 档可用（当前 %s）：base 档承诺纯读取", key, db.Tier())
+			return "", fmt.Errorf("%s 只在 pro 档可用（当前 %s）：base 档承诺纯读取", key, tier.Resolve(db.Tier()))
 		}
 		return "写路径可用（pro 档；来源会话由 MCP 环境的 MNEMO_SESSION / PI_SESSION_ID 提供）", nil
 	case modelcfg.ProbeLLM:

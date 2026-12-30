@@ -126,6 +126,20 @@ func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
 			t.Fatalf("能力是被总开关关掉的，不该归因 base 档 %q：\n%s", bad, out)
 		}
 	}
+	// 同一根因只出一行：能力层不再给已由层体检报过的 vector-embed / rerank-local 补 ⚠
+	// （2026-12-30 审查 · class=duplicate-kill-report）。
+	for _, dup := range []string{"能力 vector-embed 被", "能力 rerank-local 被"} {
+		if strings.Contains(out, dup) {
+			t.Fatalf("同根因被重复报警 %q：\n%s", dup, out)
+		}
+	}
+
+	// 边界：没配 MNEMO_RERANK_URL 时 checkRerankLayer 不报，能力层必须补上这一条（不能静默丢掉）。
+	t.Setenv("MNEMO_RERANK_URL", "")
+	out, _ = runCLI(t, "doctor", "--db", dbPath)
+	if !strings.Contains(out, "能力 rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭") {
+		t.Fatalf("没配重排地址时能力层应报出 rerank-local 被总开关关掉：\n%s", out)
+	}
 }
 
 // TestCapKillWritePathStatusAndUIUndertoned 被 `MNEMO_CAP_<KEY>=0` 关掉的能力，

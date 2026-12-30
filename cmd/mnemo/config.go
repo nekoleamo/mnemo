@@ -58,9 +58,9 @@ type capView struct {
 	Name       string   `json:"name"`
 	Kind       string   `json:"kind"`
 	Enabled    bool     `json:"enabled"`
-	Available  bool     `json:"available"` // 当前档位下能不能用
-	NeedsPro   bool     `json:"needs_pro"`
-	Killed     bool     `json:"killed,omitempty"` // 被 MNEMO_CAP_<KEY>=0 关掉   // 这项能力是否只在 pro 档（含不调模型的写路径）
+	Available  bool     `json:"available"`        // 当前档位下能不能用
+	NeedsPro   bool     `json:"needs_pro"`        // 这项能力是否只在 pro 档（含不调模型的写路径）
+	Killed     bool     `json:"killed,omitempty"` // 被 MNEMO_CAP_<KEY>=0 关掉
 	NeedsModel bool     `json:"needs_model"`      // 这项能力是否真的要调模型
 	Fields     []string `json:"fields,omitempty"`
 	Missing    []string `json:"missing,omitempty"` // 缺哪些配置才能用

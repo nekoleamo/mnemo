@@ -1104,6 +1104,19 @@ func checkMemoryHealth(out io.Writer, warn func(string, ...any), ok func(string,
 	}
 }
 
+// layerReportedKill 这个能力的总开关关闭已由对应层体检报过（derivedGapCheck / checkEmbedLayer /
+// checkRerankLayer），能力层就不再重复报一条 ⚠。
+func layerReportedKill(key string) bool {
+	switch key {
+	case "vector-embed":
+		return true
+	case "rerank-local":
+		// checkRerankLayer 只在配了 MNEMO_RERANK_URL 时才报（没配 = 重排通道本来就没开）
+		return strings.TrimSpace(os.Getenv("MNEMO_RERANK_URL")) != ""
+	}
+	return false
+}
+
 // checkCapabilityHealth 能力层体检：把"开关 / 档位 / 通道 / 派生数据"四件事对一遍。
 //
 // 为什么不与 checkXxxHealth 合并：那几条各自看**一层的健康度**（向量覆盖率、页的 bigram、
@@ -1140,6 +1153,12 @@ func checkCapabilityHealth(out io.Writer, warn func(string, ...any), ok func(str
 			// 总开关 `MNEMO_CAP_<KEY>=0` 关掉的与「档位不够」是两回事：前者切 pro 也不生效，
 			// 借档位文案会让人照做一场空（2026-12-30 审查 · class=cap-kill-misattributed-to-base）。
 			if reason := tier.KillReason(c.Key); reason != "" {
+				// 已由各自的层体检报过的（vector-embed：derivedGapCheck/checkEmbedLayer；
+				// rerank-local：配了 MNEMO_RERANK_URL 时的 checkRerankLayer）不再补一条 ⚠，
+				// 同根因出两行会把 problems 计两遍（2026-12-30 审查 · class=duplicate-kill-report）。
+				if layerReportedKill(c.Key) {
+					continue
+				}
 				warn("能力 %s", reason)
 				continue
 			}
