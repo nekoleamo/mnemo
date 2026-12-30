@@ -644,13 +644,17 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	checkDeadTables(out, warn, ok, db)
 	checkSchemaDrift(out, warn, db)
 	checkBinaryMismatch(out, warn, db)
+	// 重排通道体检只用 db 与环境变量，不依赖 HOME：必须放在 UserHomeDir 分支**外面**。
+	// HOME 不可解析（cron / systemd / 容器常见）时层体检整块不跑，而能力层又因
+	// layerReportedKill("rerank-local") 让出这一条 → 被杀的 rerank-local 彻底静默
+	// （2026-12-30 审查 · class=kill-warn-dropped）。
+	checkRerankLayer(warn, ok, db)
 	if home, err := os.UserHomeDir(); err == nil {
 		checkEntryChain(out, warn, ok, home, db.Path())
 		checkInjectHook(out, warn, ok, home, db.Path())
 		if exe, err := os.Executable(); err == nil {
 			checkClaudeHook(out, ok, home, db.Path(), exe)
 		}
-		checkRerankLayer(warn, ok, db)
 		checkSkill(out, warn, ok, home)
 	}
 	fmt.Fprintf(out, "· %s\n", maint.Status(db, time.Now()))

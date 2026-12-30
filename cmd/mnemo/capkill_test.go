@@ -140,6 +140,41 @@ func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
 	}
 }
 
+// TestKilledRerankWarnedWithoutHome 被杀的 rerank-local 在 HOME 不可解析（cron / systemd / 容器常见）
+// 时也必须出 ⚠：checkRerankLayer 只用 db 与环境变量，不该被包进 os.UserHomeDir 分支，否则层体检
+// 整块不跑、能力层又因 layerReportedKill 让出 → 这条 kill 彻底静默（2026-12-30 审查 ·
+// class=kill-warn-dropped）。
+func TestKilledRerankWarnedWithoutHome(t *testing.T) {
+	for _, c := range tier.All() {
+		t.Setenv(tier.KillSwitchEnv(c.Key), "")
+	}
+	t.Setenv("MNEMO_TIER", "")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	t.Setenv("MNEMO_RERANK_REMOTE", "")
+	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:9")
+	t.Setenv("MNEMO_CAP_RERANK_LOCAL", "0")
+	// HOME 置空 → os.UserHomeDir 报错，走「home 不可解析」分支
+	t.Setenv("HOME", "")
+	dbPath, _ := fixtureDB(t)
+	db := openTestDB(t, dbPath)
+	setProVectorTier(t, db, "Qwen3-Embedding-0.6B")
+	db.Close()
+
+	out, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("HOME 不可解析时被杀的 rerank-local 仍应计入 problems、doctor 非零退出：\n%s", out)
+	}
+	if !strings.Contains(out, "配了 MNEMO_RERANK_URL") ||
+		!strings.Contains(out, "rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭") {
+		t.Fatalf("HOME 不可解析时层体检仍应报出重排通道被总开关关掉：\n%s", out)
+	}
+	// 同一根因只出一行
+	if strings.Contains(out, "⚠ 能力 rerank-local 被") {
+		t.Fatalf("同根因被重复报警：\n%s", out)
+	}
+}
+
 // TestKilledCapabilityIsWarned 被总开关关掉的能力必须出 ⚠（计入 problems、退出码非零），
 // 不能因为层体检只打中性 · 行就从 problems 里消失（2026-12-30 审查 · class=kill-warn-dropped）。
 //
