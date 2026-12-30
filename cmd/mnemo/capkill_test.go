@@ -156,11 +156,27 @@ func TestCapKillWritePathStatusAndUIUndertoned(t *testing.T) {
 	if strings.Contains(err.Error(), "只在 pro 档") || strings.Contains(err.Error(), "当前 pro") {
 		t.Fatalf("被总开关关掉的写路径不该归因档位：%v", err)
 	}
-	// 没关总开关时仍按档位提示（不会误报成总开关）
+	// 没关总开关：base 档仍按档位提示（且不提开关名）；用 base 档库钉住 model.go 的档位分支
 	t.Setenv("MNEMO_CAP_MCP_REMEMBER", "")
-	if _, err := capPing(context.Background(), db, "mcp-remember", time.Second); strings.Contains(errString(err), "MNEMO_CAP_MCP_REMEMBER") {
+	t.Setenv("MNEMO_TIER", "")
+	if err := db.MetaSet("tier", "base"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = capPing(context.Background(), db, "mcp-remember", time.Second)
+	if err == nil {
+		t.Fatal("base 档探活应报档位提示，返回 nil 会让下面的断言恒真")
+	}
+	if !strings.Contains(err.Error(), "只在 pro 档可用（当前 base）") {
+		t.Fatalf("base 档应报档位提示：%v", err)
+	}
+	if strings.Contains(err.Error(), "MNEMO_CAP_MCP_REMEMBER") {
 		t.Fatalf("没关总开关不该提开关名：%v", err)
 	}
+	// 恢复 pro 档给后面的体检步骤用
+	if err := db.MetaSet("tier", "pro"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MNEMO_TIER", "pro")
 
 	// ② 体检能力层：pro 档 + 显式开着 + 总开关关掉 → 报开关，不报「当前档位（pro）…init --tier pro」
 	t.Setenv("MNEMO_CAP_DIGEST", "0")
@@ -210,11 +226,4 @@ func TestCapKillWritePathStatusAndUIUndertoned(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MNEMO_CAP_DIGEST") || strings.Contains(rec.Body.String(), "当前档位") {
 		t.Fatalf("runCapTest 应报总开关：%d %s", rec.Code, rec.Body.String())
 	}
-}
-
-func errString(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
 }
