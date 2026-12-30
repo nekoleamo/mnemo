@@ -336,7 +336,9 @@ func TestCaptureOnlyNoDerivedWrites(t *testing.T) {
 		before[tb] = count("SELECT COUNT(*) FROM " + tb)
 	}
 	var beforeCursor string
-	_ = db.R().QueryRow(`SELECT COALESCE(cursor_json,'') FROM sources WHERE id='pi'`).Scan(&beforeCursor)
+	if err := db.R().QueryRow(`SELECT COALESCE(cursor_json,'') FROM sources WHERE id='pi'`).Scan(&beforeCursor); err != nil {
+		t.Fatalf("读游标失败（断言不能吞掉 err）：%v", err)
+	}
 
 	out, err := runCLI(t, "maintain", "--db", dbPath, "--capture-only", "--force")
 	if err != nil {
@@ -352,7 +354,9 @@ func TestCaptureOnlyNoDerivedWrites(t *testing.T) {
 		t.Fatalf("events 应增加：%d → %d", beforeEvents, got)
 	}
 	var afterCursor string
-	_ = db.R().QueryRow(`SELECT COALESCE(cursor_json,'') FROM sources WHERE id='pi'`).Scan(&afterCursor)
+	if err := db.R().QueryRow(`SELECT COALESCE(cursor_json,'') FROM sources WHERE id='pi'`).Scan(&afterCursor); err != nil {
+		t.Fatalf("读游标失败（断言不能吞掉 err）：%v", err)
+	}
 	if afterCursor == beforeCursor || !strings.Contains(afterCursor, "01cli1111") {
 		t.Fatalf("游标应前进并含新文件：\n%s", afterCursor)
 	}

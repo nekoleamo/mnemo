@@ -41,13 +41,12 @@ func TestDBRepairAndDoctorDrift(t *testing.T) {
 	if !strings.Contains(out, "session_vectors") || !strings.Contains(out, "--dry") {
 		t.Fatalf("--dry 应列出缺的对象：\n%s", out)
 	}
-	db2, _ := store.Open(dbPath)
-	var n int
-	_ = db2.R().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name='session_vectors'`).Scan(&n)
-	db2.Close()
-	if n != 0 {
+	db2 := openTestDB(t, dbPath)
+	if n := queryInt(t, db2, `SELECT COUNT(*) FROM sqlite_master WHERE name='session_vectors'`); n != 0 {
+		db2.Close()
 		t.Fatal("--dry 不该真建表")
 	}
+	db2.Close()
 
 	// ③ 真补 → 表回来、doctor 不再报
 	if out, err = runCLI(t, "db", "repair", "--db", dbPath); err != nil {

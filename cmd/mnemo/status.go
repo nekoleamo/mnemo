@@ -581,7 +581,7 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		// 「base 档不调模型，所以这条路没开」自相矛盾，还把 doctor 退出码抬成非零（2026-12-29 审查）。
 		if !tier.Usable(db, "vector-embed") {
 			// 先看是不是被总开关关掉：那种情况切 pro 也不生效，归因成 base 档会让用户照做一场空。
-			if reason := capKillReason("vector-embed"); reason != "" {
+			if reason := tier.KillReason("vector-embed"); reason != "" {
 				fmt.Fprintf(out, "· 会话向量 未启用：%s\n", reason)
 			} else if with == 0 {
 				fmt.Fprintln(out, "· 会话向量 未启用（base 档不调模型；要的话先切 pro：mnemo init --tier pro）")
@@ -680,22 +680,10 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 //
 // 三种要报的情况：① tier=pro 但服务连不通（召回会静默退化成 base，用户却以为有语义能力）；
 // ② 线上服务但 key 没设（每次都会 401，白付延迟）；③ 库里向量是用别的模型建的（整条路会被闸掉）。
-// capKillReason 能力被总开关 `MNEMO_CAP_<KEY>=0` 关掉时的统一说法；没被关掉返回空串。
-//
-// 为什么要单独判：`tier.Usable` 为假不只因为 base 档 —— 也可能是总开关显式关掉。
-// 那种情况切 pro 也不生效，把原因一律写成"base 档"会让用户照做一场空（2026-12-30 审查）。
-func capKillReason(key string) string {
-	if !tier.Killed(key) {
-		return ""
-	}
-	return fmt.Sprintf("%s 被 %s 关闭：切到 pro 档也不会生效（要启用先去掉这个环境变量）",
-		key, tier.KillSwitchEnv(key))
-}
-
 func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
 	if !tier.Usable(db, "vector-embed") {
 		// Usable 为假不只因为 base 档：也可能是被总开关显式关掉（那种情况切 pro 也不生效）。
-		if reason := capKillReason("vector-embed"); reason != "" {
+		if reason := tier.KillReason("vector-embed"); reason != "" {
 			fmt.Fprintf(out, "· %s\n", reason)
 			return
 		}
@@ -820,7 +808,7 @@ func checkRerankLayer(warn func(string, ...any), ok func(string, ...any), db *st
 		return
 	}
 	if !tier.Usable(db, "rerank-local") {
-		if reason := capKillReason("rerank-local"); reason != "" {
+		if reason := tier.KillReason("rerank-local"); reason != "" {
 			warn("配了 MNEMO_RERANK_URL（%s）但 %s：重排通道不生效", url, reason)
 		} else {
 			warn("配了 MNEMO_RERANK_URL（%s）但档位是 base：重排通道不生效（pro 档才允许调模型）", url)

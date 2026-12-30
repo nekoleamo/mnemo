@@ -82,6 +82,24 @@ func TestDomainCLILoop(t *testing.T) {
 	if out, err := runCLI(t, "domain", "use", "zh-coding", "--db", dbPath); err != nil {
 		t.Fatalf("回滚失败：%v\n%s", err, out)
 	}
+	// 回滚不能只看“命令不报错”：meta 里的生效域必须真的切回来了
+	out, err = runCLI(t, "domain", "ls", "--db", dbPath, "--json")
+	if err != nil {
+		t.Fatalf("ls json（回滚后）: %v\n%s", err, out)
+	}
+	rows = nil
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("回滚后不是合法 JSON：%v\n%s", err, out)
+	}
+	active = ""
+	for _, r := range rows {
+		if r.Active {
+			active = r.Name
+		}
+	}
+	if active != "zh-coding" {
+		t.Fatalf("回滚后生效的应是 zh-coding，得到 %q", active)
+	}
 
 	// use 未知包要报错并列出可用包
 	_, err = runCLI(t, "domain", "use", "nope", "--db", dbPath)

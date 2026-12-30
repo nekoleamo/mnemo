@@ -313,6 +313,10 @@ func rememberSession() string {
 // remember 写一条 pending 笔记。
 func (s *Server) remember(text string) (string, error) {
 	if !tier.Usable(s.db, "mcp-remember") {
+		// 被总开关关掉时切 pro 也不生效，不能归因成「只在 pro 档可用」（2026-12-30 审查）。
+		if reason := tier.KillReason("mcp-remember"); reason != "" {
+			return "", fmt.Errorf("%s", reason)
+		}
 		return "", fmt.Errorf("remember 只在 pro 档可用（mnemo init --tier pro）：base 档的承诺是纯读取")
 	}
 	text = strings.TrimSpace(text)

@@ -33,6 +33,10 @@ import (
 // 缺一条就报清楚哪条缺（不要静默降级成普通召回 —— 那样人以为深挖了）。
 func Ready(db *store.DB) (string, error) {
 	if !tier.Usable(db, "deep-rerank") {
+		// 被总开关关掉时切 pro 也不生效，不能归因成「需要 pro 档」（2026-12-30 审查）。
+		if reason := tier.KillReason("deep-rerank"); reason != "" {
+			return "", fmt.Errorf("%s", reason)
+		}
 		return "", fmt.Errorf("deep 需要 pro 档（它要调模型）：mnemo init --tier pro，或临时 MNEMO_TIER=pro")
 	}
 	if !modelcfg.Enabled(db, "deep-rerank") {

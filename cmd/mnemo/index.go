@@ -186,7 +186,12 @@ func refreshDerivedLayers(cmd *cobra.Command, db *store.DB) {
 	// 而一次连接尝试就已经是"碰了模型服务"（本地服务还会被唤起、占端口、耗电）。
 	// 这条以前漏了：index 不看档位就 Ping embedding 服务，等于 base 档也在用模型。
 	if !tier.Usable(db, "vector-build") {
-		fmt.Fprintln(out, "派生层：向量刷新属于 pro 档能力（base 不调任何模型），已跳过")
+		// 先看是不是被总开关关掉：那种情况切 pro 也不生效，不能归因 base 档（2026-12-30 审查）。
+		if reason := tier.KillReason("vector-build"); reason != "" {
+			fmt.Fprintf(out, "派生层：向量刷新未启用：%s\n", reason)
+		} else {
+			fmt.Fprintln(out, "派生层：向量刷新属于 pro 档能力（base 不调任何模型），已跳过")
+		}
 		return
 	}
 	embCfg := retrieve.ResolveEmbed(db)

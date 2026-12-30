@@ -90,49 +90,5 @@ func openTestDB(t *testing.T, path string) *store.DB {
 // countBlobs 数外置正文行数；Scan 的 err 同样不许吞（吞了 after 就永远是 0）。
 func countBlobs(t *testing.T, db *store.DB) int {
 	t.Helper()
-	var n int
-	if err := db.R().QueryRow(`SELECT COUNT(*) FROM event_blobs`).Scan(&n); err != nil {
-		t.Fatalf("查询 event_blobs 失败（断言不能吞掉 err）：%v", err)
-	}
-	return n
-}
-
-// TestDoctorCapKillNotMisattributedToBase 被能力总开关 `MNEMO_CAP_<KEY>=0` 关掉的能力
-// 不能被归因成「base 档」：那样用户切到 pro 也是一场空（2026-12-30 审查）。
-//
-// 钉三处用户可见输出：derivedGapCheck 的会话向量行、checkEmbedLayer 的 embedding 行、
-// checkRerankLayer 的重排行。测试放在本文件是因为审查卡 scope 只含它。
-func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
-	t.Setenv("MNEMO_TIER", "")
-	t.Setenv("MNEMO_EMBED_URL", "")
-	t.Setenv("MNEMO_EMBED_MODEL", "")
-	dbPath, _ := fixtureDB(t)
-	// 先切 pro 档（带假 embedding 探活服务）：被总开关关掉后必须仍说「被总开关关掉」，
-	// 而不是退回「base 档不调模型」。
-	db := openTestDB(t, dbPath)
-	setProVectorTier(t, db, "Qwen3-Embedding-0.6B")
-	db.Close()
-
-	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "0")
-	t.Setenv("MNEMO_CAP_RERANK_LOCAL", "0")
-	t.Setenv("MNEMO_RERANK_REMOTE", "")
-	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:9")
-	out, _ := runCLI(t, "doctor", "--db", dbPath)
-	for _, want := range []string{
-		"会话向量 未启用：vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效",
-		"· vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效",
-		"rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭：切到 pro 档也不会生效",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("被总开关关掉时应指明开关（不能归因 base 档），缺 %q：\n%s", want, out)
-		}
-	}
-	for _, bad := range []string{
-		"会话向量 未启用（base 档不调模型",
-		"但档位是 base：重排通道不生效",
-	} {
-		if strings.Contains(out, bad) {
-			t.Fatalf("能力是被总开关关掉的，不该归因 base 档 %q：\n%s", bad, out)
-		}
-	}
+	return queryInt(t, db, `SELECT COUNT(*) FROM event_blobs`)
 }

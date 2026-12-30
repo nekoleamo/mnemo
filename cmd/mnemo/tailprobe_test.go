@@ -87,9 +87,7 @@ func TestTailProbe(t *testing.T) {
 			break
 		}
 		tried++
-		var n int
-		_ = db.R().QueryRow(`SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH ?1`, `"`+tok+`"`).Scan(&n)
-		if n > 0 {
+		if queryInt(t, db, `SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH ?1`, `"`+tok+`"`) > 0 {
 			found++
 		}
 	}
@@ -97,13 +95,11 @@ func TestTailProbe(t *testing.T) {
 
 	// ④ 造一套"只存在于尾巴里"的题集，量现链路能救几个（预期 0 = 这条通道现在完全没有）
 	var lines []string
-	for _, cand := range tailCandidates(db, 400) {
+	for _, cand := range tailCandidates(t, db, 400) {
 		if len(lines) >= 30 {
 			break
 		}
-		var n int
-		_ = db.R().QueryRow(`SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH ?1`, `"`+cand.tok+`"`).Scan(&n)
-		if n > 0 {
+		if queryInt(t, db, `SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH ?1`, `"`+cand.tok+`"`) > 0 {
 			continue
 		}
 		lines = append(lines, fmt.Sprintf(`{"q":%q,"kind":"taily","expect_session":%q}`, cand.tok, cand.sid))
@@ -183,20 +179,26 @@ type tailCand struct {
 }
 
 // tailCandidates 尾巴独有 + 全库 FTS 查不到的串，附带它所属的会话。
-func tailCandidates(db *store.DB, limit int) []tailCand {
+func tailCandidates(t *testing.T, db *store.DB, limit int) []tailCand {
+	t.Helper()
 	ids, err := truncatedIDs(db, limit)
 	if err != nil {
-		return nil
+		t.Fatalf("truncatedIDs 失败（不能静默返回空）：%v", err)
 	}
 	var out []tailCand
 	seen := map[string]bool{}
 	for _, id := range ids {
 		full, err := db.BlobText(id)
-		if err != nil || len(full) <= store.InlineMax {
+		if err != nil {
+			t.Fatalf("BlobText(%d) 失败（不能静默跳过）：%v", id, err)
+		}
+		if len(full) <= store.InlineMax {
 			continue
 		}
 		var sid string
-		_ = db.R().QueryRow(`SELECT session_id FROM events WHERE id = ?1`, id).Scan(&sid)
+		if err := db.R().QueryRow(`SELECT session_id FROM events WHERE id = ?1`, id).Scan(&sid); err != nil {
+			t.Fatalf("查 session_id 失败（断言不能吞掉 err）：%v", err)
+		}
 		inline, tail := full[:store.InlineMax], full[store.InlineMax:]
 		for _, tok := range distinctiveTokens(tail) {
 			if seen[tok] || strings.Contains(inline, tok) {

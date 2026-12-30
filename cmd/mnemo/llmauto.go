@@ -180,6 +180,10 @@ func llmPending(db *store.DB, key string) (int, string) {
 // llmBlocked 三道闸：档位 / 能力开关 / llm_cmd。返回空串表示可以跑。
 func llmBlocked(db *store.DB, key string) string {
 	if !tier.Usable(db, key) {
+		// 被总开关关掉时不能说成「base 档」：用户照提示切 pro 也是一场空。
+		if reason := tier.KillReason(key); reason != "" {
+			return reason
+		}
 		return "base 档不调模型（先 mnemo init --tier pro）"
 	}
 	if !modelcfg.Enabled(db, key) {

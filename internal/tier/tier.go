@@ -339,6 +339,19 @@ func KillSwitchEnv(key string) string {
 	return "MNEMO_CAP_" + strings.ToUpper(strings.ReplaceAll(key, "-", "_"))
 }
 
+// KillReason 能力被总开关关掉时的统一说法；没被关掉返回空串。
+//
+// 为什么要单独判：`Usable` 为假不只因为 base 档 —— 也可能是 `MNEMO_CAP_<KEY>=0`
+// 显式关掉。那种情况切 pro 也不生效，把原因一律写成"base 档"会让用户照做一场空
+// （2026-12-30 审查）。所有包共用这一句，别再各自拼一份。
+func KillReason(key string) string {
+	if !Killed(key) {
+		return ""
+	}
+	return fmt.Sprintf("%s 被 %s 关闭：切到 pro 档也不会生效（要启用先去掉这个环境变量）",
+		key, KillSwitchEnv(key))
+}
+
 // Killed 这条能力是否被 `MNEMO_CAP_<KEY>=0` 关掉。
 //
 // 为什么需要它：118 个旋钮各自能调参数，却没有一个"关掉这条能力"的统一入口 ——

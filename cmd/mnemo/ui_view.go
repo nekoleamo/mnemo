@@ -314,7 +314,12 @@ func (s *uiServer) refineVM(pending, provisional int) uiNotesRefine {
 	t := tier.Resolve(s.db.Tier())
 	switch {
 	case !tier.Allows(t, "note-refine"):
-		vm.Reason = "当前是 base 档：改写是 pro 档能力（mnemo init --tier pro）"
+		// 被总开关关掉时切 pro 也不生效，不能归因成 base 档。
+		if reason := tier.KillReason("note-refine"); reason != "" {
+			vm.Reason = reason
+		} else {
+			vm.Reason = "当前是 base 档：改写是 pro 档能力（mnemo init --tier pro）"
+		}
 		return vm
 	case !modelcfg.Enabled(s.db, "note-refine"):
 		vm.Reason = "note-refine 开关没开（mnemo model on note-refine）"
@@ -910,6 +915,9 @@ func (s *uiServer) capTestVM(key string) (uiConfirm, error) {
 func (s *uiServer) runCapTest(w http.ResponseWriter, r *http.Request) error {
 	key := r.PathValue("key")
 	if !tier.Usable(s.db, key) {
+		if reason := tier.KillReason(key); reason != "" {
+			return errors.New(reason)
+		}
 		return fmt.Errorf("%s 在当前档位（%s）不可用：mnemo init --tier pro", key, s.db.Tier())
 	}
 	// 界面给 3 s：浏览器不该被吊 10 秒，而"本机服务在不在"3 秒内必有结论；
@@ -1354,6 +1362,9 @@ func (s *uiServer) modelToggle(w http.ResponseWriter, r *http.Request) error {
 		return fmt.Errorf("%q 不是已知能力", key)
 	}
 	if !tier.Usable(s.db, key) {
+		if reason := tier.KillReason(key); reason != "" {
+			return errors.New(reason)
+		}
 		return fmt.Errorf("%s 在当前档位（%s）不可用：mnemo init --tier pro", key, s.db.Tier())
 	}
 	if found.Switch != "" && strings.TrimSpace(os.Getenv(found.Switch)) != "" {

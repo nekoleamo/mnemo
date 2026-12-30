@@ -15,6 +15,18 @@ import (
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
+// queryInt 单值整型查询：Scan 的 err 当场失败。
+//
+// 为什么不用 `_ = ...Scan(&n)`：吞掉 err 的断言会变成静默假通过（2026-12-30 审查）。
+func queryInt(t *testing.T, db *store.DB, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.R().QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatalf("查询失败（断言不能吞掉 err）：%s → %v", query, err)
+	}
+	return n
+}
+
 // fixtureDB 建一个带 1 个会话 / 4 条事件的库（复用 cli_test.go 的 fixture 形状）。
 func fixtureDB(t *testing.T) (dbPath, sessionsRoot string) {
 	t.Helper()

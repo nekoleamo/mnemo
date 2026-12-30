@@ -308,6 +308,10 @@ func capPing(ctx context.Context, db *store.DB, key string, timeout time.Duratio
 	case modelcfg.ProbeWritePath:
 		// 写路径不调模型：探活只确认"档位够 + 有来源会话"，免得把 LLM 通道的问题报成写不进去。
 		if !tier.Usable(db, key) {
+			// 被总开关关掉时切 pro 也不生效，不能归因成「只在 pro 档可用」。
+			if reason := tier.KillReason(key); reason != "" {
+				return "", fmt.Errorf("%s", reason)
+			}
 			return "", fmt.Errorf("%s 只在 pro 档可用（当前 %s）：base 档承诺纯读取", key, db.Tier())
 		}
 		return "写路径可用（pro 档；来源会话由 MCP 环境的 MNEMO_SESSION / PI_SESSION_ID 提供）", nil
