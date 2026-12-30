@@ -91,8 +91,7 @@ func TestCapKillReasonNotAttributedToBase(t *testing.T) {
 // TestDoctorCapKillNotMisattributedToBase 被能力总开关 `MNEMO_CAP_<KEY>=0` 关掉的能力
 // 不能被归因成「base 档」：那样用户切到 pro 也是一场空（2026-12-30 审查）。
 //
-// 钉三处用户可见输出：derivedGapCheck 的会话向量行、checkEmbedLayer 的 embedding 行、
-// checkRerankLayer 的重排行。
+// 钉两处用户可见输出：checkEmbedLayer 的会话向量行、checkRerankLayer 的重排行。
 func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
 	t.Setenv("MNEMO_TIER", "")
 	t.Setenv("MNEMO_EMBED_URL", "")
@@ -110,8 +109,7 @@ func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
 	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:9")
 	out, _ := runCLI(t, "doctor", "--db", dbPath)
 	for _, want := range []string{
-		"会话向量 未启用：vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效",
-		"· vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效",
+		"⚠ 会话向量 未启用：vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效",
 		"rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭：切到 pro 档也不会生效",
 	} {
 		if !strings.Contains(out, want) {
@@ -139,6 +137,71 @@ func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
 	out, _ = runCLI(t, "doctor", "--db", dbPath)
 	if !strings.Contains(out, "能力 rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭") {
 		t.Fatalf("没配重排地址时能力层应报出 rerank-local 被总开关关掉：\n%s", out)
+	}
+}
+
+// TestKilledCapabilityIsWarned 被总开关关掉的能力必须出 ⚠（计入 problems、退出码非零），
+// 不能因为层体检只打中性 · 行就从 problems 里消失（2026-12-30 审查 · class=kill-warn-dropped）。
+//
+// 钉三个边界：① 只关 vector-embed（别的都没配）时 doctor 仍非零，且该 ⚠ 只出一次；
+// ② base 档（没关总开关）不该把「未启用」报成 ⚠；③ 其他被杀能力（digest）仍出 ⚠。
+func TestKilledCapabilityIsWarned(t *testing.T) {
+	for _, c := range tier.All() {
+		t.Setenv(tier.KillSwitchEnv(c.Key), "")
+	}
+	t.Setenv("MNEMO_TIER", "")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	t.Setenv("MNEMO_RERANK_URL", "")
+	dbPath, _ := fixtureDB(t)
+	db := openTestDB(t, dbPath)
+	setProVectorTier(t, db, "Qwen3-Embedding-0.6B")
+	db.Close()
+
+	// ① 只关 vector-embed：必须有一条 ⚠，且只有一条（derivedGapCheck 不再重复打中性行）
+	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "0")
+	out, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("被杀能力应计入 problems、doctor 非零退出：\n%s", out)
+	}
+	if n := strings.Count(out, "vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭"); n != 1 {
+		t.Fatalf("被杀能力该恰好报一次，实际 %d 次：\n%s", n, out)
+	}
+	if strings.Contains(out, "· 会话向量 未启用") {
+		t.Fatalf("被杀能力不该只留中性 · 行：\n%s", out)
+	}
+	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "")
+
+	// ② 边界：base 档不是被杀，「未启用」不进 problems
+	dbBase := openTestDB(t, dbPath)
+	if err := dbBase.MetaSet("tier", "base"); err != nil {
+		dbBase.Close()
+		t.Fatal(err)
+	}
+	dbBase.Close()
+	out, _ = runCLI(t, "doctor", "--db", dbPath)
+	if strings.Contains(out, "⚠ 会话向量 未启用") {
+		t.Fatalf("base 档不该把未启用报成 ⚠：\n%s", out)
+	}
+	if !strings.Contains(out, "· 会话向量 未启用（base 档不调模型") {
+		t.Fatalf("base 档应保留中性行：\n%s", out)
+	}
+
+	// ③ 其它被杀能力（digest）：能力层仍出 ⚠
+	dbPro := openTestDB(t, dbPath)
+	if err := dbPro.MetaSet("tier", "pro"); err != nil {
+		dbPro.Close()
+		t.Fatal(err)
+	}
+	if err := modelcfg.SetEnabled(dbPro, "digest", true); err != nil {
+		dbPro.Close()
+		t.Fatal(err)
+	}
+	dbPro.Close()
+	t.Setenv("MNEMO_CAP_DIGEST", "0")
+	out, derr = runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil || !strings.Contains(out, "⚠ 能力 digest 被 MNEMO_CAP_DIGEST 关闭") {
+		t.Fatalf("其它被杀能力仍应出 ⚠ 并非零退出：\n%s", out)
 	}
 }
 

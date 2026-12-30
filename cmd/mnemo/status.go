@@ -581,11 +581,13 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		// 「base 档不调模型，所以这条路没开」自相矛盾，还把 doctor 退出码抬成非零（2026-12-29 审查）。
 		if !tier.Usable(db, "vector-embed") {
 			// 先看是不是被总开关关掉：那种情况切 pro 也不生效，归因成 base 档会让用户照做一场空。
-			if reason := tier.KillReason("vector-embed"); reason != "" {
-				fmt.Fprintf(out, "· 会话向量 未启用：%s\n", reason)
-			} else if with == 0 {
+			// 这一条由 checkEmbedLayer 统一报 ⚠（计入 problems）；这里不再重复打中性 · 行 ——
+			// 只打中性行会让被杀能力从 problems 里静默消失（2026-12-30 审查 · class=kill-warn-dropped）。
+			switch {
+			case tier.KillReason("vector-embed") != "":
+			case with == 0:
 				fmt.Fprintln(out, "· 会话向量 未启用（base 档不调模型；要的话先切 pro：mnemo init --tier pro）")
-			} else {
+			default:
 				fmt.Fprintf(out, "· 会话向量 覆盖 %d/%d 个会话（base 档不调模型，这条路没开）\n", with, total)
 			}
 		} else {
@@ -683,8 +685,11 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
 	if !tier.Usable(db, "vector-embed") {
 		// Usable 为假不只因为 base 档：也可能是被总开关显式关掉（那种情况切 pro 也不生效）。
+		// 被总开关关掉必须出 ⚠（计入 problems / 退出码非零）：同类的 rerank-local 在
+		// checkRerankLayer 里也是 warn，这里只打中性 · 行会让这条 kill 静默消失
+		// （2026-12-30 审查 · class=kill-warn-dropped）。derivedGapCheck 已让出这一条，不会重复计。
 		if reason := tier.KillReason("vector-embed"); reason != "" {
-			fmt.Fprintf(out, "· %s\n", reason)
+			warn("会话向量 未启用：%s", reason)
 			return
 		}
 		// base 档不调模型是铁律，但如果库里已经建好向量，用户其实是“只差一个开关”：
@@ -1104,8 +1109,9 @@ func checkMemoryHealth(out io.Writer, warn func(string, ...any), ok func(string,
 	}
 }
 
-// layerReportedKill 这个能力的总开关关闭已由对应层体检报过（derivedGapCheck / checkEmbedLayer /
-// checkRerankLayer），能力层就不再重复报一条 ⚠。
+// layerReportedKill 这个能力的总开关关闭已由对应层体检以 ⚠ 报过（checkEmbedLayer 的会话向量行 /
+// checkRerankLayer 的重排行），能力层就不再重复报一条 ⚠（计两遍 problems）。
+// 前提是层体检确实 warn：只打中性 · 行的层体检不能让出这一条（class=kill-warn-dropped）。
 func layerReportedKill(key string) bool {
 	switch key {
 	case "vector-embed":
@@ -1153,7 +1159,7 @@ func checkCapabilityHealth(out io.Writer, warn func(string, ...any), ok func(str
 			// 总开关 `MNEMO_CAP_<KEY>=0` 关掉的与「档位不够」是两回事：前者切 pro 也不生效，
 			// 借档位文案会让人照做一场空（2026-12-30 审查 · class=cap-kill-misattributed-to-base）。
 			if reason := tier.KillReason(c.Key); reason != "" {
-				// 已由各自的层体检报过的（vector-embed：derivedGapCheck/checkEmbedLayer；
+				// 已由各自的层体检以 ⚠ 报过的（vector-embed：checkEmbedLayer；
 				// rerank-local：配了 MNEMO_RERANK_URL 时的 checkRerankLayer）不再补一条 ⚠，
 				// 同根因出两行会把 problems 计两遍（2026-12-30 审查 · class=duplicate-kill-report）。
 				if layerReportedKill(c.Key) {
