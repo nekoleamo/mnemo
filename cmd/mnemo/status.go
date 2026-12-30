@@ -580,7 +580,10 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 		// base 档若还报「落后/过期 → mnemo vector build」，会与同一份输出里 checkEmbedLayer 的
 		// 「base 档不调模型，所以这条路没开」自相矛盾，还把 doctor 退出码抬成非零（2026-12-29 审查）。
 		if !tier.Usable(db, "vector-embed") {
-			if with == 0 {
+			// 先看是不是被总开关关掉：那种情况切 pro 也不生效，归因成 base 档会让用户照做一场空。
+			if reason := capKillReason("vector-embed"); reason != "" {
+				fmt.Fprintf(out, "· 会话向量 未启用：%s\n", reason)
+			} else if with == 0 {
 				fmt.Fprintln(out, "· 会话向量 未启用（base 档不调模型；要的话先切 pro：mnemo init --tier pro）")
 			} else {
 				fmt.Fprintf(out, "· 会话向量 覆盖 %d/%d 个会话（base 档不调模型，这条路没开）\n", with, total)
@@ -677,13 +680,23 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 //
 // 三种要报的情况：① tier=pro 但服务连不通（召回会静默退化成 base，用户却以为有语义能力）；
 // ② 线上服务但 key 没设（每次都会 401，白付延迟）；③ 库里向量是用别的模型建的（整条路会被闸掉）。
+// capKillReason 能力被总开关 `MNEMO_CAP_<KEY>=0` 关掉时的统一说法；没被关掉返回空串。
+//
+// 为什么要单独判：`tier.Usable` 为假不只因为 base 档 —— 也可能是总开关显式关掉。
+// 那种情况切 pro 也不生效，把原因一律写成"base 档"会让用户照做一场空（2026-12-30 审查）。
+func capKillReason(key string) string {
+	if !tier.Killed(key) {
+		return ""
+	}
+	return fmt.Sprintf("%s 被 %s 关闭：切到 pro 档也不会生效（要启用先去掉这个环境变量）",
+		key, tier.KillSwitchEnv(key))
+}
+
 func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
 	if !tier.Usable(db, "vector-embed") {
-		// Usable 为假不只因为 base 档：也可能是被 MNEMO_CAP_VECTOR_EMBED=0 显式关掉。
-		// 那种情况切 pro 也不生效，不能把提示一律归因 base 档（否则用户照做一场空）。
-		if tier.Killed("vector-embed") {
-			fmt.Fprintf(out, "· vector-embed 被 %s 关闭：切开后也不会生效（要启用先去掉这个环境变量）\n",
-				tier.KillSwitchEnv("vector-embed"))
+		// Usable 为假不只因为 base 档：也可能是被总开关显式关掉（那种情况切 pro 也不生效）。
+		if reason := capKillReason("vector-embed"); reason != "" {
+			fmt.Fprintf(out, "· %s\n", reason)
 			return
 		}
 		// base 档不调模型是铁律，但如果库里已经建好向量，用户其实是“只差一个开关”：
@@ -807,7 +820,11 @@ func checkRerankLayer(warn func(string, ...any), ok func(string, ...any), db *st
 		return
 	}
 	if !tier.Usable(db, "rerank-local") {
-		warn("配了 MNEMO_RERANK_URL（%s）但档位是 base：重排通道不生效（pro 档才允许调模型）", url)
+		if reason := capKillReason("rerank-local"); reason != "" {
+			warn("配了 MNEMO_RERANK_URL（%s）但 %s：重排通道不生效", url, reason)
+		} else {
+			warn("配了 MNEMO_RERANK_URL（%s）但档位是 base：重排通道不生效（pro 档才允许调模型）", url)
+		}
 		return
 	}
 	// 外发闸：非本机地址默认被拦（一个包都不发）。这里必须报 —— 否则用户会以为"重排开着、

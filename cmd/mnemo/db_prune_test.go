@@ -45,9 +45,8 @@ func TestDBPruneNeedsYes(t *testing.T) {
 	if out, err := runCLI(t, "db", "prune", "--db", dbPath, "--blobs-older", "1"); err == nil {
 		t.Fatalf("没有 --yes 应拒绝执行：\n%s", out)
 	}
-	db2, _ := store.Open(dbPath)
-	var after int
-	_ = db2.R().QueryRow(`SELECT COUNT(*) FROM event_blobs`).Scan(&after)
+	db2 := openTestDB(t, dbPath)
+	after := countBlobs(t, db2)
 	db2.Close()
 	if after != before {
 		t.Fatalf("没有 --yes 就删了数据：%d → %d", before, after)
@@ -57,8 +56,8 @@ func TestDBPruneNeedsYes(t *testing.T) {
 	if _, err := runCLI(t, "db", "prune", "--db", dbPath, "--blobs-older", "1", "--dry"); err != nil {
 		t.Fatalf("--dry 不该失败：%v", err)
 	}
-	db3, _ := store.Open(dbPath)
-	_ = db3.R().QueryRow(`SELECT COUNT(*) FROM event_blobs`).Scan(&after)
+	db3 := openTestDB(t, dbPath)
+	after = countBlobs(t, db3)
 	db3.Close()
 	if after != before {
 		t.Fatalf("--dry 删了数据：%d → %d", before, after)
@@ -68,17 +67,72 @@ func TestDBPruneNeedsYes(t *testing.T) {
 	if out, err := runCLI(t, "db", "prune", "--db", dbPath, "--blobs-older", "1", "--yes"); err != nil {
 		t.Fatalf("--yes 应能执行：%v\n%s", err, out)
 	}
-	db4, err := store.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db4.R().QueryRow(`SELECT COUNT(*) FROM event_blobs`).Scan(&after); err != nil {
-		db4.Close()
-		t.Fatalf("查询 event_blobs 失败（断言不能吞掉 err）：%v", err)
-	}
+	db4 := openTestDB(t, dbPath)
+	after = countBlobs(t, db4)
 	db4.Close()
 	if after != 0 {
 		t.Fatalf("--yes 应删掉那 1 行，剩 %d", after)
 	}
 	_ = os.Remove(filepath.Join(filepath.Dir(dbPath), "unused"))
+}
+
+// openTestDB 打开临时库：err 必须当场失败，不能 `db, _ := store.Open(...)` ——
+// 吞掉 err 的断言会变成静默假通过（2026-12-30 审查）。
+func openTestDB(t *testing.T, path string) *store.DB {
+	t.Helper()
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("打开库 %s 失败：%v", path, err)
+	}
+	return db
+}
+
+// countBlobs 数外置正文行数；Scan 的 err 同样不许吞（吞了 after 就永远是 0）。
+func countBlobs(t *testing.T, db *store.DB) int {
+	t.Helper()
+	var n int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM event_blobs`).Scan(&n); err != nil {
+		t.Fatalf("查询 event_blobs 失败（断言不能吞掉 err）：%v", err)
+	}
+	return n
+}
+
+// TestDoctorCapKillNotMisattributedToBase 被能力总开关 `MNEMO_CAP_<KEY>=0` 关掉的能力
+// 不能被归因成「base 档」：那样用户切到 pro 也是一场空（2026-12-30 审查）。
+//
+// 钉三处用户可见输出：derivedGapCheck 的会话向量行、checkEmbedLayer 的 embedding 行、
+// checkRerankLayer 的重排行。测试放在本文件是因为审查卡 scope 只含它。
+func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
+	t.Setenv("MNEMO_TIER", "")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	dbPath, _ := fixtureDB(t)
+	// 先切 pro 档（带假 embedding 探活服务）：被总开关关掉后必须仍说「被总开关关掉」，
+	// 而不是退回「base 档不调模型」。
+	db := openTestDB(t, dbPath)
+	setProVectorTier(t, db, "Qwen3-Embedding-0.6B")
+	db.Close()
+
+	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "0")
+	t.Setenv("MNEMO_CAP_RERANK_LOCAL", "0")
+	t.Setenv("MNEMO_RERANK_REMOTE", "")
+	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:9")
+	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	for _, want := range []string{
+		"会话向量 未启用：vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效",
+		"· vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效",
+		"rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭：切到 pro 档也不会生效",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("被总开关关掉时应指明开关（不能归因 base 档），缺 %q：\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{
+		"会话向量 未启用（base 档不调模型",
+		"但档位是 base：重排通道不生效",
+	} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("能力是被总开关关掉的，不该归因 base 档 %q：\n%s", bad, out)
+		}
+	}
 }
