@@ -144,8 +144,8 @@ func TestDomainShowJSONArraysNotNull(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, "domains"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// 最小合法包：markers 可以省，kinds 必填
-	body := "apiVersion: 1\nname: emptypack\nextract:\n  markers: []\n  kinds: [decision]\n"
+	// 最小合法包：markers 不写（YAML 里缺省→ nil，不能写 markers: [] 否则 nil 分支根本没走到），kinds 必填
+	body := "apiVersion: 1\nname: emptypack\nextract:\n  kinds: [decision]\n"
 	if err := os.WriteFile(filepath.Join(home, "domains", "emptypack.yaml"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
