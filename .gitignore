@@ -24,6 +24,8 @@ bench/golden/*.bak-*
 # 编辑器/系统
 .DS_Store
 feedback.jsonl
+# 运行期日志的 drain 中转文件（与 feedback.jsonl 同源，本机产物）
+feedback.jsonl.draining
 
 # 根目录二进制（历史里曾误入库；发布产物走 dist/ 与 scripts/package.sh）
 /mnemo
