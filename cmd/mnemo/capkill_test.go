@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -170,7 +171,56 @@ func TestKilledRerankWarnedWithoutHome(t *testing.T) {
 		t.Fatalf("HOME 不可解析时层体检仍应报出重排通道被总开关关掉：\n%s", out)
 	}
 	// 同一根因只出一行
+	if strings.Count(out, "配了 MNEMO_RERANK_URL") != 1 {
+		t.Fatalf("重排通道告警应只出一次，实际 %d 次：\n%s",
+			strings.Count(out, "配了 MNEMO_RERANK_URL"), out)
+	}
+	if strings.Count(out, "rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭") != 1 {
+		t.Fatalf("rerank-local 被关闭的告警应只出一次，实际 %d 次：\n%s",
+			strings.Count(out, "rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭"), out)
+	}
 	if strings.Contains(out, "⚠ 能力 rerank-local 被") {
+		t.Fatalf("同根因被重复报警：\n%s", out)
+	}
+}
+
+// TestKilledCapWarnedInEmptyDB 库为空（刚 init / 只配了 MCP）时，被 `MNEMO_CAP_<KEY>=0`
+// 关掉的能力也必顷出 ⚠：不依赖会话数据的层体检（embedding / 能力层 / 重排）不能搭在
+// `counts.Sessions > 0` 的门外，否则 kill 告警在空库上仍静默
+// （2026-12-30 审查 · class=kill-warn-dropped）。
+func TestKilledCapWarnedInEmptyDB(t *testing.T) {
+	for _, c := range tier.All() {
+		t.Setenv(tier.KillSwitchEnv(c.Key), "")
+	}
+	t.Setenv("MNEMO_TIER", "")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	t.Setenv("MNEMO_RERANK_REMOTE", "")
+	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:9")
+	t.Setenv("MNEMO_CAP_RERANK_LOCAL", "0")
+	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "0")
+	t.Setenv("MNEMO_CAP_DIGEST", "0")
+	// 空库：init 之后不 index，counts.Sessions == 0
+	dbPath := filepath.Join(t.TempDir(), "empty.db")
+	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", "", "--claude-root", "", "--tier", "pro"); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+
+	out, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("空库上被杀能力仍应计入 problems、doctor 非零退出：\n%s", out)
+	}
+	for _, want := range []string{
+		"⚠ 会话向量 未启用：vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭",
+		"rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭",
+		"⚠ 能力 digest 被 MNEMO_CAP_DIGEST 关闭",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("空库上被杀能力仍应出 ⚠，缺 %q：\n%s", want, out)
+		}
+	}
+	// 同一根因只出一行（层体检 vs 能力层不让位重复报）
+	if strings.Contains(out, "⚠ 能力 rerank-local 被") || strings.Contains(out, "⚠ 能力 vector-embed 被") {
 		t.Fatalf("同根因被重复报警：\n%s", out)
 	}
 }

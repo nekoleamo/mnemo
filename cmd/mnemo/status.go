@@ -482,6 +482,7 @@ func doctorReport(w io.Writer, dbPath string, reused *store.DB, staleHours, deri
 		ok("GUI：mnemo ui 可用（%s，只读）", uiDefaultAddr)
 	}
 
+	capLayerCheck(w, warn, ok, db)
 	if counts.Sessions > 0 {
 		derivedGapCheck(w, warn, ok, int(counts.Sessions), derivedGap, time.Duration(derivedStaleHours)*time.Hour, db)
 		// 评测成绩也当派生层看：它是"某时刻对某份语料"的快照，语料变了就不再代表现状
@@ -542,6 +543,20 @@ func sameFile(a, b string) bool {
 		return false
 	}
 	return os.SameFile(sa, sb)
+}
+
+// capLayerCheck 不依赖会话数据的层体检：embedding 层、能力层、重排通道。
+//
+// 为什么单独拎出来：derivedGapCheck 被 `counts.Sessions > 0` 门住，而这三项只读 db 与
+// 环境变量 —— 库为空（刚 init / 只配了 MCP）时整块不跑，被 `MNEMO_CAP_<KEY>=0` 关掉的
+// 能力就一条 ⚠ 都不出（能力层又因 layerReportedKill 让位）→ kill 告警静默
+// （2026-12-30 审查 · class=kill-warn-dropped）。
+// 三者里的 kill 告警口径：vector-embed 由 checkEmbedLayer、rerank-local 由 checkRerankLayer、
+// 其余能力由 checkCapabilityHealth 出 ⚠，互不让位（layerReportedKill）。
+func capLayerCheck(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
+	checkEmbedLayer(out, warn, ok, db)
+	checkCapabilityHealth(out, warn, ok, db)
+	checkRerankLayer(warn, ok, db)
 }
 
 // derivedGapCheck 检查三个派生层的覆盖率与新鲜度。
@@ -610,11 +625,11 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	// 它没了不会报错，只会让复述类召回悄悄掉一半（实测 hit@8 34→11），所以单独提示一句。
 	// 门槛比别的派生层宽（50%）：它是离线生成的通道，本来就不追新会话，覆盖一半以上算正常；
 	// 真正要抓的是"整层没了"（重建库后典型）和"只剩零头"。
-	checkEmbedLayer(out, warn, ok, db)
+	// checkEmbedLayer / checkCapabilityHealth / checkRerankLayer 不依赖会话数据，
+	// 统一由 capLayerCheck 在外层无条件调用（库为空时也要报被总开关关掉的能力）。
 	checkNotesHealth(out, warn, ok, db)
 	checkPagesHealth(out, warn, ok, db)
 	checkFactsHealth(out, warn, ok, db)
-	checkCapabilityHealth(out, warn, ok, db)
 	checkMemoryHealth(out, warn, ok, db)
 	checkDeepCacheHealth(out, ok, db)
 	// 英文合成问（§62）：中文模板/doc2query prompt 让英文查询在 base 档没有"预先写好的说法"，
@@ -644,11 +659,6 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	checkDeadTables(out, warn, ok, db)
 	checkSchemaDrift(out, warn, db)
 	checkBinaryMismatch(out, warn, db)
-	// 重排通道体检只用 db 与环境变量，不依赖 HOME：必须放在 UserHomeDir 分支**外面**。
-	// HOME 不可解析（cron / systemd / 容器常见）时层体检整块不跑，而能力层又因
-	// layerReportedKill("rerank-local") 让出这一条 → 被杀的 rerank-local 彻底静默
-	// （2026-12-30 审查 · class=kill-warn-dropped）。
-	checkRerankLayer(warn, ok, db)
 	if home, err := os.UserHomeDir(); err == nil {
 		checkEntryChain(out, warn, ok, home, db.Path())
 		checkInjectHook(out, warn, ok, home, db.Path())
