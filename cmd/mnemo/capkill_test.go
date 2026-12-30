@@ -194,26 +194,46 @@ func TestKilledRerankWarnedWithoutHome(t *testing.T) {
 // 而开发机上还可能多出与 kill 无关的 ⚠（如 embedding 目标没配），
 // 「非零退出」与「全文数 occurrences」都钉不住 kill 告警的增量与重数
 // （2026-12-30 审查 · class=test-assertion-weak）。
-func runDoctorJSON(t *testing.T, dbPath string) (int, []string) {
+func runDoctorRows(t *testing.T, dbPath string) (int, []checkRow) {
 	t.Helper()
 	out, _ := runCLI(t, "doctor", "--db", dbPath, "--json")
 	var rep struct {
-		Problems int `json:"problems"`
-		Checks   []struct {
-			Level string `json:"level"`
-			Text  string `json:"text"`
-		} `json:"checks"`
+		Problems int        `json:"problems"`
+		Checks   []checkRow `json:"checks"`
 	}
 	if err := json.Unmarshal([]byte(out), &rep); err != nil {
 		t.Fatalf("doctor --json 输出解析失败：%v\n%s", err, out)
 	}
-	var warns []string
-	for _, c := range rep.Checks {
-		if c.Level == "warn" {
-			warns = append(warns, c.Text)
+	return rep.Problems, rep.Checks
+}
+
+// runDoctorJSON 只取 problems 数与全部 ⚠ 行正文（保留重数）。
+func runDoctorJSON(t *testing.T, dbPath string) (int, []string) {
+	t.Helper()
+	problems, rows := runDoctorRows(t, dbPath)
+	return problems, warnTexts(rows)
+}
+
+// rowsWith 返回指定 level 且正文含 sub 的体检行（按重数，不靠全文子串）。
+func rowsWith(rows []checkRow, level, sub string) []string {
+	var out []string
+	for _, r := range rows {
+		if r.Level == level && strings.Contains(r.Text, sub) {
+			out = append(out, r.Text)
 		}
 	}
-	return rep.Problems, warns
+	return out
+}
+
+// warnTexts 从体检行里挑出 ⚠ 正文（保留重数）。
+func warnTexts(rows []checkRow) []string {
+	var warns []string
+	for _, r := range rows {
+		if r.Level == "warn" {
+			warns = append(warns, r.Text)
+		}
+	}
+	return warns
 }
 
 // warnDiff 返回 after 相对 before **按重数**多出来的 ⚠ 行（重复行也算独立一条）。
@@ -335,12 +355,9 @@ func TestEntryChecksRunInEmptyDB(t *testing.T) {
 	t.Setenv("MNEMO_EMBED_URL", "")
 	t.Setenv("MNEMO_EMBED_MODEL", "")
 	t.Setenv("MNEMO_RERANK_URL", "")
-	// pi 在、但钩子是缺版本标记的手工旧版 → checkInjectHook 必报 ⚠
+	// pi 在、钩子先不装（基线），再写缺版本标记的手工旧版 → checkInjectHook 必报 ⚠
 	ext := filepath.Join(home, ".pi", "agent", "extensions")
 	if err := os.MkdirAll(ext, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(hookPath(home), []byte("// 手工旧版\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dbPath := filepath.Join(t.TempDir(), "empty.db")
@@ -348,22 +365,40 @@ func TestEntryChecksRunInEmptyDB(t *testing.T) {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
 
-	_, warns := runDoctorJSON(t, dbPath)
-	found := false
-	for _, w := range warns {
-		if strings.Contains(w, "手工旧版") {
-			found = true
-		}
+	// 基线：空库 + pi 在 + 钩子未装 → 入口链体检必须已跑（一行中性说明）
+	baseProblems, baseRows := runDoctorRows(t, dbPath)
+	if n := len(rowsWith(baseRows, "info", "注入钩子未安装")); n != 1 {
+		t.Fatalf("空库上入口/钩子体检应已跑并给出「注入钩子未安装」中性行各一次，实际 %d 次：%+v", n, baseRows)
 	}
-	if !found {
-		t.Fatalf("空库上旧手工钩子仍应出 ⚠（入口/钩子体检不该被 counts.Sessions > 0 门住）：\n%q", warns)
+	baseWarns := warnTexts(baseRows)
+
+	if err := os.WriteFile(hookPath(home), []byte("// 手工旧版\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	killedProblems, killedRows := runDoctorRows(t, dbPath)
+
+	// 基线对照：只差一个钩子文件，新增 ⚠ 必须恰好一条且就是「手工旧版」那条
+	got := warnDiff(baseWarns, warnTexts(killedRows))
+	if len(got) != 1 || !strings.Contains(got[0], "手工旧版") {
+		t.Fatalf("空库上旧手工钩子应恰好新增一条含「手工旧版」的 ⚠（入口/钩子体检不该被 counts.Sessions > 0 门住）：\n得到 %q", got)
+	}
+	if killedProblems != baseProblems+1 {
+		t.Fatalf("旧手工钩子应让 problems 恰好 +1（基线 %d，现在 %d）：多报或少报都说明口径不对",
+			baseProblems, killedProblems)
 	}
 
-	// 家目录不可解析：体检不能静默跳过，至少一行中性说明
+	// 家目录不可解析：体检不能静默跳过，恰好一行中性说明，且不再报钩子 ⚠
 	t.Setenv("HOME", "")
-	out, _ := runCLI(t, "doctor", "--db", dbPath)
-	if !strings.Contains(out, "家目录不可解析") {
-		t.Fatalf("HOME 不可解析时应明说入口/钩子体检被跳过，而不是静默：\n%s", out)
+	noHomeProblems, noHomeRows := runDoctorRows(t, dbPath)
+	if n := len(rowsWith(noHomeRows, "info", "家目录不可解析")); n != 1 {
+		t.Fatalf("HOME 不可解析时应恰好一行中性说明（不是静默跳过），实际 %d 次：%+v", n, noHomeRows)
+	}
+	if n := len(rowsWith(noHomeRows, "warn", "手工旧版")); n != 0 {
+		t.Fatalf("HOME 不可解析时钩子体检已跳过，不该再出「手工旧版」⚠，实际 %d 次：%+v", n, noHomeRows)
+	}
+	if noHomeProblems > killedProblems {
+		t.Fatalf("HOME 不可解析只应少报（跳过钩子体检），problems 不该增加：之前 %d，现在 %d",
+			killedProblems, noHomeProblems)
 	}
 }
 
