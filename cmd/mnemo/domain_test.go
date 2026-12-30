@@ -135,8 +135,8 @@ func TestJsonSliceNilEncodesAsEmptyArray(t *testing.T) {
 	}
 }
 
-// TestDomainShowJSONArraysNotNull 自定义域包缺 markers / kinds 字段时，
-// `domain show --json` 的 markers / kinds / marker.words 必须是 [] 而不是 null。
+// TestDomainShowJSONArraysNotNull 自定义包可省 markers（Validate 只要求 kinds 非空、marker.words 非空），
+// `domain show --json` 的 markers 必须是 [] 而不是 null。
 func TestDomainShowJSONArraysNotNull(t *testing.T) {
 	dbPath, _ := fixtureDB(t)
 	home := t.TempDir()
@@ -144,7 +144,7 @@ func TestDomainShowJSONArraysNotNull(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, "domains"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// 缺 markers / kinds / words 的最小合法包
+	// 最小合法包：markers 可以省，kinds 必填
 	body := "apiVersion: 1\nname: emptypack\nextract:\n  markers: []\n  kinds: [decision]\n"
 	if err := os.WriteFile(filepath.Join(home, "domains", "emptypack.yaml"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)

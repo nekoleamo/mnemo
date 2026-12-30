@@ -134,15 +134,9 @@ func domainShowCmd(dbPath *string) *cobra.Command {
 			if asJSON {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
-				// 空结果必须是 [] 而不是 null：kinds / markers / marker.words 都没有 omitempty，
-				// 自定义包缺这些字段时 nil 切片会直接变 null。
-				p.Extract.Kinds = jsonSlice(p.Extract.Kinds)
-				ms := make([]domain.Marker, len(p.Extract.Markers))
-				copy(ms, p.Extract.Markers)
-				for i := range ms {
-					ms[i].Words = jsonSlice(ms[i].Words)
-				}
-				p.Extract.Markers = ms
+				// 空结果必须是 [] 而不是 null：Validate 只保证 kinds 非空、marker.words 非空，
+				// 只有 markers 可以省（markers: [] 合法），所以只需归一这一处。
+				p.Extract.Markers = jsonSlice(p.Extract.Markers)
 				return enc.Encode(p)
 			}
 			// 打印**实际加载路径**：这行能省掉 80% 的"我改了怎么没生效"排查

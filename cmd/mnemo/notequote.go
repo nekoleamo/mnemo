@@ -76,10 +76,11 @@ func noteQuoteCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			if jsonOut {
-				if sugs == nil {
-					sugs = []store.QuoteSuggestion{}
+				// --show 在 JSON 路径同样生效（之前提前返回、flag 被静默忽略）：0 = 全列，>0 截到前 show 条
+				if show > 0 && len(sugs) > show {
+					sugs = sugs[:show]
 				}
-				return json.NewEncoder(out).Encode(sugs)
+				return json.NewEncoder(out).Encode(jsonSlice(sugs))
 			}
 			// 覆盖率下限已在 SuggestQuotes 里过滤（--json 与人类可读共用同一库口径），
 			// 调任方不再重筛 —— 两边各筛一遍很容易只改一边（2026-12-29：--json 漏筛）。

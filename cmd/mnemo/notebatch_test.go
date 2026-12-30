@@ -440,3 +440,57 @@ func TestNoteQuoteJSONApplyRejected(t *testing.T) {
 		t.Fatalf("note quote --apply 应正常：%v\n%s", err, out)
 	}
 }
+
+// TestNoteQuoteJSONRespectsShow `--show` 在 --json 路径同样生效（以前 JSON 分支提前返回，flag 被静默忽略）。
+func TestNoteQuoteJSONRespectsShow(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertSource(store.Source{ID: "pi", Kind: "jsonl", Root: "/tmp/pi"}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	sid := "01a00000-eeee-7000-8000-000000000005"
+	if err := db.UpsertSession(store.SessionRow{ID: sid, SourceID: "pi", Harness: "pi", Project: "/p", StartedAt: 1}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]store.EventRow{
+		{SessionID: sid, TurnIdx: 1, TS: 1, Role: "assistant", Kind: "turn", Text: "决定：构建一律走 tools/sandbox.sh，别直跑宿主"},
+	}); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	for _, txt := range []string{"构建一律走 tools/sandbox.sh，别直跑宿主", "别直跑宿主，构建一律走 tools/sandbox.sh"} {
+		if _, err := db.AddNote(store.Note{Project: "p", Kind: "decision", State: "pending", SourceSession: sid, Text: txt}); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	decode := func(args ...string) []store.QuoteSuggestion {
+		t.Helper()
+		out, err := runCLI(t, append([]string{"note", "quote", "--json", "--db", dbPath}, args...)...)
+		if err != nil {
+			t.Fatalf("note quote --json %v: %v\n%s", args, err, out)
+		}
+		var sugs []store.QuoteSuggestion
+		if err := json.Unmarshal([]byte(out), &sugs); err != nil {
+			t.Fatalf("输出不是 JSON 数组：%v\n%s", err, out)
+		}
+		return sugs
+	}
+	all := decode("--min", "0.05")
+	if len(all) < 2 {
+		t.Fatalf("应至少 2 条候选：%d\n%+v", len(all), all)
+	}
+	if one := decode("--min", "0.05", "--show", "1"); len(one) != 1 {
+		t.Fatalf("--show 1 在 --json 路径应只给 1 条，得到 %d", len(one))
+	}
+	if all0 := decode("--min", "0.05", "--show", "0"); len(all0) != len(all) {
+		t.Fatalf("--show 0 应全列：%d vs %d", len(all0), len(all))
+	}
+}
