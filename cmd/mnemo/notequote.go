@@ -65,6 +65,11 @@ func noteQuoteCmd() *cobra.Command {
 			if show < 0 {
 				return fmt.Errorf("--show 必须 >= 0，拿到 %d", show)
 			}
+			// --json 与 --apply 同用不能静默变成干跑（写库请求不能凭空消失，
+			// JSON 数组形状也没有写库回执的位置）：直接报错让调用方自己选。
+			if jsonOut && apply {
+				return fmt.Errorf("--json 不能与 --apply 同用（--json 只输出建议数组，没有写库回执）；要写库请去掉 --json，或先 --json 看完再去掉它跑 --apply")
+			}
 			sugs, err := db.SuggestQuotes(limit, minCov)
 			if err != nil {
 				return err

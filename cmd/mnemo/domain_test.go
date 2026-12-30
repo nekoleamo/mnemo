@@ -112,21 +112,60 @@ extract:
 	}
 }
 
-// TestDomainLsJSONEmptyIsArray 空结果 JSON 契约：`domain ls --json` 的列表必须是 [] 而不是 null。
-func TestDomainLsJSONEmptyIsArray(t *testing.T) {
-	dbPath, _ := fixtureDB(t)
-	out, err := runCLI(t, "domain", "ls", "--json", "--db", dbPath)
+// TestJsonSliceNilEncodesAsEmptyArray jsonSlice 的契约：nil 切片编码出来是 [] 而不是 null。
+// （原来的 TestDomainLsJSONEmptyIsArray 拿 `domain ls --json` 锁这条契约，可内置域包永远非空、
+// 这条路径永不触发空结果 —— 2026-12-30 审查指出断言是空的，改成直接测再换一条真会返空的出口。）
+func TestJsonSliceNilEncodesAsEmptyArray(t *testing.T) {
+	var nilSlice []struct{}
+	got, err := json.Marshal(jsonSlice(nilSlice))
 	if err != nil {
-		t.Fatalf("domain ls --json: %v\n%s", err, out)
+		t.Fatal(err)
 	}
-	if strings.TrimSpace(out) == "null" || strings.HasPrefix(strings.TrimSpace(out), "null") {
-		t.Fatalf("domain ls --json 不能输出 null：\n%s", out)
+	if string(got) != "[]" {
+		t.Fatalf("nil 切片经 jsonSlice 应编码为 []，得到 %s", got)
 	}
-	var rows []map[string]any
-	if err := json.Unmarshal([]byte(out), &rows); err != nil {
-		t.Fatalf("domain ls --json 不是合法数组：%v\n%s", err, out)
+	// 真会返空的 CLI 出口：不存在的通道 → config weights all --json 必须是 []
+	dbPath, _ := fixtureDB(t)
+	out, err := runCLI(t, "config", "weights", "all", "--json", "--channel", "不存在的通道", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("config weights all --json --channel: %v\n%s", err, out)
 	}
-	if len(rows) == 0 {
-		t.Fatal("内置域包至少应有几条")
+	if strings.TrimSpace(out) != "[]" {
+		t.Fatalf("空结果应输出 []，得到 %q", out)
+	}
+}
+
+// TestDomainShowJSONArraysNotNull 自定义域包缺 markers / kinds 字段时，
+// `domain show --json` 的 markers / kinds / marker.words 必须是 [] 而不是 null。
+func TestDomainShowJSONArraysNotNull(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	home := t.TempDir()
+	t.Setenv("MNEMO_HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, "domains"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 缺 markers / kinds / words 的最小合法包
+	body := "apiVersion: 1\nname: emptypack\nextract:\n  markers: []\n  kinds: [decision]\n"
+	if err := os.WriteFile(filepath.Join(home, "domains", "emptypack.yaml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "domain", "show", "emptypack", "--json", "--db", dbPath)
+	if err != nil {
+		t.Fatalf("domain show --json: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "null") {
+		t.Fatalf("domain show --json 不该出现 null：\n%s", out)
+	}
+	var p struct {
+		Extract struct {
+			Markers []map[string]any `json:"markers"`
+			Kinds   []string         `json:"kinds"`
+		} `json:"extract"`
+	}
+	if err := json.Unmarshal([]byte(out), &p); err != nil {
+		t.Fatalf("domain show --json 不是合法 JSON：%v\n%s", err, out)
+	}
+	if p.Extract.Markers == nil {
+		t.Fatalf("markers 应为 [] 而不是 null：\n%s", out)
 	}
 }

@@ -424,3 +424,19 @@ func TestNoteQuoteShowNegativeRejected(t *testing.T) {
 		}
 	}
 }
+
+// TestNoteQuoteJSONApplyRejected `--json` 与 `--apply` 同用不能被静默当成干跑（写库请求不能消失）。
+func TestNoteQuoteJSONApplyRejected(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	out, err := runCLI(t, "note", "quote", "--json", "--apply", "--db", dbPath)
+	if err == nil || !strings.Contains(err.Error(), "--json") || !strings.Contains(err.Error(), "--apply") {
+		t.Fatalf("note quote --json --apply 应报错并点出两个 flag：err=%v\n%s", err, out)
+	}
+	// 单独用各自照常
+	if out, err := runCLI(t, "note", "quote", "--json", "--db", dbPath); err != nil {
+		t.Fatalf("note quote --json 应正常：%v\n%s", err, out)
+	}
+	if out, err := runCLI(t, "note", "quote", "--apply", "--db", dbPath); err != nil {
+		t.Fatalf("note quote --apply 应正常：%v\n%s", err, out)
+	}
+}
