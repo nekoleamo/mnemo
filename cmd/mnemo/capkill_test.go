@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -184,10 +188,59 @@ func TestKilledRerankWarnedWithoutHome(t *testing.T) {
 	}
 }
 
+// runDoctorJSON 跑一次 `doctor --json`，返回 problems 数与全部 ⚠ 行正文（保留重数）。
+//
+// 为什么不用整段输出做子串/Count 断言：空库 doctor 本就因缺源/0 事件/0 会话非零退出，
+// 而开发机上还可能多出与 kill 无关的 ⚠（如 embedding 目标没配），
+// 「非零退出」与「全文数 occurrences」都钉不住 kill 告警的增量与重数
+// （2026-12-30 审查 · class=test-assertion-weak）。
+func runDoctorJSON(t *testing.T, dbPath string) (int, []string) {
+	t.Helper()
+	out, _ := runCLI(t, "doctor", "--db", dbPath, "--json")
+	var rep struct {
+		Problems int `json:"problems"`
+		Checks   []struct {
+			Level string `json:"level"`
+			Text  string `json:"text"`
+		} `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("doctor --json 输出解析失败：%v\n%s", err, out)
+	}
+	var warns []string
+	for _, c := range rep.Checks {
+		if c.Level == "warn" {
+			warns = append(warns, c.Text)
+		}
+	}
+	return rep.Problems, warns
+}
+
+// warnDiff 返回 after 相对 before **按重数**多出来的 ⚠ 行（重复行也算独立一条）。
+func warnDiff(before, after []string) []string {
+	seen := make(map[string]int, len(before))
+	for _, w := range before {
+		seen[w]++
+	}
+	var out []string
+	for _, w := range after {
+		if seen[w] > 0 {
+			seen[w]--
+			continue
+		}
+		out = append(out, w)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // TestKilledCapWarnedInEmptyDB 库为空（刚 init / 只配了 MCP）时，被 `MNEMO_CAP_<KEY>=0`
 // 关掉的能力也必顷出 ⚠：不依赖会话数据的层体检（embedding / 能力层 / 重排）不能搭在
 // `counts.Sessions > 0` 的门外，否则 kill 告警在空库上仍静默
 // （2026-12-30 审查 · class=kill-warn-dropped）。
+//
+// 断言用 problems 增量 + ⚠ 行集合差（按重数）：基线对照基准就是同一个空库、
+// 只差三个 kill 开关，所以新增的 ⚠ 必须恰好是这三条、各一条。
 func TestKilledCapWarnedInEmptyDB(t *testing.T) {
 	for _, c := range tier.All() {
 		t.Setenv(tier.KillSwitchEnv(c.Key), "")
@@ -196,32 +249,121 @@ func TestKilledCapWarnedInEmptyDB(t *testing.T) {
 	t.Setenv("MNEMO_EMBED_URL", "")
 	t.Setenv("MNEMO_EMBED_MODEL", "")
 	t.Setenv("MNEMO_RERANK_REMOTE", "")
-	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:9")
-	t.Setenv("MNEMO_CAP_RERANK_LOCAL", "0")
-	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "0")
-	t.Setenv("MNEMO_CAP_DIGEST", "0")
+	t.Setenv("MNEMO_RERANK_URL", "")
 	// 空库：init 之后不 index，counts.Sessions == 0
 	dbPath := filepath.Join(t.TempDir(), "empty.db")
-	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", "", "--claude-root", "", "--tier", "pro"); err != nil {
+	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", "", "--claude-root", "", "--tier", "base"); err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
 
-	out, derr := runCLI(t, "doctor", "--db", dbPath)
-	if derr == nil {
-		t.Fatalf("空库上被杀能力仍应计入 problems、doctor 非零退出：\n%s", out)
+	baseProblems, baseWarns := runDoctorJSON(t, dbPath)
+
+	t.Setenv("MNEMO_CAP_RERANK_LOCAL", "0")
+	t.Setenv("MNEMO_CAP_VECTOR_EMBED", "0")
+	t.Setenv("MNEMO_CAP_DIGEST", "0")
+	killedProblems, killedWarns := runDoctorJSON(t, dbPath)
+
+	want := []string{
+		"会话向量 未启用：vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效（要启用先去掉这个环境变量）",
+		"能力 rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭：切到 pro 档也不会生效（要启用先去掉这个环境变量）",
+		"能力 digest 被 MNEMO_CAP_DIGEST 关闭：切到 pro 档也不会生效（要启用先去掉这个环境变量）",
 	}
-	for _, want := range []string{
-		"⚠ 会话向量 未启用：vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭",
-		"rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭",
-		"⚠ 能力 digest 被 MNEMO_CAP_DIGEST 关闭",
-	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("空库上被杀能力仍应出 ⚠，缺 %q：\n%s", want, out)
+	sort.Strings(want)
+	got := warnDiff(baseWarns, killedWarns)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("空库上关掉三个能力后新增 ⚠ 应恰好是这三条各一次：\n得到 %q\n想要 %q", got, want)
+	}
+	if killedProblems != baseProblems+len(want) {
+		t.Fatalf("空库上被杀能力应让 problems 恰好 +%d（基线 %d，现在 %d）：多报或少报都说明口径不对",
+			len(want), baseProblems, killedProblems)
+	}
+}
+
+// TestKilledZeroModelCapsWarned 零模型能力（不在 modelcfg.Caps 的 ProCaps 循环里）被
+// `MNEMO_CAP_<KEY>=0` 关掉时也必顷出 ⚠：checkCapabilityHealth 只遍历 ProCaps 会让整类
+// 能力 kill 后 doctor 逐字无变化（2026-12-30 审查 · class=kill-warn-dropped · high）。
+//
+// 断言：空库基线基础上一口气关掉六个零模型能力，新增 ⚠ 恰好是这六条各一次。
+func TestKilledZeroModelCapsWarned(t *testing.T) {
+	for _, c := range tier.All() {
+		t.Setenv(tier.KillSwitchEnv(c.Key), "")
+	}
+	t.Setenv("MNEMO_TIER", "")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	t.Setenv("MNEMO_RERANK_URL", "")
+	dbPath := filepath.Join(t.TempDir(), "empty.db")
+	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", "", "--claude-root", "", "--tier", "base"); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	baseProblems, baseWarns := runDoctorJSON(t, dbPath)
+
+	killed := []string{"fts", "notes", "page", "doc", "sync", "synth-template"}
+	for _, k := range killed {
+		c, ok := tier.Lookup(k)
+		if !ok {
+			t.Fatalf("能力表没有 %q：测试用的键写错了", k)
+		}
+		if c.NeedsPro() {
+			t.Fatalf("%q 是 pro 能力，本用例钉的是零模型能力那条路", k)
+		}
+		t.Setenv(tier.KillSwitchEnv(k), "0")
+	}
+	killedProblems, killedWarns := runDoctorJSON(t, dbPath)
+
+	var want []string
+	for _, k := range killed {
+		want = append(want, "能力 "+tier.KillReason(k))
+	}
+	sort.Strings(want)
+	got := warnDiff(baseWarns, killedWarns)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("关掉零模型能力后新增 ⚠ 应恰好是这六条各一次：\n得到 %q\n想要 %q", got, want)
+	}
+	if killedProblems != baseProblems+len(want) {
+		t.Fatalf("problems 应恰好 +%d（基线 %d，现在 %d）", len(want), baseProblems, killedProblems)
+	}
+}
+
+// TestEntryChecksRunInEmptyDB 入口 / 钩子 / 技能体检不依赖会话数据：库里有 0 个会话
+// （刚 init / 只配了 MCP）时它们也不能整块静默；家目录不可解析时至少留一行中性说明，
+// 不能悄悄跳过（2026-12-30 审查 · class=kill-warn-dropped）。
+func TestEntryChecksRunInEmptyDB(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_TIER", "")
+	t.Setenv("MNEMO_EMBED_URL", "")
+	t.Setenv("MNEMO_EMBED_MODEL", "")
+	t.Setenv("MNEMO_RERANK_URL", "")
+	// pi 在、但钩子是缺版本标记的手工旧版 → checkInjectHook 必报 ⚠
+	ext := filepath.Join(home, ".pi", "agent", "extensions")
+	if err := os.MkdirAll(ext, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hookPath(home), []byte("// 手工旧版\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "empty.db")
+	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", "", "--claude-root", "", "--tier", "base"); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+
+	_, warns := runDoctorJSON(t, dbPath)
+	found := false
+	for _, w := range warns {
+		if strings.Contains(w, "手工旧版") {
+			found = true
 		}
 	}
-	// 同一根因只出一行（层体检 vs 能力层不让位重复报）
-	if strings.Contains(out, "⚠ 能力 rerank-local 被") || strings.Contains(out, "⚠ 能力 vector-embed 被") {
-		t.Fatalf("同根因被重复报警：\n%s", out)
+	if !found {
+		t.Fatalf("空库上旧手工钩子仍应出 ⚠（入口/钩子体检不该被 counts.Sessions > 0 门住）：\n%q", warns)
+	}
+
+	// 家目录不可解析：体检不能静默跳过，至少一行中性说明
+	t.Setenv("HOME", "")
+	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	if !strings.Contains(out, "家目录不可解析") {
+		t.Fatalf("HOME 不可解析时应明说入口/钩子体检被跳过，而不是静默：\n%s", out)
 	}
 }
 

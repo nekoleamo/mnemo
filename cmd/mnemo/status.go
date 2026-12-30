@@ -545,18 +545,31 @@ func sameFile(a, b string) bool {
 	return os.SameFile(sa, sb)
 }
 
-// capLayerCheck 不依赖会话数据的层体检：embedding 层、能力层、重排通道。
+// capLayerCheck 不依赖会话数据的层体检：embedding 层、能力层、重排通道、真机入口四件。
 //
-// 为什么单独拎出来：derivedGapCheck 被 `counts.Sessions > 0` 门住，而这三项只读 db 与
-// 环境变量 —— 库为空（刚 init / 只配了 MCP）时整块不跑，被 `MNEMO_CAP_<KEY>=0` 关掉的
+// 为什么单独拎出来：derivedGapCheck 被 `counts.Sessions > 0` 门住，而这几项只读 db、环境变量
+// 与家目录路径 —— 库为空（刚 init / 只配了 MCP）时整块不跑，被 `MNEMO_CAP_<KEY>=0` 关掉的
 // 能力就一条 ⚠ 都不出（能力层又因 layerReportedKill 让位）→ kill 告警静默
 // （2026-12-30 审查 · class=kill-warn-dropped）。
-// 三者里的 kill 告警口径：vector-embed 由 checkEmbedLayer、rerank-local 由 checkRerankLayer、
-// 其余能力由 checkCapabilityHealth 出 ⚠，互不让位（layerReportedKill）。
+// 入口/钩子/技能四项同样只读家目录文件，与库里有几会话无关，一起外提；家目录不可解析时
+// 明说跳过（不静默：否则 cron/systemd/容器里整块体检凭空消失）。
+// kill 告警口径：vector-embed 由 checkEmbedLayer、rerank-local 由 checkRerankLayer、
+// 其余能力（含零模型能力）由 checkCapabilityHealth 出 ⚠，互不让位（layerReportedKill）。
 func capLayerCheck(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
 	checkEmbedLayer(out, warn, ok, db)
 	checkCapabilityHealth(out, warn, ok, db)
 	checkRerankLayer(warn, ok, db)
+	home, herr := os.UserHomeDir()
+	if herr != nil || home == "" {
+		fmt.Fprintln(out, "· 家目录不可解析（HOME 未设）：钩子/技能/入口路径体检跳过（库路径用 --db 指定）")
+		return
+	}
+	checkEntryChain(out, warn, ok, home, db.Path())
+	checkInjectHook(out, warn, ok, home, db.Path())
+	if exe, err := os.Executable(); err == nil {
+		checkClaudeHook(out, ok, home, db.Path(), exe)
+	}
+	checkSkill(out, warn, ok, home)
 }
 
 // derivedGapCheck 检查三个派生层的覆盖率与新鲜度。
@@ -659,14 +672,8 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 	checkDeadTables(out, warn, ok, db)
 	checkSchemaDrift(out, warn, db)
 	checkBinaryMismatch(out, warn, db)
-	if home, err := os.UserHomeDir(); err == nil {
-		checkEntryChain(out, warn, ok, home, db.Path())
-		checkInjectHook(out, warn, ok, home, db.Path())
-		if exe, err := os.Executable(); err == nil {
-			checkClaudeHook(out, ok, home, db.Path(), exe)
-		}
-		checkSkill(out, warn, ok, home)
-	}
+	// checkEntryChain / checkInjectHook / checkClaudeHook / checkSkill 只用家目录路径 +
+	// 环境变量，不依赖会话数据，由 capLayerCheck 在外层无条件调用（空库也跑）。
 	fmt.Fprintf(out, "· %s\n", maint.Status(db, time.Now()))
 	if n, builtAt, err := db.QueryCoverage("doc2query"); err == nil {
 		// 待补数必须与 `synth export` 的候选条件同源（store.Doc2QueryBacklog）——
@@ -1151,6 +1158,16 @@ func layerReportedKill(key string) bool {
 // 判据全部来自 tier 与 modelcfg：这里不写"这个能力要不要模型/要不要 pro"，只读表。
 func checkCapabilityHealth(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
 	t := tier.Resolve(db.Tier())
+	// 被 `MNEMO_CAP_<KEY>=0` 关掉的**所有**能力都要出 ⚠ —— 含零模型能力（fts / notes /
+	// synth-template / page / doc / sync…）。它们不在 modelcfg.Caps（那只是 pro 能力）里，
+	// 只在下面遍历 ProCaps 时看会整类静默（2026-12-30 审查 · class=kill-warn-dropped · high）。
+	// 已由各自层体检以 ⚠ 报过的键（layerReportedKill）让位，同根因不出两行。
+	for _, c := range tier.All() {
+		if !tier.Killed(c.Key) || layerReportedKill(c.Key) {
+			continue
+		}
+		warn("能力 %s", tier.KillReason(c.Key))
+	}
 	caps := modelcfg.Caps(db)
 	// 数据探测器：只给"有现成 coverage 函数"的能力登记，其余能力不追覆盖率（它们的数据在各层的
 	// checkXxxHealth 里已经报了，重复报两个 ⚠ 只会让人以为坏了两处）。
@@ -1170,16 +1187,9 @@ func checkCapabilityHealth(out io.Writer, warn func(string, ...any), ok func(str
 		usable := tier.Allows(t, c.Key)
 		switch {
 		case !usable:
-			// 总开关 `MNEMO_CAP_<KEY>=0` 关掉的与「档位不够」是两回事：前者切 pro 也不生效，
-			// 借档位文案会让人照做一场空（2026-12-30 审查 · class=cap-kill-misattributed-to-base）。
-			if reason := tier.KillReason(c.Key); reason != "" {
-				// 已由各自的层体检以 ⚠ 报过的（vector-embed：checkEmbedLayer；
-				// rerank-local：配了 MNEMO_RERANK_URL 时的 checkRerankLayer）不再补一条 ⚠，
-				// 同根因出两行会把 problems 计两遍（2026-12-30 审查 · class=duplicate-kill-report）。
-				if layerReportedKill(c.Key) {
-					continue
-				}
-				warn("能力 %s", reason)
+			// 总开关 `MNEMO_CAP_<KEY>=0` 关掉的在函数开头已统一报过 ⚠（含零模型能力），
+			// 不再归因 base 档、也不再补第二条（2026-12-30 审查 · class=duplicate-kill-report）。
+			if tier.KillReason(c.Key) != "" {
 				continue
 			}
 			// 只报"用户以为开了它"这一种：显式打开 + 档位不允许。
