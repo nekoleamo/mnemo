@@ -739,3 +739,55 @@ func TestArchiveEnvInvalidNotSwallowed(t *testing.T) {
 		t.Fatalf("非法 MNEMO_ARCHIVE_KEEP 应报出来（含变量名）：\n%s", out)
 	}
 }
+
+// TestArchiveFlagValidationAndLegacyJSON ① --days / --keep 非法值直接报错（不静默换默认）；
+// ② 旧格式归档 + --allow-legacy + --json 只出纯 JSON（restored 计数在 JSON 里，人读文案走 io.Discard）。
+func TestArchiveFlagValidationAndLegacyJSON(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"archive", "--days", "0"}, "--days 必须 >= 1"},
+		{[]string{"archive", "--days", "-3"}, "--days 必须 >= 1"},
+		{[]string{"archive", "--keep", "-1"}, "--keep 必须 >= 0"},
+	} {
+		out, err := runCLI(t, append(append([]string{}, c.args...), "--db", dbPath)...)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%v 应报 %q：err=%v\n%s", c.args, c.want, err, out)
+		}
+	}
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.AddNote(store.Note{Kind: "decision", State: "rejected", Text: "旧格式归档里的结论"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 手写旧格式归档：只有 notes 行、没有 sha256 校验行
+	line, err := json.Marshal(store.Note{ID: id, Kind: "decision", State: "rejected", Text: "旧格式归档里的结论"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`DELETE FROM notes WHERE id = ?1`, id); err != nil {
+		t.Fatal(err)
+	}
+	lf := filepath.Join(t.TempDir(), "legacy.jsonl")
+	if err := os.WriteFile(lf, append(line, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "archive", "--db", dbPath, "--restore", lf, "--allow-legacy", "--json")
+	if err != nil {
+		t.Fatalf("archive --restore --allow-legacy --json: %v\n%s", err, out)
+	}
+	var res archiveRestoreResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("--allow-legacy --json 应输出纯 JSON：%v\n%s", err, out)
+	}
+	if res.Restored != 1 {
+		t.Fatalf("旧格式 --json 恢复应 restored=1：%+v\n%s", res, out)
+	}
+}

@@ -247,7 +247,7 @@ func (d *DB) LoadVectors(maxDocs int) (*VectorSet, string, error) {
 	if maxDocs > 0 {
 		lim = fmt.Sprintf(" LIMIT %d", maxDocs)
 	}
-	rows, err := d.R().Query(`SELECT session_id, seg, dim, vec FROM session_vectors
+	rows, err := d.R().Query(`SELECT session_id, seg, model, dim, vec FROM session_vectors
 		ORDER BY session_id, seg` + lim)
 	if err != nil {
 		return nil, "", vecmath.ErrNoModel
@@ -255,14 +255,17 @@ func (d *DB) LoadVectors(maxDocs int) (*VectorSet, string, error) {
 	defer rows.Close()
 	set := &VectorSet{K: dim}
 	for rows.Next() {
-		var id, seg string
+		var id, seg, rmodel string
 		var rdim int
 		var blob []byte
-		if err := rows.Scan(&id, &seg, &rdim, &blob); err != nil {
+		if err := rows.Scan(&id, &seg, &rmodel, &rdim, &blob); err != nil {
 			return nil, "", err
 		}
-		// 逐行复核维度：sessionVecHeader 是前置的独立查询（TOCTOU），扫描窗口里别进程
-		// 写入换维度行时，body 长度与 K 不一致会让 Int8Dot 越界 panic 或静默算错余弦。
+		// 逐行复核模型+维度：sessionVecHeader 是前置的独立查询（TOCTOU），扫描窗口里别进程
+		// 写入换模型/换维度行时，不同向量空间会被静默混算（或 Int8Dot 越界 panic）。
+		if rmodel != model {
+			return nil, "", fmt.Errorf("%s/%s: 向量模型 %q 与表头模型 %q 不一致（扫描期间表被改写？）→ mnemo vector build --rebuild", id, seg, rmodel, model)
+		}
 		if rdim != set.K {
 			return nil, "", fmt.Errorf("%s/%s: 向量维度 %d 与表头维度 %d 不一致（扫描期间表被改写？）→ mnemo vector build --rebuild", id, seg, rdim, set.K)
 		}
@@ -473,7 +476,7 @@ func (d *DB) LoadVectorsByBytes(maxBytes int) (*VectorSet, string, error) {
 		return &VectorSet{}, model, nil
 	}
 	// 与 VectorBudgetPlan 同一排序：预算内的会话是这条序的前缀
-	rows, err := d.R().Query(`SELECT v.session_id, v.seg, v.dim, v.vec
+	rows, err := d.R().Query(`SELECT v.session_id, v.seg, v.model, v.dim, v.vec
 		FROM session_vectors v LEFT JOIN sessions s ON s.id = v.session_id
 		ORDER BY COALESCE(s.started_at, 0) DESC, v.session_id, v.seg`)
 	if err != nil {
@@ -486,13 +489,16 @@ func (d *DB) LoadVectorsByBytes(maxBytes int) (*VectorSet, string, error) {
 		if kept >= plan.KeptRows {
 			break
 		}
-		var id, seg string
+		var id, seg, rmodel string
 		var rdim int
 		var blob []byte
-		if err := rows.Scan(&id, &seg, &rdim, &blob); err != nil {
+		if err := rows.Scan(&id, &seg, &rmodel, &rdim, &blob); err != nil {
 			return nil, "", err
 		}
-		// 与 LoadVectors 同：逐行复核维度，不依赖前置 sessionVecHeader（TOCTOU）。
+		// 与 LoadVectors 同：逐行复核模型+维度，不依赖前置 sessionVecHeader（TOCTOU）。
+		if rmodel != model {
+			return nil, "", fmt.Errorf("%s/%s: 向量模型 %q 与表头模型 %q 不一致（扫描期间表被改写？）→ mnemo vector build --rebuild", id, seg, rmodel, model)
+		}
 		if rdim != set.K {
 			return nil, "", fmt.Errorf("%s/%s: 向量维度 %d 与表头维度 %d 不一致（扫描期间表被改写？）→ mnemo vector build --rebuild", id, seg, rdim, set.K)
 		}

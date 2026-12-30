@@ -186,3 +186,29 @@ func TestAnswerGateCheck(t *testing.T) {
 		t.Fatal("阈值 0.9 时 0.85 不该过线")
 	}
 }
+
+// TestFactVerifyQueryFailureKeepsHits 事实查询失败时原样退回命中集合：
+// 核验是增强位不能拖垮召回 —— annotate 不打标但不丢命中，filter 也不能把真实会话全丢掉；
+// non-as-of（ActiveFactsOfSessions）与 as-of（FactsOfSessionsAt）两条路径都验。
+func TestFactVerifyQueryFailureKeepsHits(t *testing.T) {
+	db := newDB(t)
+	r := New(db)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	hits := []Hit{{SessionID: "s1"}, {SessionID: "s2"}, {SessionID: "note:1"}}
+	for _, mode := range []string{"annotate", "filter"} {
+		for _, asOf := range []int64{0, 1000} {
+			t.Setenv("MNEMO_FACT_VERIFY_MODE", mode)
+			got := r.fillFactVerify(append([]Hit(nil), hits...), asOf)
+			if len(got) != len(hits) {
+				t.Fatalf("%s/asOf=%d: 查询失败应原样退回命中（%d → %d）", mode, asOf, len(hits), len(got))
+			}
+			for _, h := range got {
+				if h.HasActiveFact {
+					t.Fatalf("%s/asOf=%d: 查询失败不该打 HasActiveFact：%+v", mode, asOf, h)
+				}
+			}
+		}
+	}
+}

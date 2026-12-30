@@ -54,7 +54,9 @@ _MONTH_RE = re.compile(
 
 def _clock(s):
     """从文本里取 HH:MM（认 12 小时 am/pm）→ (时, 分)；没有时间就 (0, 0)。"""
-    m = re.search(r"\b(\d{1,2}):(\d{2})(?::\d{2})?\s*(?:([ap])\.?m\.?)?", s.lower())
+    # 不能用 \b 锚定小时：ISO 写法「2024-03-04T05:06」的小时紧贴字母 T，\b 不成立，
+    # 正则会从冒号后的「06」起错位命中（当成 时:分）。改用「前面不是数字」。
+    m = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?::\d{2})?\s*(?:([ap])\.?m\.?)?", s.lower())
     if not m:
         return 0, 0
     h, mi = int(m.group(1)), int(m.group(2))
@@ -462,6 +464,11 @@ def selftest():
     # 月名写法的另一种顺序（「May 8, 2023」）也不能认不出
     if normalize_ts("May 8, 2023 2:30 pm") != "2023-05-08T14:30:00Z":
         sys.exit(f"normalize_ts 月名写法自检失败：{normalize_ts('May 8, 2023 2:30 pm')}")
+    # 小时紧贴字母（ISO 的 T）时 _clock 不能错位：以前 \b 锚定会从「06」起命中
+    if _clock("2024-03-04T05:06:07") != (5, 6):
+        sys.exit(f"_clock ISO 写法自检失败：{_clock('2024-03-04T05:06:07')}")
+    if normalize_ts("2024/03/04T05:06") != "2024-03-04T05:06:00Z":
+        sys.exit(f"normalize_ts 斜杠日期+T 时间自检失败：{normalize_ts('2024/03/04T05:06')}")
     print("eval-ext selftest OK")
 
 

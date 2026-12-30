@@ -68,8 +68,14 @@ func TestDBPruneNeedsYes(t *testing.T) {
 	if out, err := runCLI(t, "db", "prune", "--db", dbPath, "--blobs-older", "1", "--yes"); err != nil {
 		t.Fatalf("--yes 应能执行：%v\n%s", err, out)
 	}
-	db4, _ := store.Open(dbPath)
-	_ = db4.R().QueryRow(`SELECT COUNT(*) FROM event_blobs`).Scan(&after)
+	db4, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db4.R().QueryRow(`SELECT COUNT(*) FROM event_blobs`).Scan(&after); err != nil {
+		db4.Close()
+		t.Fatalf("查询 event_blobs 失败（断言不能吞掉 err）：%v", err)
+	}
 	db4.Close()
 	if after != 0 {
 		t.Fatalf("--yes 应删掉那 1 行，剩 %d", after)

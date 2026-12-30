@@ -679,6 +679,13 @@ func derivedGapCheck(out io.Writer, warn func(string, ...any), ok func(string, .
 // ② 线上服务但 key 没设（每次都会 401，白付延迟）；③ 库里向量是用别的模型建的（整条路会被闸掉）。
 func checkEmbedLayer(out io.Writer, warn func(string, ...any), ok func(string, ...any), db *store.DB) {
 	if !tier.Usable(db, "vector-embed") {
+		// Usable 为假不只因为 base 档：也可能是被 MNEMO_CAP_VECTOR_EMBED=0 显式关掉。
+		// 那种情况切 pro 也不生效，不能把提示一律归因 base 档（否则用户照做一场空）。
+		if tier.Killed("vector-embed") {
+			fmt.Fprintf(out, "· vector-embed 被 %s 关闭：切开后也不会生效（要启用先去掉这个环境变量）\n",
+				tier.KillSwitchEnv("vector-embed"))
+			return
+		}
 		// base 档不调模型是铁律，但如果库里已经建好向量，用户其实是“只差一个开关”：
 		// 新口径实测（2026-11-25）复述 60 题 @1/@3/@8 = 13/22/35 → 21/44/52，
 		// needles 669 不动、xling 67→68，主链路 p50/p95 = 29/34 ms。

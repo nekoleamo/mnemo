@@ -43,6 +43,9 @@ func TestTemporalRerank(t *testing.T) {
 		"plastic bag and blast radius":           0,
 		"show me the most recent release":        1,
 		"what did we do last?":                   1,
+		// 常见屈折形式：recently 要认（词元匹配不该把「最近」类英文问法丢掉）
+		"what changed recently in this module?": 1,
+		"recently we fixed the config":          1,
 	} {
 		if got := temporalDirection(q); got != want {
 			t.Errorf("%q: dir=%d want %d", q, got, want)

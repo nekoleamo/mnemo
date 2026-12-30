@@ -67,7 +67,9 @@ func TestPagesCRUDAndMembers(t *testing.T) {
 		t.Fatalf("DeletePage: %v %v", err, ok)
 	}
 	var left int
-	db.R().QueryRow(`SELECT count(*) FROM page_sessions WHERE page_id = ?`, id).Scan(&left)
+	if err := db.R().QueryRow(`SELECT count(*) FROM page_sessions WHERE page_id = ?`, id).Scan(&left); err != nil {
+		t.Fatalf("查询 page_sessions 失败（断言不能吞掉 err）：%v", err)
+	}
 	if left != 0 {
 		t.Fatalf("删页后成员残留 %d 条", left)
 	}

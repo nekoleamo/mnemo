@@ -106,7 +106,8 @@ type Hit struct {
 	//   · 向量余弦 = 该会话与查询的余弦（向量路没跑或没命中则为 0）。
 	// 默认只暴露、不做任何过滤；`MNEMO_CONF_MIN` > 0 时才按它丢弃低置信命中（= 弃答）。
 	Confidence float64 `json:"confidence,omitempty"`
-	// HasActiveFact 这条命中是否有 active 事实撑着（事实级核验，P0 2026-12-26）。
+	// HasActiveFact 这条命中是否有 active 事实撑着（事实级核验，P0 2026-12-26；
+	// 口径同上：非 as-of 查 state='active'，--as-of 走 valid_at/invalid_at 双时间轴）。
 	// 默认不填（`MNEMO_FACT_VERIFY_MODE=off`）；annotate/filter 模式才查一句 SQL。
 	// 用途：`recall --json` 暴露、注入块自检（MNEMO_ANSWER_GATE）与弃答诊断。
 	HasActiveFact bool `json:"has_active_fact,omitempty"`

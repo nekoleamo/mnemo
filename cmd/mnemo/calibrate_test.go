@@ -421,7 +421,11 @@ func TestCalibrateVetoSetRefusesApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	if w, err := db2.Weights(); err == nil && len(w) > 0 && !strings.Contains(out, "可应用") {
+	w, err := db2.Weights()
+	if err != nil {
+		t.Fatalf("读权重失败（断言不能吞掉 err 静默跳过）：%v", err)
+	}
+	if len(w) > 0 && !strings.Contains(out, "可应用") {
 		t.Fatalf("不该写权重：%v\n%s", w, out)
 	}
 }

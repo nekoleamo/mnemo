@@ -44,7 +44,8 @@ func temporalDirection(query string) int {
 			return -1
 		}
 	}
-	for _, w := range []string{"latest", "last", "recent", "newest"} {
+	// 屈折形式也认：词元匹配后丢了 recently（以前裸子串能命中）→ 「最近」类的英文问法不重排
+	for _, w := range []string{"latest", "last", "recent", "recently", "newest"} {
 		if has(w) {
 			return 1
 		}

@@ -7,6 +7,7 @@ import (
 )
 
 // 事实级核验（P0，2026-12-26）：给每条命中标上「它有没有一条 active 事实撑着」。
+// 口径：asOf=0 查 facts.state='active'；asOf>0 走 valid_at/invalid_at 双时间轴取那一刻为真的（下方 fillFactVerify）。
 //
 // 三个模式（`MNEMO_FACT_VERIFY_MODE`，默认 off）：
 //
