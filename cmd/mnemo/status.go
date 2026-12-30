@@ -1137,6 +1137,12 @@ func checkCapabilityHealth(out io.Writer, warn func(string, ...any), ok func(str
 		usable := tier.Allows(t, c.Key)
 		switch {
 		case !usable:
+			// 总开关 `MNEMO_CAP_<KEY>=0` 关掉的与「档位不够」是两回事：前者切 pro 也不生效，
+			// 借档位文案会让人照做一场空（2026-12-30 审查 · class=cap-kill-misattributed-to-base）。
+			if reason := tier.KillReason(c.Key); reason != "" {
+				warn("能力 %s", reason)
+				continue
+			}
 			// 只报"用户以为开了它"这一种：显式打开 + 档位不允许。
 			// 默认值就是 true 的能力（doc-vector）在 base 档下不算误解，报了等于每天一条噪音。
 			if c.Enabled && modelcfg.ExplicitOn(db, c.Key) {

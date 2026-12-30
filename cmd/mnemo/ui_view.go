@@ -1258,6 +1258,8 @@ type uiCap struct {
 	// 这种情况下 meta 里的开关读都读不到，界面必须说清楚，不能给一个"点了没用"的按钮。
 	EnvLocked bool   `json:"env_locked"`
 	EnvName   string `json:"env_name,omitempty"`
+	// KillEnv 被能力总开关（MNEMO_CAP_<KEY>=0）关掉时的环境变量名；非空 = 被总开关关掉。
+	KillEnv string `json:"kill_env,omitempty"`
 
 	// CanTest 需要模型的能力才有探活（不走模型的没有"连不连得上"这回事）。
 	CanTest  bool   `json:"can_test"`
@@ -1311,7 +1313,7 @@ func (s *uiServer) modelVM() (uiModel, error) {
 		v := capView{
 			Key: mc.Key, Name: mc.Name, Kind: mc.Kind, Note: mc.Note,
 			Enabled: mc.Enabled, NeedsModel: mc.Kind == "model" || mc.Kind == "model-offline",
-			Available: tier.Allows(t, mc.Key), Fields: mc.Fields,
+			Available: tier.Allows(t, mc.Key), Killed: tier.Killed(mc.Key), Fields: mc.Fields,
 		}
 		for _, fk := range mc.Fields {
 			if val[fk] == "" {
@@ -1320,6 +1322,9 @@ func (s *uiServer) modelVM() (uiModel, error) {
 		}
 		c := uiCap{capView: v, PostTo: "/model/cap/" + mc.Key,
 			CanTest: v.NeedsModel && v.Available, TestTo: "/model/test/" + mc.Key + "/confirm"}
+		if v.Killed {
+			c.KillEnv = tier.KillSwitchEnv(mc.Key)
+		}
 		if r := loadCapTest(s.db, mc.Key); r.At > 0 {
 			c.HasTest, c.TestOK, c.TestMsg = true, r.OK, r.Msg
 			c.TestWhen = agoText(r.At)

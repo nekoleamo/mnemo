@@ -16,12 +16,14 @@
     <td>{{.Name}}<br><span class="mono muted">{{.Key}}</span>{{if .Note}}<br><span class="muted">{{.Note}}</span>{{end}}</td>
     <td class="nw">
       {{if .Enabled}}<b>开</b>{{else}}关{{end}}
-      {{if not .Available}}<br><span class="warn">当前档位不可用</span>{{end}}
+      {{if .Killed}}<br><span class="warn">被 {{.KillEnv}}=0 关掉（切 pro 也不生效）</span>{{else if not .Available}}<br><span class="warn">当前档位不可用</span>{{end}}
     </td>
     <td class="muted">{{range .Missing}}<span class="mono">{{.}}</span> {{end}}</td>
     <td class="nw">
       {{if .EnvLocked}}
         <span class="muted">被 {{.EnvName}} 钉住</span>
+      {{else if .Killed}}
+        <span class="muted">被 {{.KillEnv}}=0 关掉</span>
       {{else if not .Available}}
         <span class="muted">—</span>
       {{else}}

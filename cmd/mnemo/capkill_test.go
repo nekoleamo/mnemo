@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nekoleamo/mnemo/internal/modelcfg"
 	"github.com/nekoleamo/mnemo/internal/store"
 	"github.com/nekoleamo/mnemo/internal/tier"
 )
@@ -122,4 +126,95 @@ func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
 			t.Fatalf("能力是被总开关关掉的，不该归因 base 档 %q：\n%s", bad, out)
 		}
 	}
+}
+
+// TestCapKillWritePathStatusAndUIUndertoned 被 `MNEMO_CAP_<KEY>=0` 关掉的能力，
+// 写路径探活、体检的能力层、界面开关/探活接口、模型页都不得归因成「当前档位不允许」。
+// 钉四处：capPing 写路径（model.go）、checkCapabilityHealth（status.go）、
+// runCapTest/modelToggle 与 modelVM 渲染（ui_view.go + model.html）。
+func TestCapKillWritePathStatusAndUIUndertoned(t *testing.T) {
+	for _, c := range tier.All() {
+		t.Setenv(tier.KillSwitchEnv(c.Key), "")
+	}
+	t.Setenv("MNEMO_TIER", "pro")
+	t.Setenv("MNEMO_LLM_CMD", "")
+	dbPath, _ := fixtureDB(t)
+	db := openTestDB(t, dbPath)
+	if err := db.MetaSet("tier", "pro"); err != nil {
+		t.Fatal(err)
+	}
+	if err := modelcfg.SetEnabled(db, "digest", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// ① capPing 写路径：关掉 mcp-remember 的总开关，探活必须报开关名、不得说「只在 pro 档」
+	t.Setenv("MNEMO_CAP_MCP_REMEMBER", "0")
+	_, err := capPing(context.Background(), db, "mcp-remember", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "MNEMO_CAP_MCP_REMEMBER") {
+		t.Fatalf("写路径探活应指明总开关名：%v", err)
+	}
+	if strings.Contains(err.Error(), "只在 pro 档") || strings.Contains(err.Error(), "当前 pro") {
+		t.Fatalf("被总开关关掉的写路径不该归因档位：%v", err)
+	}
+	// 没关总开关时仍按档位提示（不会误报成总开关）
+	t.Setenv("MNEMO_CAP_MCP_REMEMBER", "")
+	if _, err := capPing(context.Background(), db, "mcp-remember", time.Second); strings.Contains(errString(err), "MNEMO_CAP_MCP_REMEMBER") {
+		t.Fatalf("没关总开关不该提开关名：%v", err)
+	}
+
+	// ② 体检能力层：pro 档 + 显式开着 + 总开关关掉 → 报开关，不报「当前档位（pro）…init --tier pro」
+	t.Setenv("MNEMO_CAP_DIGEST", "0")
+	out, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("doctor 有告警应非零退出：\n%s", out)
+	}
+	if !strings.Contains(out, "能力 digest 被 MNEMO_CAP_DIGEST 关闭") {
+		t.Fatalf("体检应指明总开关：\n%s", out)
+	}
+	if strings.Contains(out, "digest 开着，但当前档位（pro）下它一次都不会跑") {
+		t.Fatalf("被总开关关掉的能力不该归因档位：\n%s", out)
+	}
+	db.Close()
+
+	// ③ 界面：模型页按 Killed 渲染开关名（不说「当前档位不可用」）；modelToggle/runCapTest 报开关名
+	s := newTestUI(t)
+	h := s.routes()
+	rec := doUI(t, h, "GET", "/model", uiTestHost)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/model 应 200，实际 %d：%s", rec.Code, rec.Body.String())
+	}
+	page := rec.Body.String()
+	if !strings.Contains(page, "MNEMO_CAP_DIGEST") {
+		t.Fatalf("模型页应说明是总开关关掉的：\n%s", page)
+	}
+	if strings.Contains(page, "当前档位不可用") {
+		t.Fatalf("被总开关关掉时模型页不该显示当前档位不可用：\n%s", page)
+	}
+	vm, verr := s.modelVM()
+	if verr != nil {
+		t.Fatal(verr)
+	}
+	for _, c := range vm.Caps {
+		if c.Key != "digest" {
+			continue
+		}
+		if !c.Killed || c.Available || c.KillEnv != "MNEMO_CAP_DIGEST" {
+			t.Fatalf("digest 应标 Killed 且 KillEnv 正确，得 %+v", c)
+		}
+	}
+	rec = uiPost(t, h, "/model/cap/digest", s.token, url.Values{"state": {"on"}}, nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MNEMO_CAP_DIGEST") || strings.Contains(rec.Body.String(), "当前档位") {
+		t.Fatalf("modelToggle 应报总开关：%d %s", rec.Code, rec.Body.String())
+	}
+	rec = uiPost(t, h, "/model/test/digest", s.token, nil, nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MNEMO_CAP_DIGEST") || strings.Contains(rec.Body.String(), "当前档位") {
+		t.Fatalf("runCapTest 应报总开关：%d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
