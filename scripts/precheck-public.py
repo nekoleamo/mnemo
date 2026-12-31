@@ -50,6 +50,11 @@ OWNER_PUBLIC_SHAPES = (
     "{owner}.github.io/",        # GitHub Pages 站点：<owner>.github.io/<repo>/
 )
 HOME_DIR = os.path.expanduser("~")
+# 家目录那两条规则加了 IGNORECASE 之后与 GitHub 的公开地址同形：`api.github.com/users/<owner>`
+# （标准 REST 路径）与网页版 `github.com/users/<owner>` 里的 `/users/` 不是本机痕迹，
+# 命中一次整次发布就判 BAD（2026-12-31 审查）。两者域名都以 `github.com` 收尾，用一条定长
+# 反向断言直接在正则里豁免（`(?<!...)` 只吃定长）。
+USERS_URL_EXEMPT = r"(?<!github\.com)"
 
 # 测试夹具：这些文件里**故意**写着真实格式的假密钥（红act 用例需要），
 # 报 INFO 而不是 BAD，免得每次都把同一个假值当成泄漏。
@@ -88,7 +93,7 @@ def private_markers():
     owner = repo_owner()
     out = [
         # 与 H3 的 `git grep -i` 同口径：大小写变体同样是本机痕迹（2026-12-31 审查）
-        ("家目录", re.compile(re.escape(HOME_DIR), re.IGNORECASE)),
+        ("家目录", re.compile(USERS_URL_EXEMPT + re.escape(HOME_DIR), re.IGNORECASE)),
         # 字面量拆开拼：第 3 条不再整文件豁免本脚本（2026-12-09 审查），规则文本本身
         # 不能把自己判红。
         ("私有 Plan 路径", PLAN_REAL_RX),
@@ -99,7 +104,8 @@ def private_markers():
         # 以前整类漏报）；右边用负向前瞻挡住同名前缀（`Users/<owner>x` 不是家目录，却会被
         # 当 BAD 硬挡发布）。
         out.append(("家目录（无前导斜杠）", re.compile(
-            r"(?:^|[\\/~])Users[\\/]" + re.escape(owner) + r"(?![A-Za-z0-9_.-])",
+            USERS_URL_EXEMPT + r"(?:^|[\\/~])Users[\\/]" + re.escape(owner)
+            + r"(?![A-Za-z0-9_.-])",
             re.IGNORECASE)))
     return out
 
@@ -133,6 +139,22 @@ SELF_HIST_LITERALS = (
     "Documents/" + "Plan",              # 规则文本本身（re.compile 里那个前缀）
     "Documents/" + "Plan/22-a/b.md",    # 自检夹具
 )
+
+# 自指豁免擦夹具字面量时**只擦独立出现**的那些：紧贴路径字符时它只是更长真路径的一段
+# （夹具串后面还接着 `/secret/x.md`，或写成 `…/b.mdx`），以前 `text.replace()` 会把那段
+# 真路径一起擦掉、再当成「自指」放过（2026-12-31 审查）。大小写按 `git grep -i` 口径。
+SELF_FIXTURE_LIT_RXS = tuple(
+    re.compile(r"(?<![A-Za-z0-9_.\-/\\])" + re.escape(lit) + r"(?![A-Za-z0-9_.\-/\\])",
+               re.IGNORECASE)
+    for lit in SELF_HIST_LITERALS[1:])
+
+
+def scrub_self_literals(text):
+    """把自检夹具字面量从一行里擦掉，只擦**独立出现**的（两侧不紧贴路径字符）。"""
+    for rx in SELF_FIXTURE_LIT_RXS:
+        text = rx.sub("", text)
+    return text
+
 
 # 本脚本自己必然包含上面那些模式（规则得写出来），扫它只会自指。
 SELF_SKIP = {"scripts/precheck-public.py"}
@@ -711,6 +733,41 @@ def git_run(args):
     return subprocess.run(args, capture_output=True, text=True)
 
 
+def grep_records(out):
+    """把 `git grep` 的 stdout 切成记录：**只按 `\\n`**。
+
+    不能用 `str.splitlines()`：它除了 `\\n` 还在 `\\v \\f \\x1c \\x1d \\x1e \\x85 \\u2028 \\u2029`
+    上断行，历史里一行正文（或路径）带这些字符时会被拦腰切成两条：前半照旧当整条处理
+    （正文被截断、真路径落在截断点之后就搜不到），后半缺字段被静默丢掉 —— 整段命中从 H3
+    里消失（2026-12-31 审查：git-grep-splitlines）。
+    """
+    return out.split("\n")
+
+
+def plan_grep_records(out):
+    """解析 `git grep -n -z` 的输出 → `[(rev, path, 整行正文), …]`。
+
+    **实测格式**（git 2.54 / Apple Git-157；`--null` 只把记录**内部**的分隔符换成 NUL）：
+        `<rev>:<path>\\0<行号>\\0<整行正文>\\n`
+    记录之间仍靠行尾 `\\n` 分界，**不是** NUL 终止的 —— `split("\\0")` 会把下一条的
+    `<rev>:<path>` 粘进上一条正文（审查建议里那个切法按实测走不通）。
+    按 `\\n` 切后每条记录恰好两个 NUL；凑不满的是「路径里含换行」被切开的前半，并到下一
+    片再切，扫尾凑不满的残片丢掉（不假报）。
+    """
+    recs, buf = [], ""
+    for part in grep_records(out):
+        buf = (buf + "\n" + part) if buf else part
+        fields = buf.split("\0")
+        if len(fields) < 3:
+            continue
+        buf = ""
+        head, _lno, text = fields[0], fields[1], "\0".join(fields[2:])
+        rev, _, path = head.partition(":")  # rev 是 sha（不含冒号），path 可以含冒号
+        if path:
+            recs.append((rev, path, text))
+    return recs
+
+
 def check_history_h3(rep, run=None):
     """H3：扫全历史的私有词 / 家目录形态 / 真会话 id。
 
@@ -767,7 +824,7 @@ def check_history_h3(rep, run=None):
                      "|".join(pats), *revs])
             # rc 不在 (0,1) = 扫描没跑起来（正则不合法、git 太老、对象损坏），**不能当无命中**
             scan_failed = scan_failed or r.returncode not in (0, 1)  # 1 = 没有匹配
-            for ln in r.stdout.splitlines():
+            for ln in grep_records(r.stdout):
                 head, _, match = ln.rpartition(":")
                 rev, _, path = head.partition(":")
                 if not path:
@@ -780,21 +837,11 @@ def check_history_h3(rep, run=None):
         r = run(["git", "-c", "core.quotePath=false", "grep", "-n", "-z", "-I", "-i", "-E",
                  "Documents/" + "Plan" + r"[\\/]", *revs])
         scan_failed = scan_failed or r.returncode not in (0, 1)
-        for ln in r.stdout.splitlines():
-            # -z：字段用 NUL 分隔（`<rev>:<path>\0<行号>\0<整行>`）；路径含冒号也不会错位
-            head, sep, rest = ln.partition("\0")
-            _lno, sep2, text = rest.partition("\0")
-            if not sep or not sep2:
-                continue
-            rev, _, path = head.partition(":")  # rev 是 sha（不含冒号），path 可以含冒号
-            if not path:
-                continue
+        for rev, path, text in plan_grep_records(r.stdout):
             if path in SELF_SKIP:
                 # 自指只放行具体字面量（裸前缀 + 历史夹具）：把夹具串从行里抠掉后再判，
                 # 同行粘着真路径照样进 WARN（以前「含夹具字面量即整行免检」）
-                scrubbed = text
-                for lit in SELF_HIST_LITERALS[1:]:
-                    scrubbed = scrubbed.replace(lit, "")
+                scrubbed = scrub_self_literals(text)
                 if PLAN_REAL_RX.search(scrubbed) is None:
                     self_notes.add(path)
                     continue
@@ -812,7 +859,7 @@ def check_history_h3(rep, run=None):
         # “真会话 id：0 命中”。
         scan_failed = scan_failed or r.returncode not in (0, 1)
         heads = []
-        for ln in r.stdout.splitlines():
+        for ln in grep_records(r.stdout):
             head, _, match = ln.rpartition(":")
             if head and real_session_ids(match):
                 heads.append(head)
@@ -966,7 +1013,11 @@ def selftest():
     want("H3：有命中判 WARN（洗不洗历史由人拍板，不是 BAD）", rep.worst() == WARN)
 
     def _plan(rev, path, text, lno="1"):
-        """`git grep -n -z` 的一条记录：`<rev>:<path>\0<行号>\0<整行>`。"""
+        """`git grep -n -z` 的一条记录：`<rev>:<path>\0<行号>\0<整行>` + 行尾 `\n`。
+
+        终止符按实测（git 2.54）：`-z` 只把记录**内部**的分隔符换成 NUL，记录之间仍靠
+        `\n` 分界 —— 不是 NUL 终止（见 plan_grep_records）。
+        """
         return f"{rev}:{path}\0{lno}\0{text}\n"
 
     def _fake_plan_git(plan_out):
@@ -1005,6 +1056,34 @@ def selftest():
          any("docs/a:b.md" in r["detail"] for r in rep.rows)
          and not any("deadbeef" in r["detail"] for r in rep.rows))
 
+    # 多记录（≥2 条命中）的归属要正确：`-z` 不是 NUL 终止记录，按 `\0` 切字段或按 `\n`
+    # 切记录错位一格，后面的记录就会整段漏报 / 记到别人头上（2026-12-31 审查）
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        _plan("deadbeef", "docs/a.md", "读 ~/Documents/" + "Plan/22-secret/x.md")
+        + _plan("cafebabe", "internal/store/adopt.go", "读 ~/Documents/" + "Plan/… 举例")))
+    _h3 = [r for r in rep.rows if r["check"].startswith("H3.")]
+    _h3c = [r for r in rep.rows if r["check"].startswith("H3c")]
+    want("H3：多记录命中归属正确（第 1 条进 WARN、第 2 条进 H3c）",
+         rep.worst() == WARN
+         and any("docs/a.md" in r["detail"] for r in _h3)
+         and all("adopt.go" not in r["detail"] for r in _h3)
+         and any("adopt.go" in r["detail"] for r in _h3c))
+
+    # 正文里的 Unicode 断行符（\v \f \x1c… \u2028）不能被当记录分隔：`str.splitlines()`
+    # 会在这些字符上切，把一条记录截成两半 —— 后半缺 NUL 被丢，真路径就整段漏报
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        _plan("deadbeef", "docs/x.md", "前\u2028读 ~/Documents/" + "Plan/22-secret/x.md")))
+    want("H3：正文含 Unicode 断行符时命中不丢（仍判 WARN）", rep.worst() == WARN)
+
+    # 路径含换行（-z 里路径不引用也不转义）时，前半片并到下一片再切，不能当残片丢掉
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        _plan("deadbeef", "docs/a\nb.md", "读 ~/Documents/" + "Plan/22-secret/x.md")))
+    want("H3：路径含换行时记录能拼回（仍判 WARN 且归属正确）",
+         rep.worst() == WARN and any("docs/a\nb.md" in r["detail"] for r in rep.rows))
+
     # 门禁脚本自己的规则文本不算泄漏（否则每次发布都挂着一条 ⚠，人就开始无视它）
     rep = Report()
     check_history_h3(rep, run=_fake_plan_git(
@@ -1029,6 +1108,16 @@ def selftest():
         _plan("deadbeef", "scripts/precheck-public.py",
               SELF_HIST_LITERALS[1] + " 和 Documents/" + "Plan/22-secret")))
     want("H3：自指行同行粘真路径仍判 WARN（不整行免检）", rep.worst() == WARN)
+    # 夹具字面量独立出现仍算自指（INFO），但前缀重叠的真路径不能被擦除一起吞掉
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        _plan("deadbeef", "scripts/precheck-public.py", SELF_HIST_LITERALS[1])))
+    want("H3：夹具字面量独立出现仍报 INFO（自指豁免不变）", rep.worst() == INFO)
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        _plan("deadbeef", "scripts/precheck-public.py",
+              SELF_HIST_LITERALS[1] + "/secret/x.md")))
+    want("H3：夹具字面量前缀重叠的真路径仍判 WARN（擦除不吞真路径）", rep.worst() == WARN)
 
     # 扫描没跑成时 H3 已判 BAD，但 H3c 的裸前缀结论也不能静默消失（2026-12-31 审查）
     def _fake_plan_git_fail(plan_out):
@@ -1077,6 +1166,17 @@ def selftest():
          any(rx.search("C:\\Users\\" + _owner + "\\x") for _, rx in private_markers()))
     want("家目录规则不误报同名前缀（Users/<owner>x）",
          not any(rx.search("Users/" + _owner + "x/y") for _, rx in private_markers()))
+    # 公开 REST / 网页地址里的 `/users/<owner>` 不是本机痕迹（IGNORECASE 之后与家目录同形，
+    # 出现一次整次发布就判 BAD — 2026-12-31 审查）
+    want("家目录规则放行 api.github.com/users/<owner>（公开 REST 地址）",
+         not any(rx.search("https://api.github.com/users/" + _owner)
+                 for _, rx in private_markers()))
+    want("家目录规则放行 github.com/users/<owner>（公开网页地址）",
+         not any(rx.search("https://github.com/users/" + _owner + "/repos")
+                 for _, rx in private_markers()))
+    want("3. 公开地址豁免不是整类放宽（同文本里的真家目录仍报）",
+         any(rx.search("https://api.github.com/users/" + _owner + " and " + HOME_DIR + "/x")
+             for _, rx in private_markers()))
     want("module_slug 不为多层 group 丢 host",
          "/" not in module_slug().split("/")[0] and "." in module_slug().split("/")[0])
     want("密钥分流：夹具路径进 INFO、其余进 WARN（第 5 条与 H2 共用）",
