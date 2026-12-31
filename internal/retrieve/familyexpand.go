@@ -1,6 +1,7 @@
 package retrieve
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -92,6 +93,125 @@ func (r *Recaller) dropSkipSources(ids []string, skip map[string]struct{}) []str
 	return out
 }
 
+// summarySessions 这些候选里哪些会话带压缩摘要事件（kind='summary'）。
+//
+// 一条 SQL 拿全（走 session_id 索引；没有摘要事件的库零成本返回空）。读不到就当没摘要 ——
+// 退到 Week1 行为，绝不把召回打挂。
+func (r *Recaller) summarySessions(ids []string) map[string]struct{} {
+	out := map[string]struct{}{}
+	if r.db == nil || r.db.R() == nil || len(ids) == 0 {
+		return out
+	}
+	q := fmt.Sprintf(`SELECT DISTINCT session_id FROM events WHERE kind = 'summary' AND session_id IN (%s)`,
+		placeholders(len(ids)))
+	rows, err := r.db.R().Query(q, toAnyStrings(ids)...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			return out
+		}
+		out[sid] = struct{}{}
+	}
+	return out
+}
+
+// familySummaryFold 同族 summary 排前 + 原文折叠计数（P1，2026-12-31）。
+//
+// 背景：P0 起压缩摘要以 kind='summary' 事件入库（与原文同一个会话/同一族）；同一次查询
+// 可能既命中摘要又命中原文（同族双命中）。P1 口径：
+//   - 同族里带摘要的会话占该族的名次槽（**摘要排前**，首选片段）；
+//   - 同一族只出一条（摘要那条），其余同族命中**折叠**进计数 st.Cands["family_summary_fold"]；
+//   - 旋钮：挂家族通道的 `MNEMO_FAMILY_EXPAND=0`（整条家族通道关即回 Week1 行为；不另开新旋钮——
+//     新 env 旋钮要同步注册表/env 文档，而 P1 的回滚口径就是"挂 familyexpand 旋钮"）。
+//
+// 只改名次与条数（同 familyexpand 的纪律：不改候选池的生成与打分依据）。
+func (r *Recaller) familySummaryFold(rows []candRow, st *Stats) []candRow {
+	if !familyExpandOn() || len(rows) < 2 {
+		return rows
+	}
+	ids := make([]string, 0, len(rows))
+	for _, rr := range rows {
+		if !isPseudoID(rr.sid) {
+			ids = append(ids, rr.sid)
+		}
+	}
+	sum := r.summarySessions(ids)
+	if len(sum) == 0 {
+		return rows // 库里（候选里）没有摘要：直接回原样
+	}
+	fam, err := r.db.SessionFamilyOf(ids)
+	if err != nil || len(fam) == 0 {
+		return rows
+	}
+	// 家族键：{自己 ∪ 同族成员} 里字典序最小的 id（同族任一成员算出来的键相同）。
+	famKey := func(id string) string {
+		k := id
+		for _, m := range fam[id] {
+			if m < k {
+				k = m
+			}
+		}
+		return k
+	}
+	groups := map[string][]int{}
+	for i, rr := range rows {
+		if isPseudoID(rr.sid) {
+			continue
+		}
+		k := famKey(rr.sid)
+		groups[k] = append(groups[k], i)
+	}
+	// 只处理「同族 ≥ 2 条命中 且 族里带摘要」的族：rows 已按名次排，第一条摘要会话即该族代表。
+	rep := map[string]int{}
+	dropCount := 0
+	for k, idx := range groups {
+		if len(idx) < 2 {
+			continue
+		}
+		pick := -1
+		for _, j := range idx {
+			if _, ok := sum[rows[j].sid]; ok {
+				pick = j
+				break
+			}
+		}
+		if pick < 0 {
+			continue
+		}
+		rep[k] = pick
+		dropCount += len(idx) - 1
+	}
+	if len(rep) == 0 {
+		return rows
+	}
+	out := make([]candRow, 0, len(rows)-dropCount)
+	emitted := map[string]struct{}{}
+	for _, rr := range rows {
+		if isPseudoID(rr.sid) {
+			out = append(out, rr)
+			continue
+		}
+		k := famKey(rr.sid)
+		if pick, ok := rep[k]; ok {
+			if _, seen := emitted[k]; seen {
+				continue // 同族折叠：只出一条
+			}
+			emitted[k] = struct{}{}
+			out = append(out, rows[pick]) // 摘要那条占该族的名次槽（排前）
+			continue
+		}
+		out = append(out, rr)
+	}
+	if st != nil && st.Cands != nil {
+		st.Cands["family_summary_fold"] = dropCount
+	}
+	return out
+}
+
 // familyExpandRows 把候选里的家族整块提到头部，返回（新行、家族会员的分数）。
 //
 // 入参是**排序后的候选行、还没截断到 Limit**：家族种子要能在 9~40 名里找到，
@@ -100,6 +220,12 @@ func (r *Recaller) dropSkipSources(ids []string, skip map[string]struct{}) []str
 // 族员的选择：从前 `SEEDS` 名命中出发，取每个族的**全部成员**（父 + 子 + 兄弟，上限 MAX），
 // 只取第一个出现该族的那个种子的顺序（一族只提升一次，不让一族吃掉整张榜）。
 func (r *Recaller) familyExpandRows(rows []candRow, st *Stats) ([]candRow, map[string]float64) {
+	out, fam := r.familyExpandRowsRaw(rows, st)
+	// P1：同族 summary 排前 + 原文折叠计数（`MNEMO_FAMILY_EXPAND=0` 关 → 原样返回）。
+	return r.familySummaryFold(out, st), fam
+}
+
+func (r *Recaller) familyExpandRowsRaw(rows []candRow, st *Stats) ([]candRow, map[string]float64) {
 	if !familyExpandOn() || len(rows) == 0 {
 		return rows, nil
 	}

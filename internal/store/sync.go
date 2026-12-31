@@ -281,11 +281,19 @@ func (d *DB) NoteByTextKind(project, kind, text string) (*Note, error) {
 // 两条铁规：
 //   - 本机 `pinned`（人编辑过）的笔记不接受对端更新 —— pinned 的意思就是"人定过，别再改"；
 //   - `pinned` 只增不减：对端钉住的，导进来不钉；对端没钉的，也不能把本机钉住的解钉。
+//
+// P5 ④（2026-12-31）：这里再加 store 侧的双判兜底（认领比较在 cmd/mnemo/sync.go，但那是
+// 先读后写、两份判断），对端时钟漂移时"旧值压新值"只能在写下去这一步被挡住：
+//   - `updated_at < ?4`：只接受更新时间前进的更新（对端时间更早 = 旧副本，拒写）；
+//   - `NOT (state = ?2 AND tags_json = ?3)`：状态与标签都没变 = 同一条结论的重复导入，
+//     不写（不把 updated_at 推进，免得下次 --since 又把它导一遍）。
 func (d *DB) UpdateNoteFromSync(id int64, state, tags string, updatedAt int64) error {
 	if d.w == nil {
 		return ErrReadOnly
 	}
-	_, err := d.w.Exec(`UPDATE notes SET state = ?2, tags_json = NULLIF(?3,''), updated_at = ?4 WHERE id = ?1`,
+	_, err := d.w.Exec(`UPDATE notes SET state = ?2, tags_json = NULLIF(?3,''), updated_at = ?4
+		WHERE id = ?1 AND updated_at < ?4
+		  AND NOT (state = ?2 AND COALESCE(tags_json,'') = ?3)`,
 		id, state, tags, updatedAt)
 	return err
 }

@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// Claude Code 的注入钩子（UserPromptSubmit）。
+// Claude Code 的注入钩子（双钩子：UserPromptSubmit 每轮 + SessionStart(compact) 压缩后）。
 //
 // 为什么要有它：pi 的钩子是 extensions 目录里的一份 TS 副本，Claude Code 没有这个概念，
 // 它只有 `settings.json` 里的 hooks（shell 命令 + stdin JSON）。早先那套系统退役时钩子被摘掉，
@@ -17,7 +17,12 @@ import (
 //
 // 形状（Claude Code 的约定）：
 //
-//	{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"…"}]}]}}
+//	{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"…"}]}]},
+//	        "SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":"…"}]}]}}
+//
+// SessionStart 那条只给 matcher=compact（/compact 压缩后）：/resume、启动时不装 —— 那些时机
+// 没有压缩后"上下文清零"的问题，装了只会把同一批记忆重复再送一遍。SessionStart 的 stdout
+// 必须是 hookSpecificOutput.additionalContext JSON 信封（`inject --hook session_start` 已按它输出）。
 //
 // 命令把自己的 stdout 当上下文加进去，非 0 退出则丢弃 —— 所以 `mnemo inject` 天然适配
 // （无命中输出 0 字节）。**不让用户装 jq**：读 JSON 取 prompt 由 mnemo 自己做（--stdin-json）。
@@ -33,30 +38,120 @@ func claudeSettingsPath(home string) string {
 	return filepath.Join(home, ".claude", "settings.json")
 }
 
-// claudeHookCommand 要写进 settings.json 的那条命令。
+// claudeAbsPaths 把 exe / dbPath 转成绝对路径。
 //
 // 三个路径都必须绝对：钩子是在 harness 的 cwd 里跑的（跟 MCP 那条幽灵库同一个坑）。
-func claudeHookCommand(exe, dbPath string) string {
+func claudeAbsPaths(exe, dbPath string) (string, string) {
 	if abs, err := filepath.Abs(exe); err == nil {
 		exe = abs
 	}
 	if abs, err := filepath.Abs(dbPath); err == nil {
 		dbPath = abs
 	}
+	return exe, dbPath
+}
+
+// claudeHookCommand 要写进 settings.json 的 UserPromptSubmit 命令（每轮注入）。
+func claudeHookCommand(exe, dbPath string) string {
+	exe, dbPath = claudeAbsPaths(exe, dbPath)
 	// --hook per_turn：这条钩子挂在 UserPromptSubmit 上，每轮都触发（不是会话开头那一次）。
 	// 不传它，inject_log.hook 就恒为 session_start，"两种时机的采纳率"永远分不开。
 	return fmt.Sprintf("%s inject --db %s --budget %d --hook per_turn --stdin-json prompt",
 		exe, dbPath, DefaultInjectBudget)
 }
 
-// mergeClaudeHook 把注入钩子合并进 settings.json（幂等）。
+// claudeCompactHookCommand 要写进 settings.json 的 SessionStart(matcher=compact) 命令。
+//
+// 与 per_turn 的差别只在 --hook：session_start 时 `inject` 的 stdout 会包成
+// hookSpecificOutput.additionalContext JSON 信封（纯文本会被 SessionStart 钩子丢掉）。
+func claudeCompactHookCommand(exe, dbPath string) string {
+	exe, dbPath = claudeAbsPaths(exe, dbPath)
+	return fmt.Sprintf("%s inject --db %s --budget %d --hook session_start --stdin-json prompt",
+		exe, dbPath, DefaultInjectBudget)
+}
+
+// claudeHookSpec 一条要合并进 settings.json 的钩子（事件名 + matcher（可空）+ 命令）。
+type claudeHookSpec struct {
+	Event   string
+	Matcher string
+	Command string
+}
+
+// claudeHookSpecs 两条钩子：每轮（UserPromptSubmit）+ 压缩后（SessionStart，matcher 仅 compact）。
+func claudeHookSpecs(exe, dbPath string) []claudeHookSpec {
+	return []claudeHookSpec{
+		{Event: "UserPromptSubmit", Command: claudeHookCommand(exe, dbPath)},
+		{Event: "SessionStart", Matcher: "compact", Command: claudeCompactHookCommand(exe, dbPath)},
+	}
+}
+
+// mergeClaudeHookGroup 把一条钩子合并进某个事件分组（幂等）：
+// 已有同命令的钩子 → 沿用；旧路径/重复的 mnemo 钩子（marker 命中）→ 丢弃；用户自己的钩子原样留。
+// 返回是否有改动。
+func mergeClaudeHookGroup(hooks map[string]any, sp claudeHookSpec) bool {
+	groups, _ := hooks[sp.Event].([]any)
+	want := map[string]any{"type": "command", "command": sp.Command}
+	found, dropped, patched := false, false, false
+	out := make([]any, 0, len(groups)+1)
+	for _, g := range groups {
+		gm, ok := g.(map[string]any)
+		if !ok {
+			out = append(out, g)
+			continue
+		}
+		list, _ := gm["hooks"].([]any)
+		keep := make([]any, 0, len(list))
+		ours := false
+		for _, h := range list {
+			hm, ok := h.(map[string]any)
+			cmd, _ := hm["command"].(string)
+			if !ok || !strings.Contains(cmd, claudeHookMarker) {
+				keep = append(keep, h) // 用户自己的钩子：原样留着
+				continue
+			}
+			// 是我们的钩子：第一条命令一致的沿用，其余（重复/旧路径/旧 hook 名）丢掉
+			if cmd == sp.Command && !found {
+				found = true
+				ours = true
+				keep = append(keep, h)
+				continue
+			}
+			dropped = true
+		}
+		// 同一条命令挂在哪个 matcher 下也得对：SessionStart 必须 matcher=compact。
+		if ours && sp.Matcher != "" {
+			if cur, _ := gm["matcher"].(string); cur != sp.Matcher {
+				gm["matcher"] = sp.Matcher
+				patched = true
+			}
+		}
+		if len(keep) > 0 {
+			gm["hooks"] = keep
+			out = append(out, gm)
+		}
+	}
+	if found && !dropped && !patched {
+		return false // 已就位且没有多余条目：一个字节都不改
+	}
+	if !found {
+		g := map[string]any{"hooks": []any{want}}
+		if sp.Matcher != "" {
+			g["matcher"] = sp.Matcher
+		}
+		out = append(out, g)
+	}
+	hooks[sp.Event] = out
+	return true
+}
+
+// mergeClaudeHook 把注入钩子合并进 settings.json（幂等；双钩子都合）。
 //
 // 四条规矩与 MCP 那条一致：
 //   - 文件解析不了 → 一个字节都不动，把错误报出来；
 //   - 已经有指向同一命令的钩子 → 不改（重复 setup 不产生 diff）；
 //   - 有旧版 mnemo 钩子（命令变了，如二进制路径变了）→ 替换，不留两条；
 //   - 改之前备份 .mnemo.bak。
-func mergeClaudeHook(path, command string) (changed bool, backup string, err error) {
+func mergeClaudeHook(path string, specs ...claudeHookSpec) (changed bool, backup string, err error) {
 	root := map[string]any{}
 	raw, rerr := os.ReadFile(path)
 	switch {
@@ -74,51 +169,15 @@ func mergeClaudeHook(path, command string) (changed bool, backup string, err err
 	if hooks == nil {
 		hooks = map[string]any{}
 	}
-	groups, _ := hooks["UserPromptSubmit"].([]any)
-
-	type hookCmd = map[string]any
-	want := hookCmd{"type": "command", "command": command}
-
-	found, dropped := false, false
-	out := make([]any, 0, len(groups)+1)
-	for _, g := range groups {
-		gm, ok := g.(map[string]any)
-		if !ok {
-			out = append(out, g)
-			continue
-		}
-		list, _ := gm["hooks"].([]any)
-		keep := make([]any, 0, len(list))
-		for _, h := range list {
-			hm, ok := h.(map[string]any)
-			cmd, _ := hm["command"].(string)
-			if !ok || !strings.Contains(cmd, claudeHookMarker) {
-				keep = append(keep, h) // 用户自己的钩子：原样留着
-				continue
-			}
-			// 是我们的钩子：第一条命令一致的沿用，其余（重复/旧路径）丢掉
-			if cmd == command && !found {
-				found = true
-				keep = append(keep, h)
-				continue
-			}
-			dropped = true
-		}
-		if len(keep) > 0 {
-			gm["hooks"] = keep
-			out = append(out, gm)
+	changedAny := false
+	for _, sp := range specs {
+		if mergeClaudeHookGroup(hooks, sp) {
+			changedAny = true
 		}
 	}
-	if found && !dropped {
-		return false, "", nil // 已就位且没有多余条目：一个字节都不改
+	if !changedAny {
+		return false, "", nil
 	}
-	if !found {
-		out = append(out, map[string]any{"hooks": []any{want}})
-	}
-	if hooks == nil {
-		hooks = map[string]any{}
-	}
-	hooks["UserPromptSubmit"] = out
 	root["hooks"] = hooks
 
 	buf, err := json.MarshalIndent(root, "", "  ")
@@ -147,20 +206,21 @@ func installClaudeHook(out io.Writer, home, dbPath, exe string, dry bool) error 
 		return nil // 没装 Claude Code：不创建目录
 	}
 	path := claudeSettingsPath(home)
-	cmd := claudeHookCommand(exe, dbPath)
+	specs := claudeHookSpecs(exe, dbPath)
 	if dry {
-		fmt.Fprintf(out, "（dry）会向 %s 写入 UserPromptSubmit 钩子：%s\n", path, cmd)
+		fmt.Fprintf(out, "（dry）会向 %s 写入 Claude Code 注入钩子：UserPromptSubmit → %s；SessionStart(matcher=compact) → %s\n",
+			path, specs[0].Command, specs[1].Command)
 		return nil
 	}
-	changed, backup, err := mergeClaudeHook(path, cmd)
+	changed, backup, err := mergeClaudeHook(path, specs...)
 	if err != nil {
 		return err
 	}
 	switch {
 	case changed && backup != "":
-		fmt.Fprintf(out, "注入钩子（Claude Code）：已写入 %s（备份 %s）\n", path, backup)
+		fmt.Fprintf(out, "注入钩子（Claude Code）：已写入 %s（UserPromptSubmit 每轮 + SessionStart(matcher=compact) 压缩后；备份 %s）\n", path, backup)
 	case changed:
-		fmt.Fprintf(out, "注入钩子（Claude Code）：已写入 %s\n", path)
+		fmt.Fprintf(out, "注入钩子（Claude Code）：已写入 %s（UserPromptSubmit 每轮 + SessionStart(matcher=compact) 压缩后）\n", path)
 	default:
 		fmt.Fprintf(out, "注入钩子（Claude Code）：已是最新（%s）\n", path)
 	}
@@ -168,6 +228,10 @@ func installClaudeHook(out io.Writer, home, dbPath, exe string, dry bool) error 
 }
 
 // checkClaudeHook doctor 用：装了 Claude Code 但没钩子时提示一句。
+//
+// 两条钩子（UserPromptSubmit 每轮 + SessionStart matcher=compact 压缩后）分开看：
+// 只装了 per_turn（旧版 setup 装的）时要说清缺的是哪一条 —— 否则一句"已安装"会把
+// 压缩后重注入的缺口盖住。
 func checkClaudeHook(out io.Writer, ok func(string, ...any), home, dbPath, exe string) {
 	if st, err := os.Stat(filepath.Join(home, ".claude")); err != nil || !st.IsDir() {
 		return
@@ -181,16 +245,19 @@ func checkClaudeHook(out io.Writer, ok func(string, ...any), home, dbPath, exe s
 	// 比绝对路径：doctor 常常是 `./bin/mnemo doctor --db ./mnemo.db` 这样跑的，
 	// 而钩子里写的是安装时的绝对路径 —— 拿相对路径去比会**永远不相等**，
 	// 于是每次都报"不一致"（2026-11-28 撞到，与趋势基线那条是同一类假警报）。
-	exeAbs, dbAbs := exe, dbPath
-	if p, err := filepath.Abs(exe); err == nil {
-		exeAbs = p
-	}
-	if p, err := filepath.Abs(dbPath); err == nil {
-		dbAbs = p
-	}
-	want := claudeHookCommand(exeAbs, dbAbs)
-	if strings.Contains(string(raw), want) {
-		ok("Claude Code 注入钩子已安装（UserPromptSubmit）")
+	exeAbs, dbAbs := claudeAbsPaths(exe, dbPath)
+	perTurn, compact := claudeHookCommand(exeAbs, dbAbs), claudeCompactHookCommand(exeAbs, dbAbs)
+	hasPerTurn := strings.Contains(string(raw), perTurn)
+	hasCompact := strings.Contains(string(raw), compact)
+	switch {
+	case hasPerTurn && hasCompact:
+		ok("Claude Code 注入钩子已安装（UserPromptSubmit 每轮 + SessionStart(compact) 压缩后）")
+		return
+	case hasPerTurn:
+		fmt.Fprintf(out, "· Claude Code 缺压缩后重注入钩子（SessionStart matcher=compact）→ mnemo setup 可补装\n")
+		return
+	case hasCompact:
+		fmt.Fprintf(out, "· Claude Code 缺每轮注入钩子（UserPromptSubmit）→ mnemo setup 可补装\n")
 		return
 	}
 	if strings.Contains(string(raw), claudeHookMarker) {

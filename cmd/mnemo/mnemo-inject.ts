@@ -37,13 +37,50 @@ const BUDGET = process.env.MNEMO_INJECT_BUDGET || "1200";
 const TIMEOUT_MS = Number(process.env.MNEMO_INJECT_TIMEOUT_MS || "300");
 const MIN_PROMPT = 6;
 
+// MNEMO_INJECT_AUTO（P3 实验开关，**默认关**）：读本地 adopt 统计，连续 N 轮 0 采纳
+// 就把预算 1200B 降到 600B（实测注入块头部 2~3 条已经覆盖大部分命中，掉预算换 token）。
+// 统计来自 `mnemo feedback adopt --json --hook per_turn`（零模型、只读库）；**每次进程只查一次**
+// （模块级缓存）—— 每轮 spawn 一次会把 300ms 预算吃掉一半。
+// 开关关时不 spawn（行为逐字节不变）；统计取不到/不够 N 轮时保持默认预算（实验绝不改默认）。
+const AUTO = process.env.MNEMO_INJECT_AUTO === "1";
+const AUTO_MIN_ROUNDS = Number(process.env.MNEMO_INJECT_AUTO_N || "5");
+const AUTO_BUDGET = "600";
+let autoBudget: string | undefined;
+
+function effectiveBudget(): string {
+  if (!AUTO) return BUDGET;
+  if (autoBudget === undefined) {
+    autoBudget = "";
+    try {
+      const raw = execFileSync(
+        BIN,
+        ["feedback", "adopt", "--db", DB, "--json", "--days", "1", "--hook", "per_turn"],
+        {
+          windowsHide: true,
+          encoding: "utf8",
+          timeout: 2000,
+          killSignal: "SIGKILL",
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      const st = JSON.parse(raw) as { injects?: number; adopted?: number };
+      if (Number(st.injects || 0) >= AUTO_MIN_ROUNDS && Number(st.adopted || 0) === 0) {
+        autoBudget = AUTO_BUDGET;
+      }
+    } catch {
+      // 统计拿不到（库锁定/二进制不在）：保持默认预算
+    }
+  }
+  return autoBudget || BUDGET;
+}
+
 // 一轮注入的召回（stdin 喂 prompt，stdout 拿块，无命中就是空）。
 // sessionId：当前 pi 会话 id，记账用 —— `mnemo feedback adopt` 靠它把"注入了什么"与
 // "后来那个会话里发生了什么"对上。拿不到就照旧不传（只是那条注入无法判采纳，不影响注入本身）。
 function recall(prompt: string, sessionId?: string): string {
   // --hook per_turn：pi 的 before_agent_start 每轮都触发。不传它，注入日志里所有行
   // 都记成 session_start，"会话开头那次"与"每轮那次"的采纳率就永远分不开。
-  const args = ["inject", "--db", DB, "--budget", BUDGET, "--hook", "per_turn"];
+  const args = ["inject", "--db", DB, "--budget", effectiveBudget(), "--hook", "per_turn"];
   if (sessionId) args.push("--session", sessionId);
   try {
     return execFileSync(BIN, args, {

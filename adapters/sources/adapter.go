@@ -155,8 +155,42 @@ func (a Adapter) streamFile(path string, offset int64, fn capture.LineFunc) (Fil
 	return streamZstd(path, fn)
 }
 
+// zstdMaxTotal 单份 zstd 解压后的总字节上限（防解压炸弹：压缩比可达上千倍，几 MB 的
+// 畸形/被替换文件能膨胀到 GB 级）。512 MB 远大于正常会话（实测 dsh 单文件解压后 < 20 MB）。
+const zstdMaxTotal = 512 << 20
+
+// readLineBounded 从 rd 读一行（**含行尾**，去行尾由调用方 capture.TrimEOL 做）。
+//
+// 逐块累积、**每块**都查上限（口径同 capture.Stream）：ReadBytes 会先把整行读进内存再
+// 比 MaxLine —— 一条 GB 级无换行的行先耗尽内存，守卫形同虚设（2026-12-31 审查，
+// unbounded-line-buffer / readbytes-maxline-zstd）。返回 eof=true 表示这行之后已到流尾。
+func readLineBounded(rd *bufio.Reader, max int) (line []byte, eof bool, err error) {
+	for {
+		chunk, rerr := rd.ReadSlice('\n')
+		if len(line)+len(chunk) > max {
+			return nil, false, fmt.Errorf("单行超过 %d 字节", max)
+		}
+		line = append(line, chunk...)
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue // 缓冲满了但行没完：已攒进 line，继续读本行剩余部分
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return nil, false, rerr
+		}
+		return line, errors.Is(rerr, io.EOF), nil
+	}
+}
+
 // streamZstd 整文件流式解压后逐行喂 fn（行尾换行/回车剥离口径与 capture.Stream 一致）。
 func streamZstd(path string, fn capture.LineFunc) (FileCursor, int64, error) {
+	// 游标尺寸**读之前**取（cursor-race，2026-12-31 审查）：读完之后再 stat 会把「读窗口内
+	// 追加的字节」一起标成已验证，若文件此后不再变化，那些事件永远不会被索引。读前取尺寸
+	// 后，追加会让磁盘 Size 超过落库游标 → 下次 capture.Fresh 判为要重读整份
+	// （重复事件由 (session_id, hash) 唯一索引去重，整份重读幂等）。
+	fs, err := os.Stat(path)
+	if err != nil {
+		return FileCursor{}, 0, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return FileCursor{}, 0, err
@@ -170,31 +204,30 @@ func streamZstd(path string, fn capture.LineFunc) (FileCursor, int64, error) {
 	rd := bufio.NewReaderSize(zr, 1<<20)
 	var read int64
 	for {
-		line, rerr := rd.ReadBytes('\n')
+		line, eof, rerr := readLineBounded(rd, capture.MaxLine)
+		if rerr != nil {
+			return FileCursor{}, read, rerr
+		}
 		read += int64(len(line))
-		if len(line) > capture.MaxLine {
-			return FileCursor{}, read, fmt.Errorf("单行超过 %d 字节", capture.MaxLine)
+		if read > zstdMaxTotal {
+			return FileCursor{}, read, fmt.Errorf("解压后超过 %d 字节", int64(zstdMaxTotal))
 		}
 		if l := capture.TrimEOL(line); len(l) > 0 {
 			if e := fn(l); e != nil {
 				return FileCursor{}, read, e
 			}
 		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
-			return FileCursor{}, read, rerr
+		if eof {
+			break
 		}
-	}
-	fs, err := os.Stat(path)
-	if err != nil {
-		return FileCursor{}, read, err
 	}
 	return FileCursor{Offset: fs.Size(), Size: fs.Size()}, read, nil
 }
 
 // firstLine 读文件第一行（无压缩走 capture.FirstLine；zstd 先解压再取一行）。
+//
+// 首行同样受 MaxLine 约束（逐块读、超限即断）：以前 ReadBytes 会把一整条无换行的
+// 超长首行先吃进内存（2026-12-31 审查）。
 func (a Adapter) firstLine(path string) ([]byte, error) {
 	if a.Spec.Compression == "" {
 		return capture.FirstLine(path)
@@ -210,8 +243,8 @@ func (a Adapter) firstLine(path string) ([]byte, error) {
 	}
 	defer zr.Close()
 	rd := bufio.NewReaderSize(zr, 256<<10)
-	line, rerr := rd.ReadBytes('\n')
-	if rerr != nil && !errors.Is(rerr, io.EOF) {
+	line, _, rerr := readLineBounded(rd, capture.MaxLine)
+	if rerr != nil {
 		return nil, rerr
 	}
 	return capture.TrimEOL(line), nil
