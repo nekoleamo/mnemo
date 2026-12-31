@@ -66,6 +66,14 @@ SECRET_PATTERNS = [
 
 # ❌ 类：通用形态 —— 家目录、私有工作目录约定、内网地址。
 # 这些是"形状"，不含具体名字，写进公开源码没有泄漏面（家目录运行时从 $HOME 推导）。
+#
+# 私有 Plan 路径只认「带具体子目录/文件名」的形态：裸前缀（`Documents/Plan` 或带一个尾斜杠的
+# `Documents/Plan/…`）只是目录约定举例，不含私有信息。2026-12-31：internal/store/adopt.go 的
+# 10 个历史版本注释里拿 `读 ~/Documents/Plan/…` 当例子，按裸前缀报会变成永远洗不掉的 ⚠。
+# 工作树（第 3 条）与历史（H3）共用本口径；省略号 `…` 表示还没写到具体名字，不算命中。
+PLAN_REAL_RX = re.compile("Documents/" + "Plan" + r"[\\/][^\s/\\…,，、。；;：)）」』\"'`]")
+
+
 def private_markers():
     """❌ 类规则的（名字, 正则）表 —— **运行时构造**，因为家目录形态要现算。
 
@@ -79,7 +87,7 @@ def private_markers():
         ("家目录", re.compile(re.escape(HOME_DIR))),
         # 字面量拆开拼：第 3 条不再整文件豁免本脚本（2026-12-09 审查），规则文本本身
         # 不能把自己判红。
-        ("私有 Plan 路径", re.compile("Documents/" + "Plan")),
+        ("私有 Plan 路径", PLAN_REAL_RX),
     ]
     if owner:
         # 两侧都要边界，且两种分隔符都吃（2026-12-08 审查）：
@@ -722,6 +730,7 @@ def check_history_h3(rep, run=None):
     scan_failed = rv.returncode != 0
     hist_hits = {}   # path → {版本}
     self_notes = set()  # 命中只落在门禁脚本自己的规则文本/夹具上（INFO，不算泄漏）
+    plan_notes = set()  # 只有裸 Plan 前缀（目录约定举例，不含私有信息；INFO）
     ere, owner = "", ""  # revs 为空时下面不会赋值；结论行要照实写"扫了哪些"
 
     def note(lines):
@@ -745,11 +754,6 @@ def check_history_h3(rep, run=None):
         if owner:
             # 两侧都要形态：`/Users/<owner>` 与相对形态 `Users/<owner>`（历史注释里就是这么写的）
             pats.append(r"Users[\\/]" + re.escape(owner))
-        # 必须能**吃子目录**：git grep -o 只输出命中前缀，若模式只到私有 Plan 前缀本身，
-        # 那么真路径（前缀 + 子目录）的命中串也是那个前缀 —— 与规则文本一模一样，于是被当成
-        # 自指放行（2026-12-09 审查）。字符类里不放引号/括号，这样规则文本里那一处的命中
-        # 正好停在前缀上（= 白名单第一个串），而带子目录的真路径命中更长的串 → 进 WARN。
-        pats.append("Documents/" + "Plan" + r"(/[[:alnum:]._-]*)*")
         if pats:
             # -o 要命中串：这样才能"只放行门禁脚本里那几个自指字面量"，而不是整文件豁免
             # （与密钥侧 H2 同一手法）。输出形状 `<rev>:<path>:<match>`。
@@ -763,10 +767,29 @@ def check_history_h3(rep, run=None):
                 rev, _, path = head.partition(":")
                 if not path:
                     continue
-                if path in SELF_SKIP and match in SELF_HIST_LITERALS:
-                    self_notes.add(path)  # 规则文本自指：报 INFO，不算命中
-                    continue
                 hist_hits.setdefault(path, set()).add(rev[:7])
+        # 私有 Plan 路径单独一把（2026-12-31）：要整行（`-n`，不带 `-o`），因为「裸前缀 vs
+        # 带具体子目录」必须看前缀后面那一个字符 —— 合并进 -o 那把时两者命中串都是
+        # `Documents/Plan/`，区分不开（adopt.go 的 10 个历史版本因此被报成永远洗不掉的 ⚠）。
+        # 裸前缀只是目录约定举例，不含私有信息；带子目录的真路径仍判 WARN。
+        r = run(["git", "-c", "core.quotePath=false", "grep", "-n", "-I", "-i", "-E",
+                 "Documents/" + "Plan" + r"[\\/]", *revs])
+        scan_failed = scan_failed or r.returncode not in (0, 1)
+        for ln in r.stdout.splitlines():
+            parts = ln.split(":", 3)  # `<rev>:<path>:<行号>:<整行>`
+            if len(parts) < 4:
+                continue
+            rev, path, _lno, text = parts
+            real = PLAN_REAL_RX.search(text)
+            if path in SELF_SKIP:
+                # 自指只放行具体字面量（裸前缀 + 历史夹具）；带子目录的真路径仍进 WARN
+                if real is None or any(lit in text for lit in SELF_HIST_LITERALS[1:]):
+                    self_notes.add(path)
+                    continue
+            if real:
+                hist_hits.setdefault(path, set()).add(rev[:7])
+            else:
+                plan_notes.add(path)
         # 会话 id 要**逐条**判白名单（-o 让每行带命中串），不能整文件放过。
         # 不用 SESSION_ID.pattern 直塞：它带 `\b`，而 BSD grep 的 ERE **不认** `\b`
         # （实测 macOS 上整条正则静默零命中）—— 边界改用 git grep 的 `-w`。
@@ -782,6 +805,7 @@ def check_history_h3(rep, run=None):
                 heads.append(head)
         # 不 skip_self（2026-12-09 审查）：门禁脚本自己也得过会话 id 这条。
         note(heads)
+    hit_paths = set(hist_hits)
     hist_hits = sorted(hist_hits.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     # 跑过哪些形态要照实写（2026-12-09 审查）：词表没注入时（CI 默认态）私有词那部分根本
     # 没扫，却并进同一句「0 命中」= 假绿。与 3d「未配置私有词表」同一口径。
@@ -810,6 +834,12 @@ def check_history_h3(rep, run=None):
                 f"{len(self_notes)} 个文件（{'、'.join(sorted(self_notes))}）的历史版本里含规则文本/夹具字面量"
                 "（规则文本里的私有 Plan 前缀与自检夹具）—— 它们本来就随本文件公开，不算泄漏；"
                 "真路径或真私有词贴进本脚本仍会进 H3 的 ⚠")
+    bare_only = sorted(p for p in plan_notes if p not in hit_paths)
+    if bare_only and not scan_failed:
+        rep.add("H3c. 历史里的裸 Plan 前缀", INFO,
+                f"{len(bare_only)} 个文件（{'、'.join(bare_only[:6])}）的历史版本里只有裸前缀"
+                "（`Documents/Plan` 或带 `…` 的举例，无具体子目录）—— 不含私有信息，不算泄漏；"
+                "带子目录的真路径仍进 H3 的 ⚠")
 
 
 def selftest():
@@ -863,6 +893,9 @@ def selftest():
                   "ghp_abcdefghijklmnopqrstuvwxyz",
                   lambda t: all(rx.search(t) for _, rx in SECRET_PATTERNS[:3])),
     }
+    want("3. 私有路径：裸 Plan 前缀不算命中（只认带具体子目录的真路径）",
+         not PLAN_REAL_RX.search("读 ~/Documents/" + "Plan/… 举例")
+         and bool(PLAN_REAL_RX.search("读 ~/Documents/" + "Plan/25-Agent工作流/x.md")))
     want("私有词表能报（词只在外部词表，不在源码）",
          bool(private_word_rx(["testsecretprod"]).search("x testsecretprod y")))
     _rx = private_word_rx(["testsecretprod"])
@@ -918,10 +951,29 @@ def selftest():
     check_history_h3(rep, run=_fake_git(grep_out="deadbeef:docs/x.md:01a" + "12345\n"))
     want("H3：有命中判 WARN（洗不洗历史由人拍板，不是 BAD）", rep.worst() == WARN)
 
+    def _fake_plan_git(plan_out):
+        """只让私有 Plan 路径那条 grep 出（带 -n 整行），其余 grep rc=1（无匹配）。"""
+        def run(args):
+            if "rev-list" in args:
+                return _CP(0, "deadbeef\n")
+            if "-n" in args and any("Documents/" + "Plan" in a for a in args):
+                return _CP(0, plan_out)
+            return _CP(1, "")
+        return run
+
+    # 裸 Plan 前缀（只有目录约定，没有子目录/文件名）是路径举例，不判 WARN（2026-12-31：
+    # internal/store/adopt.go 10 个历史版本里的注释就是这么写的），单列 H3c 的 INFO
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        "deadbeef:internal/store/adopt.go:1:读 ~/Documents/" + "Plan/… 举例\n"))
+    want("H3：裸 Plan 前缀举例不判 WARN", rep.worst() not in (WARN, BAD))
+    want("H3c：裸前缀单独列一行（可审计）",
+         any(r["check"].startswith("H3c") for r in rep.rows))
+
     # 门禁脚本自己的规则文本不算泄漏（否则每次发布都挂着一条 ⚠，人就开始无视它）
     rep = Report()
-    check_history_h3(rep, run=_fake_git(
-        grep_out="deadbeef:scripts/precheck-public.py:" + SELF_HIST_LITERALS[0] + "\n"))
+    check_history_h3(rep, run=_fake_plan_git(
+        "deadbeef:scripts/precheck-public.py:1:" + SELF_HIST_LITERALS[0] + "\n"))
     # worst() 把 INFO 排在 OK 之上（INFO 要让人看见），所以这里断言的是"不是 WARN/BAD"
     want("H3：门禁脚本自指只报 INFO（不是 WARN/BAD）", rep.worst() == INFO)
     want("H3b：自指要单独列一行（别让它悄悄消失）",
@@ -931,10 +983,10 @@ def selftest():
     check_history_h3(rep, run=_fake_git(
         grep_out="deadbeef:scripts/precheck-public.py:somerealprivateword\n"))
     want("H3：真私有词贴进门禁脚本仍判 WARN", rep.worst() == WARN)
-    # 带子目录的真 Plan 路径不能被当成"规则文本自指"放行（-o 只回命中前缀时最容易漏掉）
+    # 带子目录的真 Plan 路径不能被当成"规则文本自指"放行（自指只放行具体字面量）
     rep = Report()
-    check_history_h3(rep, run=_fake_git(
-        grep_out="deadbeef:scripts/precheck-public.py:" + "Documents/" + "Plan/22-secret\n"))
+    check_history_h3(rep, run=_fake_plan_git(
+        "deadbeef:scripts/precheck-public.py:1:" + "Documents/" + "Plan/22-secret\n"))
     want("H3：带子目录的真 Plan 路径仍判 WARN（自指只放行那两个具体串）", rep.worst() == WARN)
 
     # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
