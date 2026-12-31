@@ -71,7 +71,10 @@ SECRET_PATTERNS = [
 # `Documents/Plan/…`）只是目录约定举例，不含私有信息。2026-12-31：internal/store/adopt.go 的
 # 10 个历史版本注释里拿 `读 ~/Documents/Plan/…` 当例子，按裸前缀报会变成永远洗不掉的 ⚠。
 # 工作树（第 3 条）与历史（H3）共用本口径；省略号 `…` 表示还没写到具体名字，不算命中。
-PLAN_REAL_RX = re.compile("Documents/" + "Plan" + r"[\\/][^\s/\\…,，、。；;：)）」』\"'`]")
+# 大小写口径必须与历史那把 `git grep -i` 一致（2026-12-31 审查）：以前这里区分大小写，
+# 小写形态的真路径被 grep 捞出来却判不成真路径，静默降级进 H3c 的 INFO。
+PLAN_REAL_RX = re.compile("Documents/" + "Plan" + r"[\\/][^\s/\\…,，、。；;：)）」』\"'`]",
+                          re.IGNORECASE)
 
 
 def private_markers():
@@ -84,7 +87,8 @@ def private_markers():
     """
     owner = repo_owner()
     out = [
-        ("家目录", re.compile(re.escape(HOME_DIR))),
+        # 与 H3 的 `git grep -i` 同口径：大小写变体同样是本机痕迹（2026-12-31 审查）
+        ("家目录", re.compile(re.escape(HOME_DIR), re.IGNORECASE)),
         # 字面量拆开拼：第 3 条不再整文件豁免本脚本（2026-12-09 审查），规则文本本身
         # 不能把自己判红。
         ("私有 Plan 路径", PLAN_REAL_RX),
@@ -95,7 +99,8 @@ def private_markers():
         # 以前整类漏报）；右边用负向前瞻挡住同名前缀（`Users/<owner>x` 不是家目录，却会被
         # 当 BAD 硬挡发布）。
         out.append(("家目录（无前导斜杠）", re.compile(
-            r"(?:^|[\\/~])Users[\\/]" + re.escape(owner) + r"(?![A-Za-z0-9_.-])")))
+            r"(?:^|[\\/~])Users[\\/]" + re.escape(owner) + r"(?![A-Za-z0-9_.-])",
+            re.IGNORECASE)))
     return out
 
 # ❌ 类：本机私有词（产品名 / 旧系统名 / 基础设施名）。
@@ -772,21 +777,29 @@ def check_history_h3(rep, run=None):
         # 带具体子目录」必须看前缀后面那一个字符 —— 合并进 -o 那把时两者命中串都是
         # `Documents/Plan/`，区分不开（adopt.go 的 10 个历史版本因此被报成永远洗不掉的 ⚠）。
         # 裸前缀只是目录约定举例，不含私有信息；带子目录的真路径仍判 WARN。
-        r = run(["git", "-c", "core.quotePath=false", "grep", "-n", "-I", "-i", "-E",
+        r = run(["git", "-c", "core.quotePath=false", "grep", "-n", "-z", "-I", "-i", "-E",
                  "Documents/" + "Plan" + r"[\\/]", *revs])
         scan_failed = scan_failed or r.returncode not in (0, 1)
         for ln in r.stdout.splitlines():
-            parts = ln.split(":", 3)  # `<rev>:<path>:<行号>:<整行>`
-            if len(parts) < 4:
+            # -z：字段用 NUL 分隔（`<rev>:<path>\0<行号>\0<整行>`）；路径含冒号也不会错位
+            head, sep, rest = ln.partition("\0")
+            _lno, sep2, text = rest.partition("\0")
+            if not sep or not sep2:
                 continue
-            rev, path, _lno, text = parts
-            real = PLAN_REAL_RX.search(text)
+            rev, _, path = head.partition(":")  # rev 是 sha（不含冒号），path 可以含冒号
+            if not path:
+                continue
             if path in SELF_SKIP:
-                # 自指只放行具体字面量（裸前缀 + 历史夹具）；带子目录的真路径仍进 WARN
-                if real is None or any(lit in text for lit in SELF_HIST_LITERALS[1:]):
+                # 自指只放行具体字面量（裸前缀 + 历史夹具）：把夹具串从行里抠掉后再判，
+                # 同行粘着真路径照样进 WARN（以前「含夹具字面量即整行免检」）
+                scrubbed = text
+                for lit in SELF_HIST_LITERALS[1:]:
+                    scrubbed = scrubbed.replace(lit, "")
+                if PLAN_REAL_RX.search(scrubbed) is None:
                     self_notes.add(path)
                     continue
-            if real:
+                text = scrubbed
+            if PLAN_REAL_RX.search(text):
                 hist_hits.setdefault(path, set()).add(rev[:7])
             else:
                 plan_notes.add(path)
@@ -829,17 +842,18 @@ def check_history_h3(rep, run=None):
         if not ere:
             detail += "（私有词表未配置 → 词表那部分没扫，与 3d 同口径）"
         rep.add("H3. 历史私有词/家目录/会话 id", OK, detail)
-    if self_notes and not scan_failed:
+    partial = "（注：本轮扫描没跑全，以上只是已捞到的部分）" if scan_failed else ""
+    if self_notes:
         rep.add("H3b. 历史里的门禁脚本自指", INFO,
                 f"{len(self_notes)} 个文件（{'、'.join(sorted(self_notes))}）的历史版本里含规则文本/夹具字面量"
                 "（规则文本里的私有 Plan 前缀与自检夹具）—— 它们本来就随本文件公开，不算泄漏；"
-                "真路径或真私有词贴进本脚本仍会进 H3 的 ⚠")
+                "真路径或真私有词贴进本脚本仍会进 H3 的 ⚠" + partial)
     bare_only = sorted(p for p in plan_notes if p not in hit_paths)
-    if bare_only and not scan_failed:
+    if bare_only:
         rep.add("H3c. 历史里的裸 Plan 前缀", INFO,
                 f"{len(bare_only)} 个文件（{'、'.join(bare_only[:6])}）的历史版本里只有裸前缀"
                 "（`Documents/Plan` 或带 `…` 的举例，无具体子目录）—— 不含私有信息，不算泄漏；"
-                "带子目录的真路径仍进 H3 的 ⚠")
+                "带子目录的真路径仍进 H3 的 ⚠" + partial)
 
 
 def selftest():
@@ -951,8 +965,12 @@ def selftest():
     check_history_h3(rep, run=_fake_git(grep_out="deadbeef:docs/x.md:01a" + "12345\n"))
     want("H3：有命中判 WARN（洗不洗历史由人拍板，不是 BAD）", rep.worst() == WARN)
 
+    def _plan(rev, path, text, lno="1"):
+        """`git grep -n -z` 的一条记录：`<rev>:<path>\0<行号>\0<整行>`。"""
+        return f"{rev}:{path}\0{lno}\0{text}\n"
+
     def _fake_plan_git(plan_out):
-        """只让私有 Plan 路径那条 grep 出（带 -n 整行），其余 grep rc=1（无匹配）。"""
+        """只让私有 Plan 路径那条 grep 出（带 -n -z 整行），其余 grep rc=1（无匹配）。"""
         def run(args):
             if "rev-list" in args:
                 return _CP(0, "deadbeef\n")
@@ -965,15 +983,32 @@ def selftest():
     # internal/store/adopt.go 10 个历史版本里的注释就是这么写的），单列 H3c 的 INFO
     rep = Report()
     check_history_h3(rep, run=_fake_plan_git(
-        "deadbeef:internal/store/adopt.go:1:读 ~/Documents/" + "Plan/… 举例\n"))
+        _plan("deadbeef", "internal/store/adopt.go", "读 ~/Documents/" + "Plan/… 举例")))
     want("H3：裸 Plan 前缀举例不判 WARN", rep.worst() not in (WARN, BAD))
     want("H3c：裸前缀单独列一行（可审计）",
          any(r["check"].startswith("H3c") for r in rep.rows))
 
+    # 大小写口径必须与 grep -i 一致（2026-12-31 审查）：小写形态的真路径也得判 WARN，
+    # 不能被当成裸前缀降级成 H3c 的 INFO
+    want("3. 私有路径：小写形态的真路径也命中",
+         bool(PLAN_REAL_RX.search("读 ~/documents/" + "plan/25-Agent工作流/x.md")))
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        _plan("deadbeef", "docs/x.md", "读 ~/documents/" + "plan/25-Agent工作流/x.md")))
+    want("H3：case 变体的真 Plan 路径判 WARN（不降级成 H3c）", rep.worst() == WARN)
+
+    # 路径含冒号时 rev/path 不错位（-z 的 NUL 分隔；以前 split(":", 3) 会把路径截断）
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        _plan("deadbeef", "docs/a:b.md", "读 ~/Documents/" + "Plan/22-secret/x.md")))
+    want("H3：路径含冒号时 rev/path 不错位（-z）",
+         any("docs/a:b.md" in r["detail"] for r in rep.rows)
+         and not any("deadbeef" in r["detail"] for r in rep.rows))
+
     # 门禁脚本自己的规则文本不算泄漏（否则每次发布都挂着一条 ⚠，人就开始无视它）
     rep = Report()
     check_history_h3(rep, run=_fake_plan_git(
-        "deadbeef:scripts/precheck-public.py:1:" + SELF_HIST_LITERALS[0] + "\n"))
+        _plan("deadbeef", "scripts/precheck-public.py", SELF_HIST_LITERALS[0])))
     # worst() 把 INFO 排在 OK 之上（INFO 要让人看见），所以这里断言的是"不是 WARN/BAD"
     want("H3：门禁脚本自指只报 INFO（不是 WARN/BAD）", rep.worst() == INFO)
     want("H3b：自指要单独列一行（别让它悄悄消失）",
@@ -986,8 +1021,31 @@ def selftest():
     # 带子目录的真 Plan 路径不能被当成"规则文本自指"放行（自指只放行具体字面量）
     rep = Report()
     check_history_h3(rep, run=_fake_plan_git(
-        "deadbeef:scripts/precheck-public.py:1:" + "Documents/" + "Plan/22-secret\n"))
+        _plan("deadbeef", "scripts/precheck-public.py", "Documents/" + "Plan/22-secret")))
     want("H3：带子目录的真 Plan 路径仍判 WARN（自指只放行那两个具体串）", rep.worst() == WARN)
+    # 同行粘着夹具字面量 + 真路径：不能因为含夹具串就整行免检（2026-12-31 审查）
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git(
+        _plan("deadbeef", "scripts/precheck-public.py",
+              SELF_HIST_LITERALS[1] + " 和 Documents/" + "Plan/22-secret")))
+    want("H3：自指行同行粘真路径仍判 WARN（不整行免检）", rep.worst() == WARN)
+
+    # 扫描没跑成时 H3 已判 BAD，但 H3c 的裸前缀结论也不能静默消失（2026-12-31 审查）
+    def _fake_plan_git_fail(plan_out):
+        """私有 Plan 那条能跑出裸前缀，但会话 id 那条 grep 报错 → scan_failed。"""
+        def run(args):
+            if "rev-list" in args:
+                return _CP(0, "deadbeef\n")
+            if "-n" in args and any("Documents/" + "Plan" in a for a in args):
+                return _CP(0, plan_out)
+            return _CP(128, "")
+        return run
+
+    rep = Report()
+    check_history_h3(rep, run=_fake_plan_git_fail(
+        _plan("deadbeef", "internal/store/adopt.go", "读 ~/Documents/" + "Plan/… 举例")))
+    want("H3c：扫描失败时裸前缀结论仍列出（不静默缺失）",
+         rep.worst() == BAD and any(r["check"].startswith("H3c") for r in rep.rows))
 
     # 3b 的两条形状必须在自检里钉住（2026-12-08 审查）：白名单一旦被改回字面串或
     # 被顺手放宽，三个月后没人记得为什么。raw 徽章**必须放行**、裸 `Users/<owner>` **必须报**。
@@ -1012,6 +1070,9 @@ def selftest():
          not _allowed("实测库里有 Users/" + _owner + " 这种相对形态"))
     want("家目录规则覆盖无前导斜杠形态（Users/<owner>）",
          any(rx.search("Users/" + _owner + "/x") for _, rx in private_markers()))
+    # 与 H3 的 grep -i 同口径（2026-12-31 审查）：小写变体也是本机痕迹
+    want("家目录规则覆盖小写变体（users/<owner>）",
+         any(rx.search("users/" + _owner + "/x") for _, rx in private_markers()))
     want("家目录规则覆盖 Windows 反斜杠形态（C:\\Users\\<owner>\\x）",
          any(rx.search("C:\\Users\\" + _owner + "\\x") for _, rx in private_markers()))
     want("家目录规则不误报同名前缀（Users/<owner>x）",
