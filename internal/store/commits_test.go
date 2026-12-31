@@ -133,11 +133,15 @@ func TestCommitsMigrationV6toV7(t *testing.T) {
 	if err := db2.R().QueryRow(`SELECT COUNT(*) FROM session_commits`).Scan(&n); err != nil {
 		t.Fatalf("v6→v7 迁移没补出 session_commits：%v", err)
 	}
-	if got, _ := db2.MetaGet("schema_version"); got != strconv.Itoa(SchemaVersion) {
+	if got, err := db2.MetaGet("schema_version"); err != nil {
+		t.Fatalf("MetaGet(schema_version): %v", err)
+	} else if got != strconv.Itoa(SchemaVersion) {
 		t.Fatalf("meta.schema_version 应同步到 %d，得到 %q", SchemaVersion, got)
 	}
 	// text_norm 回填标记不该被这次 schema 升级带跑（否则每个 v6 库打开都白跑 22 s）
-	if got, _ := db2.MetaGet("text_norm_version"); got != "6" {
+	if got, err := db2.MetaGet("text_norm_version"); err != nil {
+		t.Fatalf("MetaGet(text_norm_version): %v", err)
+	} else if got != "6" {
 		t.Fatalf("text_norm_version 不该跟着 SchemaVersion 走，得到 %q", got)
 	}
 }

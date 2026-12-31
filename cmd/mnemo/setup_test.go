@@ -342,13 +342,19 @@ func TestSetupProEmbeddingFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if v, _ := db.MetaGet("embed_url"); v != "https://api.example.com/v1" {
+	if v, err := db.MetaGet("embed_url"); err != nil {
+		t.Fatalf("MetaGet(embed_url): %v", err)
+	} else if v != "https://api.example.com/v1" {
 		t.Fatalf("embed_url 没写进 meta：%q", v)
 	}
-	if v, _ := db.MetaGet("embed_model"); v != "bge-m3" {
+	if v, err := db.MetaGet("embed_model"); err != nil {
+		t.Fatalf("MetaGet(embed_model): %v", err)
+	} else if v != "bge-m3" {
 		t.Fatalf("embed_model 没写进 meta：%q", v)
 	}
-	if v, _ := db.MetaGet("tier"); v != "pro" {
+	if v, err := db.MetaGet("tier"); err != nil {
+		t.Fatalf("MetaGet(tier): %v", err)
+	} else if v != "pro" {
 		t.Fatalf("tier 没写进 meta：%q", v)
 	}
 

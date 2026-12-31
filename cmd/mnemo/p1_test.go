@@ -398,7 +398,9 @@ func TestDBCompactAlignsMetaVersion(t *testing.T) {
 	if uv != store.SchemaVersion {
 		t.Fatalf("user_version = %d，期望 %d", uv, store.SchemaVersion)
 	}
-	if got, _ := db2.MetaGet("schema_version"); got != want {
+	if got, err := db2.MetaGet("schema_version"); err != nil {
+		t.Fatalf("MetaGet(schema_version): %v", err)
+	} else if got != want {
 		t.Fatalf("meta.schema_version = %q，期望 %s", got, want)
 	}
 }

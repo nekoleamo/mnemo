@@ -29,9 +29,15 @@ func TestSchemaFresh(t *testing.T) {
 	}
 	if want := strconv.Itoa(SchemaVersion); func() bool {
 		got, err := db.MetaGet("schema_version")
-		return err != nil || got != want
+		if err != nil {
+			t.Fatalf("MetaGet(schema_version): %v", err)
+		}
+		return got != want
 	}() {
-		got, _ := db.MetaGet("schema_version")
+		got, err := db.MetaGet("schema_version")
+		if err != nil {
+			t.Fatalf("MetaGet(schema_version): %v", err)
+		}
 		t.Fatalf("meta.schema_version = %q，期望 %s", got, want)
 	}
 
@@ -222,7 +228,9 @@ func TestSchemaNewerDBUntouched(t *testing.T) {
 	if v != 99 {
 		t.Fatalf("不许改库的版本号：%d", v)
 	}
-	if got, _ := db2.MetaGet("marker"); got != "keep" {
+	if got, err := db2.MetaGet("marker"); err != nil {
+		t.Fatalf("MetaGet(marker): %v", err)
+	} else if got != "keep" {
 		t.Fatalf("不许动库里的数据：%q", got)
 	}
 }
@@ -294,7 +302,9 @@ func TestMigrationV24AddsBenchEmbedModelColumn(t *testing.T) {
 	if rows[0].EmbedModel != "" {
 		t.Fatalf("v24 旧行的 embed_model 应是空串（不可归因），拿到 %q", rows[0].EmbedModel)
 	}
-	if v, _ := db.MetaGet("schema_version"); v != strconv.Itoa(SchemaVersion) {
+	if v, err := db.MetaGet("schema_version"); err != nil {
+		t.Fatalf("MetaGet(schema_version): %v", err)
+	} else if v != strconv.Itoa(SchemaVersion) {
 		t.Fatalf("meta.schema_version 应升到 %d，实际 %q", SchemaVersion, v)
 	}
 }

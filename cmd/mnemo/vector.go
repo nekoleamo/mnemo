@@ -67,7 +67,7 @@ func vectorBuildCmd() *cobra.Command {
 			}
 			// --rebuild 是全量重建：不能同时给 --limit（以前静默把 limit 置 0，
 			// 用户以为只重建前 N 个，实际整张表被清空重建）。
-			if rebuild && cmd.Flags().Changed("limit") && limit > 0 {
+			if rebuild && cmd.Flags().Changed("limit") {
 				return fmt.Errorf("--rebuild 是全量重建，不能与 --limit 同用（要全量去掉 --limit，要部分别加 --rebuild）")
 			}
 			// --concurrency 只作用于 session 层（doc 层 docs.BuildVectors 只有 Batch/Limit）：

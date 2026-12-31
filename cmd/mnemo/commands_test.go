@@ -312,9 +312,12 @@ func TestVectorCommands(t *testing.T) {
 	}
 	t.Setenv("MNEMO_TIER", "pro")
 	// --rebuild 与 --limit 同用必须报错（以前静默把 limit 置 0 → 用户以为只重建前 N 个，实际整表清空重建）
-	if _, err := runCLI(t, "vector", "build", "--db", dbPath, "--rebuild", "--limit", "3", "--url", "http://127.0.0.1:1"); err == nil ||
-		!strings.Contains(err.Error(), "--rebuild") {
-		t.Fatalf("--rebuild 与 --limit 同用应报错，得到：%v", err)
+	// 2026-12-31：显式 --limit 0 / 负数也算给过 --limit（旧闸门带 `limit > 0` 会静默放行）
+	for _, lim := range []string{"3", "0", "-1"} {
+		if _, err := runCLI(t, "vector", "build", "--db", dbPath, "--rebuild", "--limit", lim, "--url", "http://127.0.0.1:1"); err == nil ||
+			!strings.Contains(err.Error(), "--rebuild") {
+			t.Fatalf("--rebuild 与 --limit %s 同用应报错，得到：%v", lim, err)
+		}
 	}
 	// --concurrency 只作用于 session 层：--kind doc 显式给出必须报错，不能静默无效
 	// （0 也算显式：默认就是 0，但 Changed 能区分"没给"与"给了 0"，见 2026-12-31 审查 low）

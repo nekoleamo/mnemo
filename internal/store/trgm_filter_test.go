@@ -169,7 +169,9 @@ func TestSyncMetaVersionContract(t *testing.T) {
 	if err := db.MetaSet("schema_version", want); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := db.MetaGet("schema_version"); got != want {
+	if got, err := db.MetaGet("schema_version"); err != nil {
+		t.Fatalf("MetaGet(schema_version): %v", err)
+	} else if got != want {
 		t.Fatalf("对齐失败：%q ≠ %q", got, want)
 	}
 }

@@ -124,7 +124,9 @@ func assertUpgradeOK(t *testing.T, dbPath string) {
 	if v != SchemaVersion {
 		t.Fatalf("升级后 user_version = %d，期望 %d", v, SchemaVersion)
 	}
-	if got, _ := db.MetaGet("schema_version"); got != fmt.Sprint(SchemaVersion) {
+	if got, err := db.MetaGet("schema_version"); err != nil {
+		t.Fatalf("MetaGet(schema_version): %v", err)
+	} else if got != fmt.Sprint(SchemaVersion) {
 		t.Fatalf("meta.schema_version = %q，期望 %d", got, SchemaVersion)
 	}
 

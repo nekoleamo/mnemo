@@ -108,7 +108,9 @@ func TestIndexExcludesAndDryRun(t *testing.T) {
 	if res.Added != 1 {
 		t.Fatalf("node_modules 应被排除，只剩 1 个：%+v", res)
 	}
-	if s, _ := db.DocStats(); s.Docs != 0 {
+	if s, err := db.DocStats(); err != nil {
+		t.Fatalf("DocStats: %v", err)
+	} else if s.Docs != 0 {
 		t.Fatalf("dry-run 不该写库：%+v", s)
 	}
 }
@@ -235,7 +237,9 @@ func TestChineseBigramHits(t *testing.T) {
 	if _, _, err := db.DeleteDocRoot(dir); err != nil {
 		t.Fatal(err)
 	}
-	if s, _ := db.DocStats(); s.Docs != 0 || s.Chunks != 0 {
+	if s, err := db.DocStats(); err != nil {
+		t.Fatalf("DocStats: %v", err)
+	} else if s.Docs != 0 || s.Chunks != 0 {
 		t.Fatalf("摘树后应清干净：%+v", s)
 	}
 }
