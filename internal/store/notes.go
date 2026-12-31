@@ -130,12 +130,31 @@ func (d *DB) AddNote(n Note) (int64, error) {
 		}
 	}
 	now := NowMS()
-	res, err := d.w.Exec(`INSERT INTO notes(project, scope, kind, state, text, text_bigram, tags_json,
+	tx, err := d.w.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`INSERT INTO notes(project, scope, kind, state, text, text_bigram, tags_json,
 		pinned, source_session, quote, verified_at, source_foreign, created_at, updated_at)
 		VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7,''), ?8, NULLIF(?9,''), ?10, ?11, ?12, ?13, ?13)`,
 		n.Project, n.Scope, n.Kind, n.State, text, NoteBigram(text), n.Tags, boolInt(n.Pinned), n.SourceSession,
 		QuoteTrim(n.Quote), n.VerifiedAt, boolInt(n.SourceForeign), now)
 	if err != nil {
+		return 0, err
+	}
+	// 墓碑作废：人又在本地把同一条结论写回来了。导入侧的「不复活」判断在 AddNote 之前
+	// （先查墓碑再决定要不要调 AddNote），所以这里只清本地墓碑——
+	// 不让「活笔记 + 同认领键墓碑」这个矛盾态留在库里（下一次 export 会把两者一起发出去）。
+	if ok, herr := hasSyncTombstones(tx); herr != nil {
+		return 0, herr
+	} else if ok {
+		if _, err := tx.Exec(`DELETE FROM sync_tombstones WHERE project = ?1 AND kind = ?2 AND text_hash = ?3`,
+			n.Project, n.Kind, TombstoneTextHash(text)); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
@@ -311,11 +330,33 @@ func (d *DB) ListNotes(project, kind, state string, limit int) ([]Note, error) {
 }
 
 // DeleteNote 硬删一条笔记，返回是否存在。笔记是人工资产，删了就是删了（不写墓碑）。
+//
+// P5①（2026-12-31）：但「删了就是删了」跨机同步做不到 —— sync 只增不删，A 删掉的结论
+// 下一次从 C 导回来就复活了。所以硬删的同时往 `sync_tombstones` 写一行（认领键
+// project/kind/正文 hash + 删除时间）：export 带出去，对端 import 见到它就删本地同条、
+// 后续同认领键的笔记也不再新增（不复活、不新增）。
 func (d *DB) DeleteNote(id int64) (bool, error) {
 	if d.w == nil {
 		return false, ErrReadOnly
 	}
-	res, err := d.w.Exec(`DELETE FROM notes WHERE id = ?1`, id)
+	// 认领键要在删之前读出来（删完就查不到了）。
+	var project, kind, text string
+	err := d.w.QueryRow(`SELECT project, kind, text FROM notes WHERE id = ?1`, id).Scan(&project, &kind, &text)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := d.ensureSyncTombstones(); err != nil {
+		return false, err
+	}
+	tx, err := d.w.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM notes WHERE id = ?1`, id)
 	if err != nil {
 		return false, err
 	}
@@ -323,10 +364,22 @@ func (d *DB) DeleteNote(id int64) (bool, error) {
 	if err != nil || n == 0 {
 		return n > 0, err
 	}
+	// 墓碑行：删除时间只进不退（旧墓碑不把新的推回去；同认领键重删就刷新成最新）。
+	if _, err := tx.Exec(`INSERT INTO sync_tombstones(project, kind, text, text_hash, deleted_at)
+		VALUES (?1, ?2, ?3, ?4, ?5)
+		ON CONFLICT(project, kind, text_hash) DO UPDATE SET
+			text = excluded.text,
+			deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at)`,
+		project, kind, text, TombstoneTextHash(text), NowMS()); err != nil {
+		return false, err
+	}
 	// 硬删留不下 superded_by 这种“作废痕迹”，但声明边要留住（关系本身是历史）。
 	// 标 stale 而不是删：悬空边保留审计，召回侧靠 stale 过滤。
-	if _, err := d.w.Exec(`UPDATE note_links SET stale = 1 WHERE (src = ?1 OR dst = ?1) AND origin = 'declared'`, id); err != nil {
-		return true, err
+	if _, err := tx.Exec(`UPDATE note_links SET stale = 1 WHERE (src = ?1 OR dst = ?1) AND origin = 'declared'`, id); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
 	}
 	return true, nil
 }

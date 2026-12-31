@@ -24,14 +24,28 @@ import (
 
 // SyncItem 一条待同步的记录（NDJSON 一行）。
 type SyncItem struct {
-	Kind    string       `json:"kind"` // note | note_rel | fact | page | query
-	Note    *Note        `json:"note,omitempty"`
-	Fact    *Fact        `json:"fact,omitempty"`
-	Page    *Page        `json:"page,omitempty"`
-	Query   *SyncQuery   `json:"query,omitempty"`
-	Rel     *SyncNoteRel `json:"rel,omitempty"`
-	Origin  string       `json:"origin,omitempty"` // 导出方机器名
-	Version int          `json:"v,omitempty"`      // 导出格式版本（当前 1）
+	Kind      string         `json:"kind"` // note | note_rel | fact | page | query | tombstone
+	Note      *Note          `json:"note,omitempty"`
+	Fact      *Fact          `json:"fact,omitempty"`
+	Page      *Page          `json:"page,omitempty"`
+	Query     *SyncQuery     `json:"query,omitempty"`
+	Rel       *SyncNoteRel   `json:"rel,omitempty"`
+	Tombstone *SyncTombstone `json:"tombstone,omitempty"`
+	Origin    string         `json:"origin,omitempty"` // 导出方机器名
+	Version   int            `json:"v,omitempty"`      // 导出格式版本（当前 1）
+}
+
+// SyncTombstone 一条笔记删除墓碑（P5①）：认领键（project/kind/正文）+ 正文 hash + 删除时间。
+//
+// 导出（`kind:"tombstone"`）带出去；对端 import 见到它：
+//   - 本地还有同认领键的笔记 → 删掉（删除传播）；
+//   - 后续再有同认领键的 note 项进来 → 不新增/不复活（见 NoteTombstoned）。
+type SyncTombstone struct {
+	Project   string `json:"project"`
+	Kind      string `json:"kind"`
+	Text      string `json:"text"`
+	TextHash  string `json:"text_hash,omitempty"`
+	DeletedAt int64  `json:"deleted_at"`
 }
 
 // NodeRef/SyncNoteRel 声明边的跨机表示。
@@ -528,4 +542,148 @@ func (d *DB) ImportFact(f Fact) (ImportResult, error) {
 		return ImportFactDangling, nil
 	}
 	return ImportNew, nil
+}
+
+// ---- 墓碑（P5①，2027-01-01）：删除传播 ----
+//
+// 为什么需要：sync 的导入是「只增不删、复活一律不接」（见文件头），于是 A 上 `note rm`
+// 删掉的结论，下一次从 C 导回来就复活了。墓碑把「这条被删过」也变成一条可同步的记录：
+//
+//	A 删（DeleteNote 写墓碑）→ export 带上 kind=tombstone → C import（删本地同条 + 记墓碑）
+//	→ A 再 import（同认领键的 note 项被墓碑拦下，不复活、不新增）。
+
+// TombstoneTextHash 墓碑认领键的正文 hash（跨机同口径：双方都走 Normalize+Hash）。
+func TombstoneTextHash(text string) string { return Hash(Normalize(strings.TrimSpace(text))) }
+
+// queryRower 只需要 QueryRow 的连接（*sql.DB 与 *sql.Tx 都满足）。
+type queryRower interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+// hasSyncTombstones 库里有没有墓碑表（v26 及以前建的库没有；不是错误，是「还没有墓碑」）。
+func hasSyncTombstones(q queryRower) (bool, error) {
+	var n int
+	if err := q.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='sync_tombstones'`).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// ensureSyncTombstones 老库（v26 建的）还没有墓碑表时按 schema.sql 的差集补建一次。
+//
+// 为什么不直接改 ensureSchema：开启时只对 v < SchemaVersion 跑 repair（schema.go），
+// 而 SchemaVersion 26→27 的升号不在本轮 scope（已 leftover）；不补的话老库第一次
+// `note rm` 会报 no such table。唯一 schema 真相仍是 schema.sql，这里不重复 DDL。
+func (d *DB) ensureSyncTombstones() error {
+	ok, err := hasSyncTombstones(d.w)
+	if err != nil || ok {
+		return err
+	}
+	_, err = repairSchemaRaw(d.w)
+	return err
+}
+
+// TombstonesForSync 导出墓碑（since>0 时只导删除时间晚于它的）。
+func (d *DB) TombstonesForSync(since int64) ([]SyncTombstone, error) {
+	ok, err := hasSyncTombstones(d.R())
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil // 老库还没建表 = 还没有墓碑
+	}
+	q := `SELECT project, kind, text, text_hash, deleted_at FROM sync_tombstones`
+	var args []any
+	if since > 0 {
+		q += ` WHERE deleted_at > ?`
+		args = append(args, since)
+	}
+	q += ` ORDER BY deleted_at, project, kind, text_hash`
+	rows, err := d.R().Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SyncTombstone
+	for rows.Next() {
+		var t SyncTombstone
+		if err := rows.Scan(&t.Project, &t.Kind, &t.Text, &t.TextHash, &t.DeletedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// NoteTombstoned 这条笔记（认领键 project/kind/正文）是不是已被墓碑标记删除。
+// 导入侧见到 true 就**不新增、不复活**（只在 AddNote 之前调；AddNote 自己会清墓碑）。
+func (d *DB) NoteTombstoned(project, kind, text string) (bool, error) {
+	ok, err := hasSyncTombstones(d.R())
+	if err != nil || !ok {
+		return false, err
+	}
+	var one int
+	err = d.R().QueryRow(`SELECT 1 FROM sync_tombstones WHERE project = ?1 AND kind = ?2 AND text_hash = ?3 LIMIT 1`,
+		project, kind, TombstoneTextHash(text)).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil && one == 1, err
+}
+
+// ImportTombstone 导入一条墓碑（幂等）：记墓碑 + 删本地同认领键的笔记（删除传播）。
+//
+// 返回值：
+//   - ImportUpdated：本地有同认领键的笔记，已删（DeleteNote 顺手写/刷新了墓碑）；
+//   - ImportNew：新记了一条墓碑；
+//   - ImportDup：墓碑已存在（删除时间只前进，不被更旧的覆盖）。
+func (d *DB) ImportTombstone(t SyncTombstone) (ImportResult, error) {
+	if d.w == nil {
+		return ImportFailed, ErrReadOnly
+	}
+	text := strings.TrimSpace(t.Text)
+	kind := strings.TrimSpace(t.Kind)
+	if text == "" || kind == "" {
+		return ImportFailed, fmt.Errorf("墓碑缺 kind 或正文")
+	}
+	project := strings.TrimSpace(t.Project)
+	if project == "" {
+		project = "*"
+	}
+	// 删除传播：本地还有同认领键的笔记 → 删掉（DeleteNote 会写墓碑并刷声明边 stale）。
+	cur, err := d.NoteByTextKind(project, kind, text)
+	if err != nil {
+		return ImportFailed, err
+	}
+	if cur != nil {
+		if _, err := d.DeleteNote(cur.ID); err != nil {
+			return ImportFailed, err
+		}
+		return ImportUpdated, nil
+	}
+	if err := d.ensureSyncTombstones(); err != nil {
+		return ImportFailed, err
+	}
+	deletedAt := t.DeletedAt
+	if deletedAt <= 0 {
+		deletedAt = NowMS()
+	}
+	hash := TombstoneTextHash(text)
+	res, err := d.w.Exec(`INSERT INTO sync_tombstones(project, kind, text, text_hash, deleted_at)
+		VALUES (?1, ?2, ?3, ?4, ?5)
+		ON CONFLICT(project, kind, text_hash) DO NOTHING`,
+		project, kind, text, hash, deletedAt)
+	if err != nil {
+		return ImportFailed, err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return ImportNew, nil
+	}
+	// 已有墓碑：删除时间只前进（对端时钟漂移时不让更旧的墓碑把新的推回去）。
+	if _, err := d.w.Exec(`UPDATE sync_tombstones SET deleted_at = ?4
+		WHERE project = ?1 AND kind = ?2 AND text_hash = ?3 AND deleted_at < ?4`,
+		project, kind, hash, deletedAt); err != nil {
+		return ImportFailed, err
+	}
+	return ImportDup, nil
 }

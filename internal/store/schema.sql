@@ -204,6 +204,27 @@ CREATE TRIGGER notes_au AFTER UPDATE OF text, text_bigram ON notes BEGIN
   INSERT INTO notes_cjk(rowid, text_bigram) VALUES (new.id, new.text_bigram);
 END;
 
+-- ============ 同步墓碑（P5①：删除跨机传播） ============
+--
+-- 为什么要有（2026-12-31 规划 P5①）：sync 是「只增不删」的，A 上 `note rm` 删掉的结论
+-- 下一次从 C 导回来就复活了 —— 删除在跨机之间等于没发生。墓碑行记下**认领键**
+-- （project + kind + 正文 hash，与笔记导入认领同一个口径）+ 删除时间：`sync export` 把它
+-- 带出去，对端 import 见到它就删本地同条 / 后续同认领键的笔记不再新增（不复活、不新增）。
+--
+-- 为什么表名不带 `tombstones`：那个名字是 squash 前的历史死表名，还在
+-- `cmd/mnemo/db.go` 的 deadTables 与 `internal/store/migrate_test.go` 的死表断言里
+-- （`mnemo db compact` 会把它 DROP 掉、`TestSchemaFresh` 断言它不存在）——
+-- 沿用会让新表被当成遗留垃圾清掉，所以叫 `sync_tombstones`。
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+  project    TEXT NOT NULL,                 -- 认领键①：notes.project（AddNote 归一化后的值）
+  kind       TEXT NOT NULL,                 -- 认领键②：notes.kind
+  text       TEXT NOT NULL,                 -- 认领键③：正文（trim 后原文，导出/人查用）
+  text_hash  TEXT NOT NULL,                 -- Hash(Normalize(text))：跨机比对判据
+  deleted_at INTEGER NOT NULL,              -- 删除时刻（ms）；export --since 按它切
+  PRIMARY KEY (project, kind, text_hash)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_sync_tombstones_at ON sync_tombstones(deleted_at);
+
 -- ============ 观测：注入记账（反馈闭环的原料，见 internal/store/feedback.go） ============
 CREATE TABLE inject_log (
   id           INTEGER PRIMARY KEY,
