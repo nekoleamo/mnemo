@@ -1133,6 +1133,11 @@ func TestDocRootsAutoIndexedByMaintain(t *testing.T) {
 	if strings.Contains(out, "文档 +") {
 		t.Fatalf("第二次维护不该在 notes 里报文档增量：\n%s", out)
 	}
+	// 失败分支也必须断言：索引报错时既不落「文档 <root>：」行也不落 notes 增量行，
+	// 只有 DocStats 兜底太粗（重跑报错 + 库没变 就混过去了）。
+	if strings.Contains(out, "文档 "+dir+" 索引失败") {
+		t.Fatalf("第二次维护的文档增量索引不该报错：\n%s", out)
+	}
 	after, err := db.DocStats()
 	if err != nil {
 		t.Fatalf("读 DocStats 失败（不能吞 err）：%v", err)
