@@ -7,7 +7,11 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
-## 未发布（待发版）· 2026-12-28
+## v0.5.18 · 2026-12-31
+
+发布说明：`docs/releases/v0.5.18.md`。**schema 从 v24 升到 v25**（`bench_results.embed_model` 归位正式迁移，打开库时自动补列）——
+这一版补上失效结论归档（`mnemo archive`）、把会话向量压到 int8、修掉向量载入的静默截断与换模型不报警，
+并收紧一批 CLI 参数/输出口径。
 
 - **`mnemo archive`（失效结论归档）**：把久未动的失效结论从主表挪进归档文件（默认 updated_at 早于 180 天、
   主表留最近 50 条，可用 `--days`/`--keep` 或 `MNEMO_ARCHIVE_DAYS`/`MNEMO_ARCHIVE_KEEP` 调）；
@@ -71,37 +75,6 @@
   发版后已用发布产物重钉（2026-12-19 17:38，`v0.5.16 / 5ae9558`，快照 `bench-auto-20261219-172331-81739.db`，
   9 套 × 2 档 52 行），与 v0.5.15 表的 ±1 差异见 `docs/实测与基线.md`。
 
-## v0.5.15 · 2026-12-17
-
-发布说明：`docs/releases/v0.5.15.md`。**schema 从 v23 升到 v24**（`query_log.skip_reason`，打开库时自动迁移）——
-这一版把「per_turn 注入零命中 84%」这个被机器输入污染的读数治干净：加预过滤、补齐未索引样本的判定口径、
-量化自动化会话的库增长贡献。命中判据 / 预算 / 渲染没改，九套八档基线不受影响（同日已在 v24 快照上重钉）。
-
-- **探针输入预过滤（schema v24）**：harness 钩子（`--hook per_turn/session_start`）递进来的
-  没有自然语言特征的输入 —— 纯括号行 `}`、`git diff <sha> -- <文件>`、子代理模板头 `Task: 审查范围是…`、
-  `cmd/x.go: sym:123,` 这种路径引用、JSON/标签载荷、``` 围栏粘贴 —— **不再发召回查询**，只在
-  `query_log` 留一行 `mode='inject_skip'` + `skip_reason`（不建 `inject_log` 行、不计入注入次数与零命中率）。
-  被拦下时 `--json` 与正常路径**同一套 schema**（`empty/bytes/kept/latency_ms` 都在，多一个 `skipped` 原因码），
-  探针侧 `jq .kept` 拿到 0 而不是 null。
-  实测近 14 天零命中注入样本 332 条里 51.5% 是这类噪声，而它们把"per_turn 零命中 84%"这个数污染成
-  不可用。关掉：`--no-probe-filter` 或 `MNEMO_INJECT_FILTER=0`；回放对账：`mnemo inject --filter-file <导出样本>`。
-  命中判据/预算/渲染一行没动（bench 走另一条路，八套基线不受影响）。
-- **`mnemo feedback adopt --reindex`**：先对已登记的采集源跑一次增量采集再重判，专治采纳漏斗第三级的
-  「未索引」那一档（默认不开 = 纯统计零写）。本轮真库实测：未索引 61 → 61（**救回 0**）—— 那些 transcript
-  已不在盘上，真因是采集时机而不是缺一个按钮（见 `docs/命令参考.md`）。
-- **`mnemo feedback` 多一行预过滤账**：`探针预过滤 N 条（未发查询，不计入注入次数）：punct_only=… command_line=…`，
-  配合 `query_log.skip_reason` 可逐条回放。
-
-- **refs 镜像按剥到提交比 tag**：远端 tag 与本地 tag 可能是同一提交、不同形态（annotated tag
-  对象 vs Gitee 自建轻量 tag，v0.5.13 实发就是），直接比对象 sha 会误报不一致，进删除分支
-  后被「有 Release 拒删」拦下，整条镜像链停在 refs。现在两边都剥到提交比，提交一致的 tag
-  不删也不重推（Gitee 不接受覆盖已存在 tag）。
-- **refs 镜像 fetch 加 `--update-head-ok`**：`workflow_dispatch` 手工重跑时 checkout 的是 main
-  而不是 detached HEAD，不带它 `git fetch` 会拒绝 `fetch into checked out branch`（exit 128）。
-
-**地板**：发版后已用发布产物重钉（2026-12-17 20:52，`mnemo v0.5.15 / 95f3d00`，快照 `bench-auto-20261217-203757-27061.db`，
-9 套 × 2 档 52 行）——与 12-17 02:33 那份（dirty 构建）逐格相同，详见 `docs/实测与基线.md`。
-
 ## 差账：别拿错数当基线
 
 - **LoCoMo `@1 323→482` 是假的**。v0.4.4 记的那笔外部集收益来自**覆盖率跨查询串味 bug**
@@ -110,10 +83,11 @@
 - 同一批里 LME raw `27→30` 同样被证伪（v0.5.0 已就地标注）。两笔都在 v0.5.0 的「把 v0.4.4 的
   两笔外部集收益证伪并写回去」里结清。
 
-## 历史版本一览（v0.5.14 及更早）
+## 历史版本一览（v0.5.15 及更早）
 
 | 版本 | 日期 | 一句话 |
 |---|---|---|
+| v0.5.15 | 2026-12-17 | 探针输入预过滤（schema v24，机器输入不再发召回查询）+ `feedback adopt --reindex` + 预过滤账行 + refs 镜像按剥到提交比 tag；详见 `docs/releases/v0.5.15.md` |
 | v0.5.14 | 2026-12-16 | 发布链修复（无 Go 代码改动）：CI 两个镜像 job 串行、`$name` 全角标点下 `set -u` 崩、`mirror-manifests.sh` 剥 `.git` 后缀、refs 镜像不再剪远端独有 tag；详见 `docs/releases/v0.5.14.md` |
 | v0.5.13 | 2026-12-15 | 文档修正与发布链安全修复：README/英文页 MCP 绝对路径示例、`mirror-manifests.sh` 六处修（Gitee 令牌不串仓、镜像基址分离、authority 精确判据、去凭据 URL、临时仓清理、空仓库预检）、GitHub tap/bucket 补跑入口与四渠道矩阵；详见 `docs/releases/v0.5.13.md` |
 | v0.5.12 | 2026-12-13 | 评测口径与排除表的安全护栏：`--exclude-since` 配 `--mode` 必须 `since-` 开头（破坏性）、体检/趋势/文档表只认默认 mode、`bench verify --append-excludes` 与 `--archive-excludes`、`SlimIndex()` 触发器自修；详见 `docs/releases/v0.5.12.md` |
