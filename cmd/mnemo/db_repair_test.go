@@ -27,10 +27,15 @@ func TestDBRepairAndDoctorDrift(t *testing.T) {
 	db.Close()
 
 	// ① doctor 必须报出来（且要指明命令）
-	// doctor 有问题时退出码非 0，这是预期行为（有漂移=有问题），只看输出
-	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	// doctor 有问题时退出码非 0，这是预期行为（有漂移=有问题）：err 必须非 nil，
+	// 否则「doctor 崩了但输出为空」也会让下面的反向文案断言假通过
+	// （2026-12-31 审查 · class=test-assertion-weak）。
+	out, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("有 schema 漂移时 doctor 应非零退出（err=nil）：\n%s", out)
+	}
 	if !strings.Contains(out, "session_vectors") || !strings.Contains(out, "mnemo db repair") {
-		t.Fatalf("doctor 应报缺对象并给出修复命令：\n%s", out)
+		t.Fatalf("doctor 应报缺对象并给出修复命令（err=%v）：\n%s", derr, out)
 	}
 
 	// ② --dry 只看不改
@@ -55,10 +60,21 @@ func TestDBRepairAndDoctorDrift(t *testing.T) {
 	if !strings.Contains(out, "已补建") {
 		t.Fatalf("应报告补建结果：\n%s", out)
 	}
-	out, _ = runCLI(t, "doctor", "--db", dbPath)
-	if strings.Contains(out, "库缺 schema.sql 声明") {
-		t.Fatalf("补完不该再报漂移：\n%s", out)
+	// 正面断言 exit 0：只做反向文案检查的话，doctor 崩掉/输出为空也照样通过。
+	out, derr = runCLI(t, "doctor", "--db", dbPath)
+	if derr != nil {
+		t.Fatalf("补完后 doctor 应 exit 0（err=%v）：\n%s", derr, out)
 	}
+	if strings.Contains(out, "库缺 schema.sql 声明") {
+		t.Fatalf("补完不该再报漂移（err=%v）：\n%s", derr, out)
+	}
+	// 表真回来了才算补上（不能只看文案）。
+	db3 := openTestDB(t, dbPath)
+	if n := queryInt(t, db3, `SELECT COUNT(*) FROM sqlite_master WHERE name='session_vectors'`); n != 1 {
+		db3.Close()
+		t.Fatal("repair 后 session_vectors 应存在")
+	}
+	db3.Close()
 }
 
 // TestDBBackupConsistentAndPrunes 备份必须是**一致快照**且按保留数清理自己的旧文件。
