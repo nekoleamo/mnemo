@@ -10,16 +10,20 @@ package sources
 
 import (
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/nekoleamo/mnemo/internal/store"
 )
 
 //go:embed pi.yaml
@@ -30,6 +34,9 @@ var claudeYAML string
 
 //go:embed codex.yaml
 var codexYAML string
+
+//go:embed dsh.yaml
+var dshYAML string
 
 // Spec 一个采集源的声明。
 type Spec struct {
@@ -46,13 +53,21 @@ type Spec struct {
 	// 它们没有 cwd、project 会落成 "subagent-artifacts"，还会稀释覆盖率。
 	Exclude []string `yaml:"exclude"`
 
+	// Compression 文件压缩方式（目前只支持 "" 与 "zstd"；zstd 在 adapter.go 里流式解压，
+	// 整文件读：压缩流不能按字节偏移续读，游标记成已验证到文件尾，文件变了整份重读（hash 去重兑底））。
+	Compression string `yaml:"compression"`
+
 	Session   Session          `yaml:"session"`
 	TS        []string         `yaml:"ts"`         // 行时间候选路径（ended_at 用）
 	EndedAt   string           `yaml:"ended_at"`   // tail8（pi 的口径）| max（默认）
 	OnlyTypes []string         `yaml:"only_types"` // 只处理外层 type 属于这些值的行（空 = 全部）
 	Key       []string         `yaml:"key"`        // 分派键候选路径（取第一个非空串）
 	Cases     map[string]*Case `yaml:"cases"`      // 分派键取值 → 规则
-	PathKeys  []string         `yaml:"path_keys"`  // 从工具入参里抽文件路径的键顺序
+	// RequireCases case 级 require 子分派：先于 Cases 按声明顺序求值，命中即产出、不再走 key 分派。
+	// 同一个分派键要再按布尔/枚举字段分流时只能靠它（claude 的 isCompactSummary 用户行与普通
+	// user 行同 key；dsh 的 runtime-context 快照要与真人 user 行分流）。
+	RequireCases []RequireCase `yaml:"require_cases"`
+	PathKeys     []string      `yaml:"path_keys"` // 从工具入参里抽文件路径的键顺序
 
 	re *regexp.Regexp // filename_id 编译结果
 }
@@ -70,6 +85,15 @@ type Session struct {
 	// 为什么要有它（2026-12-06）：wf 的子会话全挂在父会话下面，不建这条边，
 	// "上一轮规划阶段定了什么"这类跨会话问题永远只能靠时间邻近猜。
 	Parent []string `yaml:"parent"`
+}
+
+// RequireCase 带条件的整行规则（case 级 require 子分派）。
+//
+// Require 的比较与 session.require 同一套（见 requireMatch）：布尔归一化，JSON true 等价于
+// 字符串 "true"。Require 为空 = 无条件命中（别写这种，用 Cases 即可）。
+type RequireCase struct {
+	Require map[string]string `yaml:"require"`
+	Case    `yaml:",inline"`
 }
 
 // Case 一类记录的映射规则（两种模式二选一）：
@@ -135,6 +159,8 @@ func BuiltinYAML(id string) (string, bool) {
 		return claudeYAML, true
 	case "codex":
 		return codexYAML, true
+	case "dsh":
+		return dshYAML, true
 	}
 	return "", false
 }
@@ -237,7 +263,7 @@ func load() ([]Spec, []error) {
 			out = append(out, s)
 		}
 	}
-	for name, y := range map[string]string{"pi.yaml": piYAML, "claude.yaml": claudeYAML, "codex.yaml": codexYAML} {
+	for name, y := range map[string]string{"pi.yaml": piYAML, "claude.yaml": claudeYAML, "codex.yaml": codexYAML, "dsh.yaml": dshYAML} {
 		add(parse([]byte(y), name))
 	}
 	entries, err := os.ReadDir(Dir())
@@ -297,6 +323,9 @@ func (s *Spec) validate() error {
 	if s.EndedAt != "max" && s.EndedAt != "tail8" {
 		return fmt.Errorf("ended_at 只能是 max 或 tail8（拿到 %q）", s.EndedAt)
 	}
+	if s.Compression != "" && s.Compression != "zstd" {
+		return fmt.Errorf("compression 只能是 zstd（拿到 %q）", s.Compression)
+	}
 	if len(s.Key) == 0 || len(s.Cases) == 0 {
 		return errors.New("缺 key 或 cases")
 	}
@@ -325,6 +354,15 @@ func (s *Spec) validate() error {
 	}
 	for k, c := range s.Cases {
 		if err := c.validate(k); err != nil {
+			return err
+		}
+	}
+	for i := range s.RequireCases {
+		rc := &s.RequireCases[i]
+		if len(rc.Require) == 0 {
+			return fmt.Errorf("require_cases[%d] 没有 require（无条件规则请写进 cases）", i)
+		}
+		if err := rc.Case.validate(fmt.Sprintf("require_cases[%d]", i)); err != nil {
 			return err
 		}
 	}
@@ -390,6 +428,74 @@ func (s Spec) filenameRe() *regexp.Regexp {
 		return neverRe
 	}
 	return s.re
+}
+
+// requireMatch 判断作用域是否满足一组字段条件（布尔归一化：JSON true 等价于字符串 "true"）。
+//
+// 为什么不能拿 firstStr 比：session.require 与 case 级 require 都可能落在布尔字段上
+// （claude 的 isCompactSummary、dsh 的 source.kind 旁的同级布尔位），而 firstStr 只认字符串，
+// 布尔永远比不中 —— 于是"true 才算"的条件会把该收的行全丢掉且不报错。
+func requireMatch(scope any, req map[string]string) bool {
+	for k, want := range req {
+		v, ok := valueOf(scope, k)
+		if !ok || scalarStr(v) != want {
+			return false
+		}
+	}
+	return true
+}
+
+// scalarStr 字段值的可比较文本：bool → "true"/"false"，数字 → 十进制，字符串原样。
+func scalarStr(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	}
+	return ""
+}
+
+// decodeLineRule 一行解码（adapter.go 走这条）：先按 require_cases 的 case 级条件分派，
+// 命中即整行走该规则（同一行不再落回 key 分派）；都不命中才走既有的 key→cases。
+//
+// 与 decode.go 的 decodeLine 返回口径一致（没有 require_cases 时直接复用 decodeLine）。
+func (s Spec) decodeLineRule(line []byte, sessionID string, turn *int) (rows []store.EventRow, ts int64, eligible, bad bool) {
+	if len(s.RequireCases) == 0 {
+		return s.decodeLine(line, sessionID, turn)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(line, &root); err != nil {
+		return nil, 0, false, true
+	}
+	ts = firstTS(root, s.TS)
+	if !s.lineEligible(root) {
+		return nil, ts, false, false
+	}
+	raw := json.RawMessage(line)
+	for i := range s.RequireCases {
+		if requireMatch(root, s.RequireCases[i].Require) {
+			return s.decodeCase(root, raw, &s.RequireCases[i].Case, sessionID, turn, ts), ts, true, false
+		}
+	}
+	key := firstStr(root, s.Key)
+	if key == "" {
+		return nil, ts, true, false
+	}
+	c := s.Cases[key]
+	if c == nil {
+		return nil, ts, true, false
+	}
+	return s.decodeCase(root, raw, c, sessionID, turn, ts), ts, true, false
 }
 
 var neverRe = regexp.MustCompile(`\b\B`)

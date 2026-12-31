@@ -21,6 +21,13 @@ ended_at: max
 key: [type]
 path_keys: [file_path, path, filePath, notebook_path]
 
+# case 级 require 子分派（先于 cases）：/compact 后 Claude Code 把摘要写成一条 **type 仍是 user**
+# 的记录行，靠 isCompactSummary: true 认。只认这一种 —— type:summary 行是 /resume 的标题摘要
+# （低价值噪声，刻意不给 case，零入库）；摘要不 ++turn。
+require_cases:
+  - require: {isCompactSummary: "true"}
+    emit: {role: system, kind: summary, text: [message.content]}
+
 cases:
   user:
     from: message.content

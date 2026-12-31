@@ -57,7 +57,19 @@ import (
 // v25（2026-12-29）：bench_results 加 embed_model —— 成绩的代次键（db_snapshot + embed_model）
 // 以前只有 db_snapshot 一半；这一列当时是在写路径临时补的（ensureBenchEmbedModelColumn），
 // 不合 schema.go 顶部那条约定，现归位到 schema.sql + ensureColumns。
-const SchemaVersion = 25
+//
+// v26（2026-12-31）：events_trgm 覆盖谓词扩为「≤500 字符 ∪ kind IN ('tool_result','summary')」——
+// 否则超 500 字的压缩摘要永远不进子串路（静默不可召回）。旧库的触发器定义不会自己变
+// （repairSchemaRaw 只补缺），所以带一个一次性步骤 rebuildTrgmV26 重灌。
+const SchemaVersion = 26
+
+// trgmWhere events_trgm 的覆盖谓词（唯一口径，v26）。
+//
+// 用两列名字拼：触发器里是 new.text_norm/new.kind（or old.…），回填/重灌是裸列名。
+// schema.sql 三条触发器里的文本必须与它逐字一致 —— trgm_filter_test 的 TestTrgmPredicateSingleSource 钉住。
+func trgmWhere(textNormCol, kindCol string) string {
+	return fmt.Sprintf("length(%s) <= 500 OR %s IN ('tool_result','summary')", textNormCol, kindCol)
+}
 
 // schemaSQL 建库脚本（唯一完整基线；空库直接应用它，存量库靠 ensureColumns 对齐）。
 //
@@ -114,6 +126,10 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 		if _, err := repairSchemaRaw(db); err != nil {
 			return fmt.Errorf("补建 schema.sql 里缺的对象: %w", err)
 		}
+		// v26 的数据步骤：改的是**已存在触发器**的定义（repair 只补缺不改形状），所以要自己跑。
+		if err := rebuildTrgmV26(db); err != nil {
+			return fmt.Errorf("v26 重建 events_trgm 谓词: %w", err)
+		}
 		if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion)); err != nil {
 			return fmt.Errorf("写 user_version: %w", err)
 		}
@@ -137,6 +153,40 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 		return fmt.Errorf("v16 收拢 bench_results.set_path: %w", err)
 	}
 	return nil
+}
+
+// rebuildTrgmV26 v26 的一次性数据步骤：events_trgm 谓词扩成「≤500 ∪ tool_result ∪ summary」。
+//
+// 为什么不能用 repairSchemaRaw 做完：它只补**缺失**对象，触发器名字没变就不动 —— 旧库会永远
+// 停在「≤500 ∪ tool_result」，而新入库的压缩摘要（常常 >500 字）静默不进子串路。
+// 做法：删掉三条触发器 → repairSchemaRaw 按 schema.sql（瘦身库按瘦身版）重建 → 重灌 trgm。
+// 幂等：跑完写 meta.trgm_summary_v26=1。瘦身库没有 events_trgm，只需要重建瘦身触发器。
+func rebuildTrgmV26(db *sql.DB) error {
+	if hasMetaRaw(db, "trgm_summary_v26") {
+		return nil
+	}
+	if _, err := db.Exec(`DROP TRIGGER IF EXISTS events_ai;
+		DROP TRIGGER IF EXISTS events_ad;
+		DROP TRIGGER IF EXISTS events_au;`); err != nil {
+		return err
+	}
+	if _, err := repairSchemaRaw(db); err != nil {
+		return err
+	}
+	trgmOK, err := hasTrgmTable(db)
+	if err != nil {
+		return err
+	}
+	if trgmOK {
+		if _, err := db.Exec(`INSERT INTO events_trgm(events_trgm) VALUES('delete-all')`); err != nil {
+			return err
+		}
+		if _, err := db.Exec(`INSERT INTO events_trgm(rowid, text_norm)
+			SELECT id, text_norm FROM events WHERE ` + trgmWhere("text_norm", "kind")); err != nil {
+			return err
+		}
+	}
+	return setMetaRaw(db, "trgm_summary_v26", "1")
 }
 
 // dedupeBenchSetPaths v16 的数据修复：同一个评测集只留一套行。

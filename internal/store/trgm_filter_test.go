@@ -175,3 +175,41 @@ func TestSyncMetaVersionContract(t *testing.T) {
 		t.Fatalf("对齐失败：%q ≠ %q", got, want)
 	}
 }
+
+// TestTrgmPredicateSingleSource 谓词只有一份口径：schema.sql 三条触发器里的文本
+// 必须与 trgmWhere() 逐字一致（改 Go 忘记改 SQL，或反之，这里会红）。
+func TestTrgmPredicateSingleSource(t *testing.T) {
+	for _, want := range []string{
+		trgmWhere("new.text_norm", "new.kind"),
+		trgmWhere("old.text_norm", "old.kind"),
+	} {
+		if n := strings.Count(schemaSQL, want); n == 0 {
+			t.Fatalf("schema.sql 的触发器里找不到谓词 %q（Go 侧 trgmWhere 改了，DDL 没跟上？）", want)
+		}
+	}
+	// new 出现两次（events_ai + events_au），old 两次（events_ad + events_au）
+	if n := strings.Count(schemaSQL, trgmWhere("new.text_norm", "new.kind")); n != 2 {
+		t.Fatalf("new 谓词应出现 2 次（ai/au），实际 %d", n)
+	}
+	if n := strings.Count(schemaSQL, trgmWhere("old.text_norm", "old.kind")); n != 2 {
+		t.Fatalf("old 谓词应出现 2 次（ad/au），实际 %d", n)
+	}
+}
+
+// TestTrigramIndexCoversSummary v26：超 500 字的 summary 事件必须进子串索引（否则摘要静默不可召回），
+// 同时普通长 turn 仍不进（体积承诺不变）。
+func TestTrigramIndexCoversSummary(t *testing.T) {
+	db := newEventTestDB(t)
+	longSummary := insertEvent(t, db, "s1", "summary", strings.Repeat("摘", 600))
+	longTurn := insertEvent(t, db, "s1", "turn", strings.Repeat("长", 600))
+	if !trgmHas(t, db, longSummary) {
+		t.Fatal("长 summary 必须进子串索引（v26 谓词扩了 kind IN ('tool_result','summary')）")
+	}
+	if trgmHas(t, db, longTurn) {
+		t.Fatal("长 turn 仍不该进子串索引")
+	}
+	if n := trgmContains(t, db, strings.Repeat("摘", 600)); n == 0 {
+		t.Fatal("子串查询应命中长 summary")
+	}
+	trgmIntegrityOk(t, db)
+}

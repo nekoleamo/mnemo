@@ -1,6 +1,7 @@
 package sources
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/nekoleamo/mnemo/internal/store"
 )
@@ -534,5 +537,287 @@ func TestCursorPruneStaleFiles(t *testing.T) {
 	}
 	if evs == 0 {
 		t.Fatal("文件消失不该删掉库里已索引的事件")
+	}
+}
+
+// ---- 压缩摘要（v26）：pi compaction / claude isCompactSummary / codex compacted 同一 kind:summary ----
+//
+// 夹具取本机真实形状：
+//   - pi：{"type":"compaction", "id","parentId","timestamp","summary"}（无 message.role）；
+//   - claude：/compact 后的 user 行带 isCompactSummary:true（type 仍是 user）；
+//     type:summary 行是 /resume 标题摘要，**必须零入库**（防标题噪声）；
+//   - codex：CompactedItemWire → {"type":"compacted","payload":{"message":…}}（replacement_history 不采）。
+const piCompactionFixture = `{"type":"session","version":"3","id":"01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","timestamp":1789000000000,"cwd":"/tmp/proj"}
+{"type":"message","timestamp":1789000001000,"message":{"role":"user","content":[{"type":"text","text":"第一轮提问"}]}}
+{"type":"compaction","id":"80e68496","parentId":"9573c6c0","timestamp":"2026-12-13T08:13:53.271Z","summary":"## Goal\n继续开发 mnemo 的摘要入库（kind:summary）"}
+{"type":"compaction","id":"c989345a","parentId":"1bdd2323","timestamp":"2026-12-14T08:13:53.271Z","summary":"## Goal\n第二份压缩摘要"}
+`
+
+const claudeSummaryFixture = `{"parentUuid":null,"cwd":"/Users/x/proj","sessionId":"11112222-3333-4444-5555-666677778888","version":"2.1.1","type":"user","message":{"role":"user","content":"第一轮提问"},"uuid":"u1","timestamp":"2026-01-08T07:18:02.948Z"}
+{"cwd":"/Users/x/proj","sessionId":"11112222-3333-4444-5555-666677778888","type":"summary","summary":"会话标题摘要（/resume 用，不入库）","timestamp":"2026-01-08T07:18:10.000Z"}
+{"parentUuid":"u1","isCompactSummary":true,"cwd":"/Users/x/proj","sessionId":"11112222-3333-4444-5555-666677778888","type":"user","message":{"role":"user","content":"This session is being continued from a previous conversation. 压缩摘要正文"},"uuid":"u9","timestamp":"2026-01-08T07:18:20.000Z"}
+{"parentUuid":"u9","cwd":"/Users/x/proj","sessionId":"11112222-3333-4444-5555-666677778888","type":"user","message":{"role":"user","content":"压缩后的下一轮提问"},"uuid":"u10","timestamp":"2026-01-08T07:18:30.000Z"}
+`
+
+const codexCompactedFixture = `{"timestamp":"2026-10-15T11:41:45.000Z","type":"session_meta","payload":{"session_id":"22223333-4444-5555-6666-777788889999","id":"22223333-4444-5555-6666-777788889999","timestamp":"2026-10-15T11:41:45.000Z","cwd":"/work/api","originator":"codex_cli_rs"}}
+{"timestamp":"2026-10-15T11:41:47.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"把迁移脚本改成幂等"}]}}
+{"timestamp":"2026-10-15T11:41:55.000Z","type":"compacted","payload":{"message":"压缩摘要：迁移脚本已改完，剩余收尾项两项","replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"更大的历史正文，不采"}]}]}}
+{"timestamp":"2026-10-15T11:41:56.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"压缩后继续"}]}}
+`
+
+// TestSummaryEvents 三套夹具各断言 ≥1 条 kind:summary，且摘要不 ++turn、claude type:summary 零入库。
+func TestSummaryEvents(t *testing.T) {
+	cases := []struct {
+		id        string
+		file      string
+		fixture   string
+		wantText  string // 必须命中的摘要正文前缀
+		wantN     int    // kind=summary 事件条数
+		wantTurns int    // 会话 turns（摘要不 ++turn）
+	}{
+		{"pi", "2026-12-13T08-13-53-271Z_01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl", piCompactionFixture, "## Goal\n继续开发 mnemo 的摘要入库（kind:summary）", 2, 1},
+		{"claude", "11112222-3333-4444-5555-666677778888.jsonl", claudeSummaryFixture, "This session is being continued", 1, 2},
+		{"codex", "2026/10/15/rollout-2026-10-15T11-41-45-22223333-4444-5555-6666-777788889999.jsonl", codexCompactedFixture, "压缩摘要：迁移脚本已改完", 1, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			db, st := indexSpec(t, tc.id, writeFixture(t, t.TempDir(), tc.file, tc.fixture))
+			if st.BadLines != 0 {
+				t.Fatalf("合法样本不该有坏行，实际 %d", st.BadLines)
+			}
+			rows, err := db.R().Query(`SELECT text, role, kind FROM events WHERE kind='summary' ORDER BY id`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var n int
+			var joined string
+			for rows.Next() {
+				var text, role, kind string
+				if err := rows.Scan(&text, &role, &kind); err != nil {
+					t.Fatal(err)
+				}
+				n++
+				joined += text + "\n"
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if n != tc.wantN {
+				t.Fatalf("kind=summary 事件数 = %d，期望 %d", n, tc.wantN)
+			}
+			if !strings.Contains(joined, tc.wantText) {
+				t.Fatalf("摘要正文里找不到 %q：%q", tc.wantText, joined)
+			}
+			// 摘要不能 --turn（turn 数只数真人/正文轮次）
+			var turns int
+			if err := db.R().QueryRow(`SELECT MAX(turn_count) FROM sessions`).Scan(&turns); err != nil {
+				t.Fatal(err)
+			}
+			if turns != tc.wantTurns {
+				t.Fatalf("turn_count = %d，期望 %d（摘要不 ++turn）", turns, tc.wantTurns)
+			}
+		})
+	}
+}
+
+// TestClaudeTitleSummaryDropped type:summary 行（/resume 标题摘要）必须零入库。
+func TestClaudeTitleSummaryDropped(t *testing.T) {
+	db, _ := indexSpec(t, "claude", writeFixture(t, t.TempDir(),
+		"11112222-3333-4444-5555-666677778888.jsonl", claudeSummaryFixture))
+	var n int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM events WHERE text LIKE '%会话标题摘要%'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("type:summary 标题摘要行被入库了 %d 条（应 0）", n)
+	}
+}
+
+// TestRequireBoolNormalized 布尔归一化：session.require 与 case 级 require 都要让 JSON true 对上 "true"。
+func TestRequireBoolNormalized(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("MNEMO_HOME", home)
+	t.Setenv("MNEMO_TEST_BOOL_ROOT", t.TempDir())
+	yaml := `id: boolreq
+label: 布尔 require
+kind: jsonl
+root: /nonexistent
+env: MNEMO_TEST_BOOL_ROOT
+suffix: .jsonl
+session:
+  require: {meta.ok: "true"}
+  id: [meta.chat_id]
+  cwd: [meta.workdir]
+ts: [at]
+key: [kind]
+require_cases:
+  - require: {flag: "true"}
+    emit: {role: system, kind: summary, text: [body]}
+cases:
+  say: {emit: {role: user, kind: turn, text: [body]}, turn: true}
+`
+	writeFixture(t, filepath.Join(home, "sources"), "boolreq.yaml", yaml)
+	resetCache()
+	defer resetCache()
+	if _, ok := Get("boolreq"); !ok {
+		t.Fatalf("yaml 未加载: %v", LoadErrors())
+	}
+	fixture := `{"kind":"header","meta":{"ok":true,"chat_id":"chat-bool","workdir":"/w"}}
+{"kind":"say","flag":true,"at":1789000001000,"body":"摘要正文"}
+{"kind":"say","at":1789000002000,"body":"普通提问"}
+`
+	db, _ := indexSpec(t, "boolreq", writeFixture(t, t.TempDir(), "chat-bool.jsonl", fixture))
+	var id, proj string
+	if err := db.R().QueryRow(`SELECT id, project FROM sessions`).Scan(&id, &proj); err != nil {
+		t.Fatal(err)
+	}
+	if id != "chat-bool" || proj != "w" {
+		t.Fatalf("session.require 布尔归一化失效：id=%q project=%q", id, proj)
+	}
+	var summaryN, turnN int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM events WHERE kind='summary'`).Scan(&summaryN); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM events WHERE kind='turn'`).Scan(&turnN); err != nil {
+		t.Fatal(err)
+	}
+	if summaryN != 1 || turnN != 1 {
+		t.Fatalf("case 级 require 布尔归一化失效：summary=%d turn=%d", summaryN, turnN)
+	}
+}
+
+// ---- dsh（DeepSeek Harness）：zstd 事件溯源 jsonl（P4 / v26）----
+//
+// 夹具 = 本机真实 session.v2.jsonl.zstd 截段（2026-12-31，session-a1e788ed…）：
+// 首行 session 头 + 真人 user/message（source.kind=user）+ runtime-context 快照
+// （source.kind=plugin，每轮一条，**必须零入库**）+ assistant/message。
+// compaction/summary 行按 dsh 核心内置压缩事件的形状构造（本机会话尚无压缩记录）：
+// {"type":"compaction/summary","seq":N,"time":<ms>,"data":{"summary":…,"shadowedSeqs":[…]}}。
+var dshFixtureReal = []string{
+	`{"type":"session","version":2,"id":"session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1","createdAt":1787785225944,"cwd":"/Users/nekoleamo/Downloads","isSeeded":false,"delegationDepth":0,"agentPreset":"standard"}`,
+	`{"type":"session/end-seed","seq":3,"time":1788027663992,"data":{}}`,
+	`{"type":"turn/start","seq":5,"time":1788662776647,"data":{"turn":1}}`,
+	`{"type":"user/message","seq":8,"time":1788662776670,"data":{"content":[{"type":"text","text":"你好"}],"source":{"kind":"user","rpcId":"0b260158-cd5c-4ff4-8e51-39879c4faa4d","clientTimeZone":"Asia/Shanghai"},"role":"user","id":"666e14d5-d0e8-44ab-83cc-cbeef1fb57df"},"surfaceOp":"append"}`,
+	`{"type":"user/message","seq":9,"time":1788662776672,"data":{"content":[{"type":"text","text":"Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\nCurrent DSH file policy: workspace-write."}],"source":{"kind":"plugin","plugin":"@deepseek-ai/dsh-system-prompt","form":"snapshot"},"role":"user","id":"aaaa1111-0000-0000-0000-000000000000"},"surfaceOp":"append"}`,
+	`{"type":"assistant/message","seq":15,"time":1788662777264,"data":{"turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"text","text":"你好！有什么我可以帮你的吗？"}],"source":{"kind":"model","provider":"deepseek-official","model":"deepseek-v4-flash"},"id":"34533559-139a-4edc-9b42-979e3e9c9a3a"},"usage":{"inputTokens":8074,"outputTokens":9,"totalTokens":8083}}}`,
+	// 构造行：核心内置压缩事件（summary + shadowedSeqs），形状按 compaction/summary 的持久化契约。
+	`{"type":"compaction/summary","seq":16,"time":1788662790000,"data":{"summary":"压缩摘要：本会话完成了构建脚本的增量索引改造。","shadowedSeqs":[8,9,15]}}`,
+}
+
+func writeZstdFixture(t *testing.T, dir, name string, lines []string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write([]byte(strings.Join(lines, "\n") + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestDshAdapter dsh：zstd 解压 → 三类事件；plugin 快照零入库；摘要 kind=summary 不 ++turn。
+func TestDshAdapter(t *testing.T) {
+	dir := t.TempDir()
+	writeZstdFixture(t, dir, "session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1/session.v2.jsonl.zstd", dshFixtureReal)
+	db, st := indexSpec(t, "dsh", dir)
+	if st.BadLines != 0 {
+		t.Fatalf("合法样本不该有坏行，实际 %d", st.BadLines)
+	}
+	if st.Events != 3 {
+		t.Fatalf("事件数 = %d，期望 3（user + assistant + summary；plugin 快照不落库）:\n%s",
+			st.Events, strings.Join(dump(t, db), "\n"))
+	}
+	var sid, harness, cwd string
+	var created int64
+	if err := db.R().QueryRow(`SELECT id, harness, COALESCE(cwd,''), started_at FROM sessions`).Scan(&sid, &harness, &cwd, &created); err != nil {
+		t.Fatal(err)
+	}
+	if sid != "session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1" || harness != "dsh" || cwd != "/Users/nekoleamo/Downloads" || created != 1787785225944 {
+		t.Fatalf("会话头解析不对: id=%q harness=%q cwd=%q started_at=%d", sid, harness, cwd, created)
+	}
+	var summaryN int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM events WHERE kind='summary' AND text LIKE '%压缩摘要%'`).Scan(&summaryN); err != nil {
+		t.Fatal(err)
+	}
+	if summaryN != 1 {
+		t.Fatalf("compaction/summary 应产出 1 条 kind=summary，实际 %d", summaryN)
+	}
+	var pluginN int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM events WHERE text LIKE '%Current runtime context%'`).Scan(&pluginN); err != nil {
+		t.Fatal(err)
+	}
+	if pluginN != 0 {
+		t.Fatalf("runtime-context 快照（source.kind=plugin）被入库了 %d 条（应 0）", pluginN)
+	}
+	var turns int
+	if err := db.R().QueryRow(`SELECT turn_count FROM sessions WHERE id = ?1`, sid).Scan(&turns); err != nil {
+		t.Fatal(err)
+	}
+	if turns != 1 {
+		t.Fatalf("turn_count = %d，期望 1（只有真人 user/message ++turn，摘要不 ++turn）", turns)
+	}
+	var ts int64
+	if err := db.R().QueryRow(`SELECT ts FROM events WHERE role='user'`).Scan(&ts); err != nil {
+		t.Fatal(err)
+	}
+	if ts != 1788662776670 {
+		t.Fatalf("user 事件 ts = %d，期望 epoch ms 1788662776670", ts)
+	}
+}
+
+// TestDshIncrementalRedo 文件变了就整份重读（zstd 流不能按偏移续读），重复事件按 hash 去重幂等。
+func TestDshIncrementalRedo(t *testing.T) {
+	dir := t.TempDir()
+	name := "session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1/session.v2.jsonl.zstd"
+	writeZstdFixture(t, dir, name, dshFixtureReal)
+	spec, ok := Get("dsh")
+	if !ok {
+		t.Fatal("缺 dsh.yaml")
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.UpsertSource(store.Source{ID: spec.ID, Kind: "jsonl", Root: dir}); err != nil {
+		t.Fatal(err)
+	}
+	var cur Cursor
+	st1, err := (Adapter{Spec: spec, Root: dir}).Index(db, &cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st1.Events != 3 {
+		t.Fatalf("首次索引事件数 = %d，期望 3", st1.Events)
+	}
+	// 文件追加一行 → 整份重读、只新增这一条（其余 hash 去重）
+	writeZstdFixture(t, dir, name, append(append([]string{}, dshFixtureReal...),
+		`{"type":"user/message","seq":17,"time":1788662800000,"data":{"content":[{"type":"text","text":"追加的一轮"}],"source":{"kind":"user"},"role":"user"}}`))
+	st2, err := (Adapter{Spec: spec, Root: dir}).Index(db, &cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.Events != 1 {
+		t.Fatalf("重读后新增事件数 = %d，期望 1（重复事件按 hash 去重）", st2.Events)
+	}
+	st3, err := (Adapter{Spec: spec, Root: dir}).Index(db, &cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st3.Skipped != 1 || st3.Events != 0 {
+		t.Fatalf("二次索引应跳过: skipped=%d events=%d", st3.Skipped, st3.Events)
 	}
 }

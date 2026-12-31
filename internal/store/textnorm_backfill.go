@@ -99,7 +99,7 @@ func finishTextNorm(db *sql.DB) error {
 			return fmt.Errorf("清空 events_trgm: %w", err)
 		}
 		if _, err := db.Exec(`INSERT INTO events_trgm(rowid, text_norm)
-			SELECT id, text_norm FROM events WHERE length(text_norm) <= 500 OR kind = 'tool_result'`); err != nil {
+			SELECT id, text_norm FROM events WHERE ` + trgmWhere("text_norm", "kind")); err != nil {
 			return fmt.Errorf("重灌 events_trgm: %w", err)
 		}
 	}

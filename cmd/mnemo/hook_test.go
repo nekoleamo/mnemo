@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nekoleamo/mnemo/internal/store"
 )
 
 // testHookDB 测试里渲染进钩子的库路径（真的落盘也不需要真库）。
@@ -408,5 +412,102 @@ func TestInstallBinResolvedBrew(t *testing.T) {
 	}
 	if !installBinResolved(home) {
 		t.Fatal("~/.local/bin/mnemo 存在时必须算已解析")
+	}
+}
+
+// TestInjectMarkWhenSessionAttributed P3：带 --session（可归属到会话）的注入在块末尾追加
+// `#m:<会话短id>:<seq>` 判别片段；无会话归属（cli 手动跑/评测）输出逐字节不变。
+func TestInjectMarkWhenSessionAttributed(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := rootCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetIn(strings.NewReader("沙箱里跑构建脚本总失败\n"))
+		cmd.SetArgs(append([]string{"inject", "--db", dbPath}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("inject: %v\n%s", err, buf.String())
+		}
+		return buf.String()
+	}
+	withSession := run("--session", "01cli0000-aaaa-bbbb-cccc-dddddddddddd")
+	if !strings.Contains(withSession, "\n#m:01cli000:1\n") {
+		t.Fatalf("带会话的注入应追加判别片段 #m:01cli000:1：\n%q", withSession)
+	}
+	if !strings.HasSuffix(withSession, "\n") {
+		t.Fatalf("注入块应以换行结尾：%q", withSession)
+	}
+	// 无会话归属：不追加判别片段（adopt 判不了，加了只会挤预算）
+	noSession := run()
+	if strings.Contains(noSession, "#m:") {
+		t.Fatalf("无会话归属的注入不该带判别片段：\n%q", noSession)
+	}
+	// 片段能被 adopt 侧认出来（keys 里有它 → 计入分母）
+	keys := store.InjectKeys(withSession, 6)
+	found := false
+	for _, k := range keys {
+		if k == "#m:01cli000:1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("判别片段没进 InjectKeys：%v", keys)
+	}
+}
+
+// TestInjectSessionStartEnvelope P2：`--hook session_start` 的 stdout 必须是 Claude Code 的
+// hookSpecificOutput JSON 信封（字段齐全、additionalContext 是纯文本注入块）；
+// per_turn 仍是纯文本（契约不变）。
+func TestInjectSessionStartEnvelope(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := rootCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetIn(strings.NewReader("沙箱里跑构建脚本总失败\n"))
+		cmd.SetArgs(append([]string{"inject", "--db", dbPath}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("inject: %v\n%s", err, buf.String())
+		}
+		return buf.String()
+	}
+	out := run("--hook", "session_start", "--session", "01cli0000-aaaa-bbbb-cccc-dddddddddddd")
+	var env struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		t.Fatalf("session_start 输出不是合法 JSON 信封：%v\n%q", err, out)
+	}
+	if env.HookSpecificOutput.HookEventName != "SessionStart" {
+		t.Fatalf("hookEventName = %q，期望 SessionStart", env.HookSpecificOutput.HookEventName)
+	}
+	if !strings.Contains(env.HookSpecificOutput.AdditionalContext, "历史记忆") ||
+		!strings.Contains(env.HookSpecificOutput.AdditionalContext, "#m:01cli000:") {
+		t.Fatalf("additionalContext 缺少注入块/判别片段：%q", env.HookSpecificOutput.AdditionalContext)
+	}
+	// per_turn 不变：纯文本，不是 JSON
+	pt := run("--hook", "per_turn", "--session", "01cli0000-aaaa-bbbb-cccc-dddddddddddd")
+	if strings.HasPrefix(strings.TrimSpace(pt), "{") || !strings.Contains(pt, "历史记忆") {
+		t.Fatalf("per_turn 应保持纯文本：%q", pt)
+	}
+	// 空命中（随机串）在 session_start 下也零输出（不能吐空信封）
+	cmd := rootCmd()
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetIn(strings.NewReader("zzq123不存在的词zzq\n"))
+	cmd.SetArgs([]string{"inject", "--db", dbPath, "--hook", "session_start"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "" {
+		t.Fatalf("无命中时 session_start 应零输出：%q", buf.String())
 	}
 }

@@ -298,6 +298,11 @@ func ProbeSkipReason(q string) string {
 	if hasAnyPrefix(s, []string{"Task:", "task:", "你是", "请在", "请把", "请按"}) || strings.HasPrefix(s, "## ") {
 		return SkipTaskTemplate
 	}
+	// ②b workflow 模板句（P3）：agents 收尾的固定句式（「严格只输出一个 ```json」/「改动：… gate：… 待确认：… 下一轮：…」）。
+	// 这些是 agent 自己的报告骨架，不是人问的话 —— 它们永远零命中，却占 feedback gaps top3 的名额。
+	if isWorkflowTemplate(s) {
+		return SkipTaskTemplate
+	}
 	// ③ 序列化载荷：JSON 开头（人或模型真提问不会以 `{` / `["` 开头）或标签开头
 	if s[0] == '{' {
 		return SkipPayload
@@ -338,6 +343,28 @@ func ProbeSkipReason(q string) string {
 		}
 	}
 	return ""
+}
+
+// isWorkflowTemplate workflow/agent 固定的报告模板句（P3：feedback gaps top3 的模板句类目）。
+//
+// 判据刻意窄：**整句就是模板骨架**（「严格只输出…json」「改动：…gate：…待确认：…下一轮：…」），
+// 不是"含这些词的人话"—— 人真问"下一轮改什么"不能被拦（那条是正常提问）。
+func isWorkflowTemplate(s string) bool {
+	// 「严格只输出一个 ```json …」/「只输出 JSON，不要解释」
+	if strings.HasPrefix(s, "严格只输出") || strings.HasPrefix(s, "请只输出") || strings.HasPrefix(s, "只输出") {
+		low := strings.ToLower(s)
+		if strings.Contains(low, "json") || strings.Contains(s, "```") {
+			return true
+		}
+	}
+	// agents 的四段收尾骨架：改动 / gate / 待确认 / 下一轮（至少命中三段才算整句模板）。
+	segs := 0
+	for _, k := range []string{"改动：", "gate：", "待确认：", "下一轮："} {
+		if strings.Contains(s, k) {
+			segs++
+		}
+	}
+	return segs >= 3
 }
 
 // hasWordRune 串里有没有字母/数字/CJK（全是标点与空白就返回 false）。

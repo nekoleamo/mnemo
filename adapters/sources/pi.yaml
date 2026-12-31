@@ -25,8 +25,9 @@ session:
 
 ts: [message.timestamp, timestamp]
 ended_at: tail8          # 用最后 8 条消息的 ts 当 ended_at（比全局 max 更贴近「这次开到哪」）
-only_types: [message]
-key: [message.role]
+only_types: [message, compaction]
+# message 行取 message.role；compaction 行没有 message.role，靠末尾的 type 兜底命中。
+key: [message.role, type]
 path_keys: [path, file_path, filePath]
 
 cases:
@@ -50,3 +51,7 @@ cases:
       tool: [message.toolName]
       error: [message.isError]
       exit: [message.details.exitCode, message.details.exit_code, message.details.code]
+  # 压缩摘要行（type: compaction）：无 message.role，不走 turn 计数（摘要不是一轮对话）。
+  # 取 summary 字段当正文；>InlineMax 的尾巴 store 侧自动外置到 event_blobs。
+  compaction:
+    emit: {role: system, kind: summary, text: [summary]}

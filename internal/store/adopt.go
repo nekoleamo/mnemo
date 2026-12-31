@@ -51,6 +51,17 @@ func InjectKeys(rendered string, max int) []string {
 		if line == "" || strings.HasPrefix(line, ">") || strings.HasPrefix(line, "⚠") {
 			continue // 前缀提示行与冲突提示行不是"注入的内容"
 		}
+		// 判别片段 #m:<会话短id>:<seq>（P3）：注入块末尾的稳定 token。
+		// 它是**计量锚**不是注入内容：不过形状过滤（含数字/冒号会撞 idLike/keyShapeSkip），
+		// 原样记进 keys —— 有了它，每一次非空注入都带至少一个判别片段，adopt 的分母
+		// （WithKeys）不再随渲染格式漂移掉到 55%。
+		if strings.HasPrefix(line, InjectMarkPrefix) {
+			if n := Normalize(line); n != "" && !seen[n] && len(out) < max {
+				seen[n] = true
+				out = append(out, line)
+			}
+			continue
+		}
 		line = strings.TrimPrefix(line, "- ")
 		head, body := line, ""
 		if i := strings.Index(line, "："); i >= 0 {
@@ -151,6 +162,21 @@ func clipRunes(s string, n int) string {
 	}
 	r := []rune(s)
 	return string(r[:n])
+}
+
+// InjectMarkPrefix 判别片段的前缀（注入块末尾 `#m:<会话短id>:<seq>`）。
+const InjectMarkPrefix = "#m:"
+
+// InjectSeqFor 该会话已记账的注入次数 + 1（`#m:<sid>:<seq>` 里的 seq）。
+//
+// 口径：inject_log 按 session 计数，**不新列**（v26 定案）—— seq 只服务"这次注入在这个
+// 会话里是第几次"的可读性，不参与任何统计。读库失败退 1（不能让记账把注入本身搞挂）。
+func (d *DB) InjectSeqFor(sessionID string) int {
+	var n int
+	if err := d.R().QueryRow(`SELECT COUNT(*) FROM inject_log WHERE COALESCE(session_id,'') = ?1`, sessionID).Scan(&n); err != nil {
+		return 1
+	}
+	return n + 1
 }
 
 // adoptItems 解析 inject_log.items_json。新格式 {"sids":[…],"keys":[…]}，

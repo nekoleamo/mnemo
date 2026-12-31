@@ -12,6 +12,7 @@
 | — | 官网 | [nekoleamo.github.io/mnemo](https://nekoleamo.github.io/mnemo/)（源码在 `site/`，发布见 `.github/workflows/pages.yml`；中英各一页） |
 | 3 | [命令参考.md](命令参考.md) | 全量命令表（首屏 27 条 + 第二屏 12 条）、子命令、常用 flag |
 | 4 | [agent-自动配置.md](agent-自动配置.md) | 让 agent/CI 自己配：决策树、幂等命令序列、JSON 出口、故障表、禁区 |
+| [适配矩阵.md](适配矩阵.md) | 各 harness 的会话格式 / 压缩形态 / 可采集性 / 注入通道，及 Codex·Gemini 压缩后断供的应对 |
 
 ## 二、改召回 / 调参 → 五篇必读
 

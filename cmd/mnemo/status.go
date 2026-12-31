@@ -246,6 +246,10 @@ func statusCmd() *cobra.Command {
 				dbPath, humanBytes(size), store.SchemaVersion, tierOf(db))
 			fmt.Fprintf(out, "会话 %d · 事件 %d · 笔记 %d · 外置大文本 %d\n",
 				counts.Sessions, counts.Events, counts.Notes, counts.Blobs)
+			// 压缩摘要（kind=summary）计数：回填/适配矩阵的对账位（v26 起）。
+			if counts.Summary > 0 {
+				fmt.Fprintf(out, "压缩摘要（kind=summary）%d 条\n", counts.Summary)
+			}
 			// 总开关（MNEMO_CAP_<KEY>=0）必须在这一屏看得见：关掉一条能力之后，
 			// "为什么这条通道没出现"最容易变成无头排查 —— 状态页是第一个该说话的地方。
 			if killed := killedCaps(); len(killed) > 0 {

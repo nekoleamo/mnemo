@@ -135,12 +135,12 @@ CREATE VIRTUAL TABLE events_cjk USING fts5(
 CREATE TRIGGER events_ai AFTER INSERT ON events BEGIN
   INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
   INSERT INTO events_trgm(rowid, text_norm)
-    SELECT new.id, new.text_norm WHERE length(new.text_norm) <= 500 OR new.kind = 'tool_result';
+    SELECT new.id, new.text_norm WHERE length(new.text_norm) <= 500 OR new.kind IN ('tool_result','summary');
 END;
 CREATE TRIGGER events_ad AFTER DELETE ON events BEGIN
   INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
   INSERT INTO events_trgm(events_trgm, rowid, text_norm)
-    SELECT 'delete', old.id, old.text_norm WHERE length(old.text_norm) <= 500 OR old.kind = 'tool_result';
+    SELECT 'delete', old.id, old.text_norm WHERE length(old.text_norm) <= 500 OR old.kind IN ('tool_result','summary');
 END;
 -- ⚠️ external-content 的 FTS5 必须有 UPDATE 触发器，否则改文本后索引与表不一致（实测：漏写 UPDATE 导致新词查不到）
 -- ⚠️ 监听列必须是 **text** 而不是 text_norm：v5 起 text_norm 是虚拟生成列，实测
@@ -148,10 +148,10 @@ END;
 CREATE TRIGGER events_au AFTER UPDATE OF text, text_norm ON events BEGIN
   INSERT INTO events_fts(events_fts, rowid, text_norm) VALUES ('delete', old.id, old.text_norm);
   INSERT INTO events_trgm(events_trgm, rowid, text_norm)
-    SELECT 'delete', old.id, old.text_norm WHERE length(old.text_norm) <= 500 OR old.kind = 'tool_result';
+    SELECT 'delete', old.id, old.text_norm WHERE length(old.text_norm) <= 500 OR old.kind IN ('tool_result','summary');
   INSERT INTO events_fts(rowid, text_norm) VALUES (new.id, new.text_norm);
   INSERT INTO events_trgm(rowid, text_norm)
-    SELECT new.id, new.text_norm WHERE length(new.text_norm) <= 500 OR new.kind = 'tool_result';
+    SELECT new.id, new.text_norm WHERE length(new.text_norm) <= 500 OR new.kind IN ('tool_result','summary');
 END;
 
 -- ============ 显式记忆（人写 / 模型提议 / repo 共享） ============
@@ -659,6 +659,8 @@ CREATE TABLE IF NOT EXISTS relations (
 
 -- ============ 版本与初始元信息（未发布前 squash 过一次） ============
 -- v2（2026-11-25）：events_trgm 只索引「≤500 字符 ∪ kind='tool_result'」（0 召回损失，省 101 MB）。
+-- v26（2026-12-31）：谓词再扩成「≤500 字符 ∪ kind IN ('tool_result','summary')」—— 否则超 500 字的压缩摘要永远不进子串路（静默不可召回）。
+--                    Go 侧口径只有一份：`trgmWhere()`（schema.go），schema.sql 里的触发器文本由 triggerSQL 测试钉住一致性。
 -- v3（2026-11-25）：events_trgm 改 detail=column（不存位置，再省 96 MB），查询侧改用
 --                   "三元组 AND + instr 逐字校验"。老库分别走 schema_v2.sql / schema_v3.sql。
 -- v10（2026-11-28）：加 deep_cache（深挖重排的离线缓存）。
@@ -669,9 +671,9 @@ CREATE TABLE IF NOT EXISTS relations (
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
 -- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
-PRAGMA user_version = 25;
+PRAGMA user_version = 26;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '25'),
+  ('schema_version', '26'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

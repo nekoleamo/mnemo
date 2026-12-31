@@ -7,7 +7,8 @@
 #   {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"…"}]}}
 #   {"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{…}","call_id":"…"}}
 #   {"type":"response_item","payload":{"type":"function_call_output","call_id":"…","output":"…"}}
-# 其余 type（turn_context / world_state / event_msg / compacted / reasoning）不产出事件。
+#   {"type":"compacted","payload":{"message":"…"}}（压缩摘要，payload.message 是摘要正文）
+# 其余 type（turn_context / world_state / event_msg / reasoning）不产出事件。
 #
 # 为什么忽略 event_msg：现行 rollout 会把每一轮同时写进 response_item 与 event_msg，
 # 两边都读会双份。event_msg 只在「老会话完全没有 response_item」时才有独有内容——
@@ -29,8 +30,9 @@ session:
 
 ts: [timestamp]
 ended_at: max
-only_types: [response_item]
-key: [payload.role, payload.type]
+only_types: [response_item, compacted]
+# compacted 行没有 payload.role/payload.type，靠末尾的行级 type 兜底命中。
+key: [payload.role, payload.type, type]
 path_keys: [path, file_path, filePath]
 
 cases:
@@ -50,3 +52,6 @@ cases:
     emit: {role: assistant, kind: tool_call, text: [payload.action], args: [payload.action]}
   custom_tool_call_output:
     emit: {role: tool, kind: tool_result, text: [payload.output], tool: [payload.name]}
+  # 压缩摘要（CompactedItemWire）：只取 payload.message；replacement_history 巨大且有重复，不采。
+  compacted:
+    emit: {role: system, kind: summary, text: [payload.message, payload.text]}

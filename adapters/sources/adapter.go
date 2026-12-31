@@ -1,12 +1,17 @@
 package sources
 
 import (
+	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/nekoleamo/mnemo/internal/capture"
 	"github.com/nekoleamo/mnemo/internal/store"
@@ -139,6 +144,79 @@ type fileStats struct {
 	bad    int
 }
 
+// streamFile 按源的压缩方式逐行读（无压缩走 capture.Stream 的字节偏移增量游标）。
+//
+// zstd 流不能按字节偏移续读：游标记成「Offset=Size=文件长度」，文件大小变了整份重读 ——
+// 重复事件由 (session_id, hash) 唯一索引去重，所以重读是幂等的。
+func (a Adapter) streamFile(path string, offset int64, fn capture.LineFunc) (FileCursor, int64, error) {
+	if a.Spec.Compression == "" {
+		return capture.Stream(path, offset, fn)
+	}
+	return streamZstd(path, fn)
+}
+
+// streamZstd 整文件流式解压后逐行喂 fn（行尾换行/回车剥离口径与 capture.Stream 一致）。
+func streamZstd(path string, fn capture.LineFunc) (FileCursor, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return FileCursor{}, 0, err
+	}
+	defer f.Close()
+	zr, err := zstd.NewReader(f)
+	if err != nil {
+		return FileCursor{}, 0, err
+	}
+	defer zr.Close()
+	rd := bufio.NewReaderSize(zr, 1<<20)
+	var read int64
+	for {
+		line, rerr := rd.ReadBytes('\n')
+		read += int64(len(line))
+		if len(line) > capture.MaxLine {
+			return FileCursor{}, read, fmt.Errorf("单行超过 %d 字节", capture.MaxLine)
+		}
+		if l := capture.TrimEOL(line); len(l) > 0 {
+			if e := fn(l); e != nil {
+				return FileCursor{}, read, e
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return FileCursor{}, read, rerr
+		}
+	}
+	fs, err := os.Stat(path)
+	if err != nil {
+		return FileCursor{}, read, err
+	}
+	return FileCursor{Offset: fs.Size(), Size: fs.Size()}, read, nil
+}
+
+// firstLine 读文件第一行（无压缩走 capture.FirstLine；zstd 先解压再取一行）。
+func (a Adapter) firstLine(path string) ([]byte, error) {
+	if a.Spec.Compression == "" {
+		return capture.FirstLine(path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	zr, err := zstd.NewReader(f)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	rd := bufio.NewReaderSize(zr, 256<<10)
+	line, rerr := rd.ReadBytes('\n')
+	if rerr != nil && !errors.Is(rerr, io.EOF) {
+		return nil, rerr
+	}
+	return capture.TrimEOL(line), nil
+}
+
 func (a Adapter) indexFile(path string, sink Sink, cur FileCursor) (FileCursor, fileStats, error) {
 	var fst fileStats
 	sessionID, srow := a.readHeader(path)
@@ -181,8 +259,8 @@ func (a Adapter) indexFile(path string, sink Sink, cur FileCursor) (FileCursor, 
 		return nil
 	}
 
-	fcs, read, err := capture.Stream(path, offset, func(line []byte) error {
-		rows, ts, eligible, bad := a.Spec.decodeLine(line, sessionID, &turn)
+	fcs, read, err := a.streamFile(path, offset, func(line []byte) error {
+		rows, ts, eligible, bad := a.Spec.decodeLineRule(line, sessionID, &turn)
 		if bad {
 			fst.bad++
 		}
@@ -272,21 +350,16 @@ func (a Adapter) RefreshHeaders(sink Sink) (HeaderStats, error) {
 // readHeader 从第 0 行取会话元信息（增量续读会错过它，所以每次只读一行）。
 func (a Adapter) readHeader(path string) (string, store.SessionRow) {
 	var row store.SessionRow
-	line, err := capture.FirstLine(path)
+	line, err := a.firstLine(path)
 	if err != nil {
 		return filepath.Base(path), row
 	}
 	var root map[string]any
 	_ = json.Unmarshal(line, &root)
 
-	// require 不满足 = 这不是一份带会话头的文件（pi 的 session 行、codex 的 session_meta）
-	hasHeader := true
-	for k, want := range a.Spec.Session.Require {
-		if firstStr(root, []string{k}) != want {
-			hasHeader = false
-			break
-		}
-	}
+	// require 不满足 = 这不是一份带会话头的文件（pi 的 session 行、codex 的 session_meta）。
+	// 比较走 requireMatch：布尔字段归一化（JSON true ↔ "true"），只认字符串的 firstStr 比不中。
+	hasHeader := requireMatch(root, a.Spec.Session.Require)
 	id := firstStr(root, a.Spec.Session.ID)
 	if id == "" && a.Spec.Session.FilenameID != "" {
 		if m := a.Spec.filenameRe().FindStringSubmatch(filepath.Base(path)); m != nil {

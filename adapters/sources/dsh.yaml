@@ -1,0 +1,40 @@
+# dsh（DeepSeek Harness，~/.dsh/sessions/**/session*.zstd）
+#
+# 本机实测（2026-12-31，session.v2.jsonl.zstd）：事件溯源 jsonl + zstd 压缩。首行
+#   {"type":"session","version":2,"id":"session-<uuid>","createdAt":<epoch ms>,"cwd":…}
+# 之后每行 {"type","seq","time":<epoch ms>,"data":{…}} —— 时间戳是 epoch 毫秒，parseTS 原生支持。
+# 只采三类：真人/模型消息 + 核心内置的压缩事件（compaction/summary，含 summary + shadowedSeqs）。
+# ⚠ runtime-context 快照（source.kind=plugin，每轮一条）外形也是 user/message 但不是人说的话，
+#   用 case 级 require 只收 source.kind=user。
+id: dsh
+label: DeepSeek Harness
+kind: jsonl
+compression: zstd
+root: ~/.dsh/sessions
+env: MNEMO_DSH_ROOT
+suffix: .zstd
+
+session:
+  require: {type: session}
+  id: [id]
+  started_at: [createdAt]
+  cwd: [cwd]
+
+ts: [time]
+ended_at: max
+only_types: [user/message, assistant/message, compaction/summary]
+key: [type]
+
+require_cases:
+  # 真人消息：data.content 是 [{type:text,text}] 分片数组；source.kind=plugin 的快照不落库。
+  - require: {type: user/message, data.source.kind: user}
+    turn: true
+    emit: {role: user, kind: turn, text: [data.content]}
+
+cases:
+  # 模型回复：正文在 data.message.content（data.content 兼容老形状）。
+  assistant/message:
+    emit: {role: assistant, kind: turn, text: [data.message.content, data.content]}
+  # 压缩摘要事件：{"type":"compaction/summary","data":{"summary":…,"shadowedSeqs":[…]}}
+  compaction/summary:
+    emit: {role: system, kind: summary, text: [data.summary]}
