@@ -373,7 +373,15 @@ func TestToolCallArgsNotTruncated(t *testing.T) {
 	dir := t.TempDir()
 	body := `{"type":"session","version":"1","id":"01aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","timestamp":1789000000000,"cwd":"/tmp/proj"}` + "\n" +
 		`{"type":"message","timestamp":1789000001000,"message":{"role":"assistant","content":[{"type":"toolCall","name":"write","arguments":` + string(args) + `}]}}` + "\n"
-	db, _ := indexSpec(t, "pi", writeFixture(t, dir, "s.jsonl", body))
+	db, st := indexSpec(t, "pi", writeFixture(t, dir, "s.jsonl", body))
+	// 样本 JSONL 是合法的：坏行数必须为 0（原先 indexSpec 的 Stats 被 `_` 丢掉，索引崩/全判坏也看不出来）
+	// （2026-12-31 审查 · class=test-assertion-weak）。
+	if st.BadLines != 0 {
+		t.Fatalf("合法样本不该有坏行，实际 %d（stats=%+v）", st.BadLines, st)
+	}
+	if st.Events == 0 {
+		t.Fatalf("样本应索引出事件（stats=%+v）", st)
+	}
 
 	var evID int64
 	var inlineLen int
@@ -428,7 +436,18 @@ func FuzzDecode(f *testing.F) {
 		}
 		for _, s := range specs {
 			var turn int
-			rows, _, _, _ := s.decodeLine(line, "sid", &turn)
+			rows, _, eligible, bad := s.decodeLine(line, "sid", &turn)
+			// 诊断返回值不能丢：判 bad 时既不该出 rows 也不该声称 eligible；
+			// 否则解码器把整行一律判 bad + 不出 rows，下面的断言就恒真。
+			if bad {
+				if len(rows) != 0 || eligible {
+					t.Fatalf("%s 判 bad 却仍 eligible=%v / 出了 %d 行（输入 %q）", s.ID, eligible, len(rows), line)
+				}
+				continue
+			}
+			if len(rows) != 0 && !eligible {
+				t.Fatalf("%s 出了 %d 行却声称不 eligible（输入 %q）", s.ID, len(rows), line)
+			}
 			for _, e := range rows {
 				if strings.TrimSpace(e.Text) == "" {
 					t.Fatalf("%s 解码出空文本事件: %+v（输入 %q）", s.ID, e, line)

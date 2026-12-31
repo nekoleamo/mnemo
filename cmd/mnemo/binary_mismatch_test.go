@@ -37,7 +37,10 @@ func TestMaintainSpawnSkippedOnNewerSchema(t *testing.T) {
 
 func maintProbeAt(t *testing.T, db *store.DB) string {
 	t.Helper()
-	v, _ := db.MetaGet("maint_probe_at")
+	v, err := db.MetaGet("maint_probe_at")
+	if err != nil {
+		t.Fatalf("读 maint_probe_at 失败（不能吞 err）：%v", err)
+	}
 	return v
 }
 
@@ -52,8 +55,12 @@ func TestDoctorReportsBinaryMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	// 库版本更高是「体检发现问题」，doctor 必须非零退出（不能吞 err，否则输出为空也假通过）。
+	out, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("库版本高于二进制时 doctor 应非零退出（err=nil）：\n%s", out)
+	}
 	if !strings.Contains(out, "schema 版本 99") || !strings.Contains(out, "db compact") {
-		t.Fatalf("doctor 应报库版本更高并给命令：\n%s", out)
+		t.Fatalf("doctor 应报库版本更高并给命令（err=%v）：\n%s", derr, out)
 	}
 }

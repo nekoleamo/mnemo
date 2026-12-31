@@ -1149,9 +1149,13 @@ func TestDoctorSetupCheck(t *testing.T) {
 	if out, err := runCLI(t, "synth", "rules", "--db", dbPath2); err != nil {
 		t.Fatalf("synth rules: %v\n%s", err, out)
 	}
-	out, _ = runCLI(t, "doctor", "--db", dbPath2)
+	// 起步完成 = 无问题，doctor 必须 exit 0（吞 err 的话崩掉/空输出也会假通过）
+	out, derr := runCLI(t, "doctor", "--db", dbPath2)
+	if derr != nil {
+		t.Fatalf("起步完成时 doctor 应 exit 0（err=%v）：\n%s", derr, out)
+	}
 	if !strings.Contains(out, "起步完成") {
-		t.Fatalf("有源/会话/模板问/卡应报起步完成：\n%s", out)
+		t.Fatalf("有源/会话/模板问/卡应报起步完成（err=%v）：\n%s", derr, out)
 	}
 }
 

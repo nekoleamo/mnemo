@@ -50,10 +50,13 @@ func TestSrcDisableEnable(t *testing.T) {
 	}
 	db.Close()
 
-	// doctor 对停用源只说一句，不算问题
-	doc, _ := runCLI(t, "doctor", "--db", dbPath)
+	// doctor 对停用源只说一句，不算问题（所以必须 exit 0；吞 err 的话崩掉也假通过）
+	doc, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr != nil {
+		t.Fatalf("停用源不算问题，doctor 应 exit 0（err=%v）：\n%s", derr, doc)
+	}
 	if !strings.Contains(doc, "源 pi 已停用") {
-		t.Fatalf("doctor 应说明已停用：\n%s", doc)
+		t.Fatalf("doctor 应说明已停用（err=%v）：\n%s", derr, doc)
 	}
 
 	// 反悔可恢复

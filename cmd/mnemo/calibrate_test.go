@@ -85,14 +85,30 @@ func TestCalibrateWritesRollbackableWeights(t *testing.T) {
 			t.Fatalf("产物缺 %q：\n%s", want, body)
 		}
 	}
-	// 不写库：校准不该改变 meta 里的任何东西（回滚 = 删文件）
+	// 不写库：校准不该改变库里的任何状态（回滚 = 删文件）。
+	//
+	// 真键名是 meta.weights_json（见 internal/store/weights.go）；原先查的
+	// MNEMO_PRIOR_NOTE 全仓无人写入、永远为空，断言怛真且又吞了 err。
+	// （2026-12-31 审查 · class=test-assertion-weak）。
 	db2, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	if v, _ := db2.MetaGet("MNEMO_PRIOR_NOTE"); v != "" {
-		t.Fatalf("校准不该写库，meta 里却有 %q", v)
+	w, err := db2.Weights()
+	if err != nil {
+		t.Fatalf("读库内权重失败（不能吞 err）：%v", err)
+	}
+	if len(w) != 0 {
+		t.Fatalf("默认路径不写库，库内权重却有 %v", w)
+	}
+	// 底层键也得直接钉一遍：经 Weights() 的空 map 可能掩盖「库里存了但解析失败」。
+	metaRaw, err := db2.MetaGet("weights_json")
+	if err != nil {
+		t.Fatalf("读 meta.weights_json 失败（不能吞 err）：%v", err)
+	}
+	if metaRaw != "" {
+		t.Fatalf("默认路径不写库，meta.weights_json 却有 %q", metaRaw)
 	}
 }
 
