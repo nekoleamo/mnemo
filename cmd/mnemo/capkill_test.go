@@ -112,13 +112,19 @@ func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
 	t.Setenv("MNEMO_CAP_RERANK_LOCAL", "0")
 	t.Setenv("MNEMO_RERANK_REMOTE", "")
 	t.Setenv("MNEMO_RERANK_URL", "http://127.0.0.1:9")
-	out, _ := runCLI(t, "doctor", "--db", dbPath)
+	out, derr := runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("被总开关关掉的能力应计入 problems、doctor 非零退出（err=nil）：\n%s", out)
+	}
 	for _, want := range []string{
 		"⚠ 会话向量 未启用：vector-embed 被 MNEMO_CAP_VECTOR_EMBED 关闭：切到 pro 档也不会生效",
 		"rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭：切到 pro 档也不会生效",
 	} {
-		if !strings.Contains(out, want) {
-			t.Fatalf("被总开关关掉时应指明开关（不能归因 base 档），缺 %q：\n%s", want, out)
+		// 正向也按重数钉「同根因只出一行」：只看反向文案抓不住层体检自身重复输出
+		// （2026-12-30 审查 · class=duplicate-kill-report / test-assertion-weak）。
+		if n := strings.Count(out, want); n != 1 {
+			t.Fatalf("被总开关关掉时应指明开关（不能归因 base 档）且恰好报一次，实际 %d 次，缺/重 %q（err=%v）：\n%s",
+				n, want, derr, out)
 		}
 	}
 	for _, bad := range []string{
@@ -139,9 +145,13 @@ func TestDoctorCapKillNotMisattributedToBase(t *testing.T) {
 
 	// 边界：没配 MNEMO_RERANK_URL 时 checkRerankLayer 不报，能力层必须补上这一条（不能静默丢掉）。
 	t.Setenv("MNEMO_RERANK_URL", "")
-	out, _ = runCLI(t, "doctor", "--db", dbPath)
-	if !strings.Contains(out, "能力 rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭") {
-		t.Fatalf("没配重排地址时能力层应报出 rerank-local 被总开关关掉：\n%s", out)
+	out, derr = runCLI(t, "doctor", "--db", dbPath)
+	if derr == nil {
+		t.Fatalf("没配重排地址时能力层补报 rerank-local 被关掉，应计入 problems、doctor 非零退出（err=nil）：\n%s", out)
+	}
+	if n := strings.Count(out, "能力 rerank-local 被 MNEMO_CAP_RERANK_LOCAL 关闭"); n != 1 {
+		t.Fatalf("没配重排地址时能力层应恰好报一次 rerank-local 被总开关关掉，实际 %d 次（err=%v）：\n%s",
+			n, derr, out)
 	}
 }
 
@@ -199,13 +209,13 @@ func TestKilledRerankWarnedWithoutHome(t *testing.T) {
 // （2026-12-30 审查 · class=test-assertion-weak）。
 func runDoctorRows(t *testing.T, dbPath string) (int, []checkRow) {
 	t.Helper()
-	out, _ := runCLI(t, "doctor", "--db", dbPath, "--json")
+	out, derr := runCLI(t, "doctor", "--db", dbPath, "--json")
 	var rep struct {
 		Problems int        `json:"problems"`
 		Checks   []checkRow `json:"checks"`
 	}
 	if err := json.Unmarshal([]byte(out), &rep); err != nil {
-		t.Fatalf("doctor --json 输出解析失败：%v\n%s", err, out)
+		t.Fatalf("doctor --json 输出解析失败：%v（CLI err=%v）\n%s", err, derr, out)
 	}
 	return rep.Problems, rep.Checks
 }
@@ -445,12 +455,15 @@ func TestKilledCapabilityIsWarned(t *testing.T) {
 		t.Fatal(err)
 	}
 	dbBase.Close()
-	out, _ = runCLI(t, "doctor", "--db", dbPath)
+	out, derr = runCLI(t, "doctor", "--db", dbPath)
+	if out == "" {
+		t.Fatalf("doctor 无输出（err=%v）：命令可能没真正跑起来", derr)
+	}
 	if strings.Contains(out, "⚠ 会话向量 未启用") {
-		t.Fatalf("base 档不该把未启用报成 ⚠：\n%s", out)
+		t.Fatalf("base 档不该把未启用报成 ⚠（err=%v）：\n%s", derr, out)
 	}
 	if !strings.Contains(out, "· 会话向量 未启用（base 档不调模型") {
-		t.Fatalf("base 档应保留中性行：\n%s", out)
+		t.Fatalf("base 档应保留中性行（err=%v）：\n%s", derr, out)
 	}
 
 	// ③ 其它被杀能力（digest）：能力层仍出 ⚠
