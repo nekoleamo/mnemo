@@ -319,6 +319,14 @@ func TestVectorCommands(t *testing.T) {
 			t.Fatalf("--rebuild 与 --limit %s 同用应报错，得到：%v", lim, err)
 		}
 	}
+	// 非 rebuild 路径给负数 --limit 必须报错，不能静默变成"全部"
+	// （2026-12-31 审查 · class=flag-silent-override；session 与 doc 两条路径同一闸门）。
+	for _, kind := range []string{"session", "doc"} {
+		if _, err := runCLI(t, "vector", "build", "--db", dbPath, "--kind", kind, "--limit", "-1",
+			"--url", "http://127.0.0.1:1"); err == nil || !strings.Contains(err.Error(), "--limit") {
+			t.Fatalf("--kind %s 下负数 --limit 应报错，得到：%v", kind, err)
+		}
+	}
 	// --concurrency 只作用于 session 层：--kind doc 显式给出必须报错，不能静默无效
 	// （0 也算显式：默认就是 0，但 Changed 能区分"没给"与"给了 0"，见 2026-12-31 审查 low）
 	for _, v := range []string{"4", "0"} {

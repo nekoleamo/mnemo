@@ -68,7 +68,11 @@ func TestExtractCommits(t *testing.T) {
 	if _, err := db.CommitsBySHA("abc12", 5); err != nil {
 		t.Fatal(err)
 	}
-	if rows, _ := db.CommitsBySHA("deadbee", 5); len(rows) != 0 {
+	rows, err = db.CommitsBySHA("deadbee", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
 		t.Fatalf("不存在的 sha 不该命中：%+v", rows)
 	}
 
@@ -94,7 +98,9 @@ func TestPromptBefore(t *testing.T) {
 	if turn != 2 || got != "先把代理端口改回来" {
 		t.Fatalf("该取提交那一轮之前的提问，得到 turn=%d %q", turn, got)
 	}
-	if got, _, _ := db.PromptBefore("s1", 0); got != "" {
+	if got, _, err := db.PromptBefore("s1", 0); err != nil {
+		t.Fatal(err)
+	} else if got != "" {
 		t.Fatalf("没有更早的提问时应返回空，得到 %q", got)
 	}
 }

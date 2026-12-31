@@ -56,6 +56,25 @@ func fakeEmbed(t *testing.T, dim int, delay time.Duration) (*httptest.Server, *i
 	return srv, &calls
 }
 
+// TestBuildVectorsNegativeLimitErrors 负 limit 必须报错，不能静默当"全部"
+// （2026-12-31 审查 · class=flag-silent-override）。
+func TestBuildVectorsNegativeLimitErrors(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte("# 沙箱\n\n构建走 tools/sandbox.sh。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	db := newDB(t)
+	if _, err := Index(db, Opt{Root: dir}); err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := fakeEmbed(t, 8, 0)
+	client := vector.New(srv.URL, "fake-8", 5*time.Second)
+	if _, err := BuildVectors(t.Context(), db, client, BuildOpt{Batch: 4, Limit: -1}); err == nil ||
+		!strings.Contains(err.Error(), "limit") {
+		t.Fatalf("负 limit 应报错，得到：%v", err)
+	}
+}
+
 // TestBuildVectorsIncremental 建向量必须能增量：水位命中就跳过，改了文件就重算。
 //
 // 这是派生数据的生命线（§106 的教训）：没有水位，每次都是全量 10 分钟；水位不看

@@ -82,7 +82,10 @@ func TestIndexAndIncremental(t *testing.T) {
 	if res.Deleted != 1 {
 		t.Fatalf("应清掉 1 个已删除文件：%+v", res)
 	}
-	list, _ := db.ListDocs(dir, 10)
+	list, err := db.ListDocs(dir, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(list) != 1 || list[0].Rel != "a.md" {
 		t.Fatalf("库里应只剩 a.md：%+v", list)
 	}

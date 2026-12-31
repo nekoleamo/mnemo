@@ -61,6 +61,11 @@ func BuildVectors(ctx context.Context, db *store.DB, client *vector.Client, opt 
 	if opt.Batch <= 0 {
 		opt.Batch = 16
 	}
+	// 负 limit 会让下面的 `opt.Limit > 0` 判断失效、静默变成"全部"
+	// （2026-12-31 审查 · class=flag-silent-override）。
+	if opt.Limit < 0 {
+		return res, fmt.Errorf("limit 不能为负数（0=全部）：得到 %d", opt.Limit)
+	}
 	model := client.Model()
 	// 先清孤儿：`doc rm` / 重建索引会换 chunk id，不清理会让覆盖率数字永远对不上
 	// （它们不参与余弦 —— LoadDocVectors 会 JOIN 过滤 —— 但 `vector stats` 会撒谎）。

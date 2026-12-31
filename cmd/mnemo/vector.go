@@ -70,6 +70,11 @@ func vectorBuildCmd() *cobra.Command {
 			if rebuild && cmd.Flags().Changed("limit") {
 				return fmt.Errorf("--rebuild 是全量重建，不能与 --limit 同用（要全量去掉 --limit，要部分别加 --rebuild）")
 			}
+			// --limit 负数会让下游 `limit > 0` 的判断失效，静默变成"全部"
+			// （2026-12-31 审查 · class=flag-silent-override）。
+			if limit < 0 {
+				return fmt.Errorf("--limit 不能为负数（0=全部）：得到 %d", limit)
+			}
 			// --concurrency 只作用于 session 层（doc 层 docs.BuildVectors 只有 Batch/Limit）：
 			// 显式给了就必须说清，不能静默无效（2026-12-30 审查 · class=flag-silent-override）。
 			if kind == "doc" && cmd.Flags().Changed("concurrency") {
@@ -146,7 +151,7 @@ func vectorBuildCmd() *cobra.Command {
 	c.Flags().IntVar(&batch, "batch", 16, "每批多少条")
 	c.Flags().IntVar(&conc, "concurrency", 0, "并发请求数（仅 session 层；0=自动：本机 1、线上 4。见 docs/embedding-选型.md）")
 	c.Flags().DurationVar(&timeout, "timeout", 120*time.Second, "单批请求超时")
-	c.Flags().IntVar(&limit, "limit", 0, "最多处理多少个会话 / 文件（0=全部）")
+	c.Flags().IntVar(&limit, "limit", 0, "最多处理多少个会话 / 文件（0=全部，负数报错）")
 	c.Flags().StringVar(&kind, "kind", "session", "哪一层：session（会话画像，默认）| doc（文档段）")
 	c.Flags().BoolVar(&force, "force", false, "忽略水位全部重算（改了切段/归一化规则必须用它）")
 	c.Flags().BoolVar(&rebuild, "rebuild", false, "先清空该层向量再建")
