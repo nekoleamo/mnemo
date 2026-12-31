@@ -103,7 +103,14 @@ func TestDoctorReportsPathBinaryMismatch(t *testing.T) {
 		t.Fatalf("告警应指明 PATH 里那个 mnemo 的路径 %q，实际 %q", fake, got)
 	}
 	// 库版本正常时不该跑到「库版本更高」那条分支。
-	if strings.Contains(got, "schema 版本") {
-		t.Fatalf("库版本正常时不该报 schema 版本漂移：%q", got)
+	// 注意：那条分支走的是 warn 通道（schema 版本告警不写 buf），所以必须查 warns，
+	// 拿 buf 查是死断言（2026-12-31 审查 · class=test-assertion-weak）。
+	for _, w := range warns {
+		if strings.Contains(w, "schema 版本") {
+			t.Fatalf("库版本正常时不该报 schema 版本漂移，warns=%v", warns)
+		}
+	}
+	if len(warns) != 0 {
+		t.Fatalf("库版本正常且只命中 PATH 分支时不该有 warn，实际 %v", warns)
 	}
 }

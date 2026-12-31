@@ -1119,12 +1119,22 @@ func TestDocRootsAutoIndexedByMaintain(t *testing.T) {
 		t.Fatalf("登记后维护应索引出文档：%+v", st)
 	}
 	// 再跑一次：应全部跳过（增量生效）
+	// 断言方式两道：① 输出里没有文档索引行（不拿「文档」+「新增 1」两个字面合取，
+	// 那个合取在计数为 0/其他数字时假绿）；② 库里的 DocStats 前后必须逐字段相等。
+	// （2026-12-31 审查 · class=test-assertion-weak）。
 	out, err = runCLI(t, "maintain", "--db", dbPath, "--force")
 	if err != nil {
 		t.Fatalf("maintain3: %v\n%s", err, out)
 	}
-	if strings.Contains(out, "文档") && strings.Contains(out, "新增 1") {
-		t.Fatalf("第二次维护不该重复新增文档：\n%s", out)
+	if strings.Contains(out, "文档 ") {
+		t.Fatalf("第二次维护不该再出文档索引行（增量应全跳过）：\n%s", out)
+	}
+	after, err := db.DocStats()
+	if err != nil {
+		t.Fatalf("读 DocStats 失败（不能吞 err）：%v", err)
+	}
+	if after.Docs != st.Docs || after.Chunks != st.Chunks || after.Bytes != st.Bytes {
+		t.Fatalf("第二次维护不该改动文档索引：前 %+v，后 %+v\n%s", st, after, out)
 	}
 }
 
