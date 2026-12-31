@@ -1021,7 +1021,9 @@ func TestMaintainCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v, _ := db.MetaGet("maint_last_at"); v != "" {
+	if v, err := db.MetaGet("maint_last_at"); err != nil {
+		t.Fatalf("读 maint_last_at 失败（不能吞 err）：%v", err)
+	} else if v != "" {
 		t.Fatalf("dry 不该写 maint_last_at，得到 %q", v)
 	}
 	db.Close()
@@ -1039,7 +1041,9 @@ func TestMaintainCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if v, _ := db.MetaGet("maint_last_at"); v == "" || v == "0" {
+	if v, err := db.MetaGet("maint_last_at"); err != nil {
+		t.Fatalf("读 maint_last_at 失败（不能吞 err）：%v", err)
+	} else if v == "" || v == "0" {
 		t.Fatalf("维护后应记下时间，得到 %q", v)
 	}
 
@@ -1084,7 +1088,9 @@ func TestDocRootsAutoIndexedByMaintain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := db.DocStats(); st.Docs != 0 {
+	if st, err := db.DocStats(); err != nil {
+		t.Fatalf("读 DocStats 失败（不能吞 err）：%v", err)
+	} else if st.Docs != 0 {
 		t.Fatalf("没登记目录时不该索引文档：%+v", st)
 	}
 	db.Close()
@@ -1105,7 +1111,10 @@ func TestDocRootsAutoIndexedByMaintain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	st, _ := db.DocStats()
+	st, err := db.DocStats()
+	if err != nil {
+		t.Fatalf("读 DocStats 失败（不能吞 err）：%v", err)
+	}
 	if st.Docs == 0 || st.Chunks == 0 {
 		t.Fatalf("登记后维护应索引出文档：%+v", st)
 	}

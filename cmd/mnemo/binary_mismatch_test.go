@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -44,7 +48,7 @@ func maintProbeAt(t *testing.T, db *store.DB) string {
 	return v
 }
 
-// TestDoctorReportsBinaryMismatch doctor 要能说出"库版本更高"和"PATH 里的 mnemo 不是这个"。
+// TestDoctorReportsBinaryMismatch doctor 要能说出"库版本更高"。
 func TestDoctorReportsBinaryMismatch(t *testing.T) {
 	dbPath, _ := fixtureDB(t)
 	db, err := store.Open(dbPath)
@@ -62,5 +66,44 @@ func TestDoctorReportsBinaryMismatch(t *testing.T) {
 	}
 	if !strings.Contains(out, "schema 版本 99") || !strings.Contains(out, "db compact") {
 		t.Fatalf("doctor 应报库版本更高并给命令（err=%v）：\n%s", derr, out)
+	}
+}
+
+// TestDoctorReportsPathBinaryMismatch checkBinaryMismatch 的第二条分支（PATH 里的 mnemo 不是当前这个）。
+//
+// 为什么必须单独测（2026-12-31 审查 · class=test-coverage-gap）：上一个用例的名字/注释声称
+// 覆盖了两条分支，实际只命中「库版本更高」；这条分支删掉或写错也不会有测试红 ——
+// 而它正是 2026-11-26 事故的另一半根因（钩子/裸调用走了旧构建）。
+func TestDoctorReportsPathBinaryMismatch(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+
+	// 造一个同名的假 mnemo 放 PATH 首位：不是本测试二进制（os.SameFile 为假）。
+	binDir := t.TempDir()
+	fake := filepath.Join(binDir, "mnemo")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var buf bytes.Buffer
+	var warns []string
+	warn := func(format string, a ...any) { warns = append(warns, fmt.Sprintf(format, a...)) }
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	checkBinaryMismatch(&buf, warn, db)
+
+	got := buf.String()
+	if !strings.Contains(got, "PATH 里的 mnemo 指向") {
+		t.Fatalf("PATH 里的 mnemo 与当前二进制不同时应报出来，实际输出 %q（warns=%v）", got, warns)
+	}
+	if !strings.Contains(got, fake) {
+		t.Fatalf("告警应指明 PATH 里那个 mnemo 的路径 %q，实际 %q", fake, got)
+	}
+	// 库版本正常时不该跑到「库版本更高」那条分支。
+	if strings.Contains(got, "schema 版本") {
+		t.Fatalf("库版本正常时不该报 schema 版本漂移：%q", got)
 	}
 }
