@@ -72,7 +72,7 @@ func vectorBuildCmd() *cobra.Command {
 			}
 			// --concurrency 只作用于 session 层（doc 层 docs.BuildVectors 只有 Batch/Limit）：
 			// 显式给了就必须说清，不能静默无效（2026-12-30 审查 · class=flag-silent-override）。
-			if kind == "doc" && cmd.Flags().Changed("concurrency") && conc > 0 {
+			if kind == "doc" && cmd.Flags().Changed("concurrency") {
 				return fmt.Errorf("--concurrency 只作用于 session 层；--kind doc 按文件串行建向量，去掉 --concurrency 再跑")
 			}
 			switch kind {

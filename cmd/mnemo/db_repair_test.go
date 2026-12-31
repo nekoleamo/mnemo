@@ -163,6 +163,10 @@ func TestDBBackupConsistentAndPrunes(t *testing.T) {
 func TestDoctorEmptyDBReportsSchemaDrift(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	// dataRoot() 优先读 MNEMO_HOME、domain.Resolve 优先读 MNEMO_DOMAIN（都排在 HOME/meta 之前）：
+	// 不隔离这两条，断言会依赖开发机环境（2026-12-31 审查 low）。
+	t.Setenv("MNEMO_HOME", t.TempDir())
+	t.Setenv("MNEMO_DOMAIN", "")
 	t.Setenv("MNEMO_TIER", "")
 	t.Setenv("MNEMO_EMBED_URL", "")
 	t.Setenv("MNEMO_EMBED_MODEL", "")
@@ -187,8 +191,9 @@ func TestDoctorEmptyDBReportsSchemaDrift(t *testing.T) {
 	if problems == 0 {
 		t.Fatal("空库 + schema 漂移时 doctor problems 不该为 0")
 	}
-	// 周回归留痕 / 评测快照 / 域包↔评测集 这几项也不读会话表：0 会话时照样必须出现
+	// 周回归留痕 / 域包↔评测集 这两项也不读会话表：0 会话时照样必须出现
 	// （2026-12-30 审查 · 同 kill-warn-dropped 根因：它们以前被 counts.Sessions > 0 门住）。
+	// 评测快照（checkEvalSnapshots）只在 /tmp 有评测快照时才出行，这里不造夹具、不断言它。
 	if n := len(rowsWith(rows, "info", "周任务：")); n != 1 {
 		t.Fatalf("空库上「周任务」体检行也要出现（不依赖会话数），实际 %d 条：%+v", n, rows)
 	}

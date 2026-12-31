@@ -317,10 +317,13 @@ func TestVectorCommands(t *testing.T) {
 		t.Fatalf("--rebuild 与 --limit 同用应报错，得到：%v", err)
 	}
 	// --concurrency 只作用于 session 层：--kind doc 显式给出必须报错，不能静默无效
-	if _, err := runCLI(t, "vector", "build", "--db", dbPath, "--kind", "doc", "--concurrency", "4",
-		"--url", "http://127.0.0.1:1", "--model", "fake"); err == nil ||
-		!strings.Contains(err.Error(), "--concurrency") {
-		t.Fatalf("--kind doc + --concurrency 应报错（doc 层不支持并发），得到：%v", err)
+	// （0 也算显式：默认就是 0，但 Changed 能区分"没给"与"给了 0"，见 2026-12-31 审查 low）
+	for _, v := range []string{"4", "0"} {
+		if _, err := runCLI(t, "vector", "build", "--db", dbPath, "--kind", "doc", "--concurrency", v,
+			"--url", "http://127.0.0.1:1", "--model", "fake"); err == nil ||
+			!strings.Contains(err.Error(), "--concurrency") {
+			t.Fatalf("--kind doc + --concurrency %s 应报错（doc 层不支持并发），得到：%v", v, err)
+		}
 	}
 	// 服务连不上：错误里要带地址（排查第一步就是确认端口）
 	_, err = runCLI(t, "vector", "build", "--db", dbPath, "--url", "http://127.0.0.1:1", "--timeout", "300ms")
