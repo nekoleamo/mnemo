@@ -187,9 +187,18 @@ func syncExportCmd() *cobra.Command {
 	return c
 }
 
+// noteSyncHash 同步认领的「内容 hash」（P5 ④ 第二判据）：正文 + 状态 + 标签。
+//
+// 为什么不用 updated_at 单判：跨机时钟漂移时「对端时间戳更大」不等于「对端内容更新」，
+// 只看时间会让旧副本把新状态盖回去。双判的口径是：hash 相同 = 同一条结论同一份内容
+// （重复导入 → dup，一位都不改、也不推进 updated_at）；hash 不同才看时间与状态。
+func noteSyncHash(n store.Note) string {
+	return store.Hash(store.Normalize(n.Text) + "\x00" + n.State + "\x00" + n.Tags)
+}
+
 func syncImportCmd() *cobra.Command {
 	var dbPath, inPath string
-	var dry bool
+	var dry, noReindex bool
 	c := &cobra.Command{
 		Use:   "import [文件]",
 		Short: "导入同步记录（只增不删；按内容认领；不复活被推翻的结论）",
@@ -216,7 +225,8 @@ func syncImportCmd() *cobra.Command {
 				defer f.Close()
 				in = f
 			}
-			var nNoteNew, nNoteDup, nNoteUpd, nNotePinnedSkip int
+			var nNoteNew, nNoteDup, nNoteUpd, nNotePinnedSkip, nNoteConflict int
+			var noteConflicts []string
 			var nFactNew, nFactDup, nFactUpd, nFactConflict, nFactDangling int
 			var nPageNew, nPageUpd, nPageSame int
 			var nQueryNew, nQueryDup, nQueryNoSession int
@@ -255,14 +265,30 @@ func syncImportCmd() *cobra.Command {
 						return err
 					}
 					if cur != nil {
-						switch {
-						case n.UpdatedAt <= cur.UpdatedAt:
+						// P5 ④（2026-12-31）：认领比较改成 updated_at + 正文 hash 双判：
+						//   - hash 相同（正文/状态/标签一字未改）⇒ 同一条结论的重复导入，dup 不互盖
+						//     （对端时钟快也没用：内容没变就不改本机任何一位、不推进 updated_at）；
+						//   - hash 不同时才看时间：时间不前进 = 时钟漂移的旧副本，不覆盖；但两侧状态
+						//     不同时留一条**冲突**（对齐事实侧 nFactConflict 口径，不静默吞掉）。
+						if noteSyncHash(n) == noteSyncHash(*cur) {
 							nNoteDup++
+							continue
+						}
+						switch {
 						case cur.Pinned:
 							// 人编辑过的条目不被对端改：这正是 pinned 的语义。
 							nNotePinnedSkip++
+						case n.UpdatedAt <= cur.UpdatedAt:
+							if n.State != "" && n.State != cur.State {
+								// 两边状态对不上但本机更新（或时间戳相同）：不盖，记账留人裁决。
+								nNoteConflict++
+								noteConflicts = append(noteConflicts, fmt.Sprintf("  - %s/%s %q：本机 %s（updated_at %d）· 对端 %s（updated_at %d）",
+									n.Project, kind, clipText(n.Text, 40), cur.State, cur.UpdatedAt, n.State, n.UpdatedAt))
+							} else {
+								nNoteDup++
+							}
 						case n.State != "" && n.State != cur.State:
-							// 状态变了：采纳（同步该干的事），但留一行报告，别静默。
+							// 状态变了且时间前进：采纳（同步该干的事），但留一行报告，别静默。
 							if !dry {
 								if err := db.UpdateNoteFromSync(cur.ID, n.State, n.Tags, n.UpdatedAt); err != nil {
 									return err
@@ -463,8 +489,8 @@ func syncImportCmd() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "%s导入完成：\n", prefix)
-			fmt.Fprintf(w, "  笔记：新增 %d、更新 %d、已存在 %d、pinned 拒改 %d\n",
-				nNoteNew, nNoteUpd, nNoteDup, nNotePinnedSkip)
+			fmt.Fprintf(w, "  笔记：新增 %d、更新 %d、已存在 %d、pinned 拒改 %d、冲突 %d\n",
+				nNoteNew, nNoteUpd, nNoteDup, nNotePinnedSkip, nNoteConflict)
 			fmt.Fprintf(w, "  事实：新增 %d（其中来源会话不在本机 %d）、否定更新 %d、已存在 %d、不复活 %d\n",
 				nFactNew, nFactDangling, nFactUpd, nFactDup, nFactConflict)
 			fmt.Fprintf(w, "  页：新增 %d、更新 %d、无需更新 %d\n", nPageNew, nPageUpd, nPageSame)
@@ -479,6 +505,23 @@ func syncImportCmd() *cobra.Command {
 			}
 			if !dry {
 				_ = db.MarkSynced(time.Now().UnixMilli())
+				// P5 ③（2026-12-31）：非 dry 导入成功后自动重索引，否则新导入的笔记
+				// text_bigram 是空的（中文 FTS 搜不到）—— 用户得记得手动 `note reindex`。
+				// --no-reindex 可关这一尾部步骤。
+				if !noReindex {
+					if n, rerr := db.ReindexNotes(); rerr != nil {
+						fmt.Fprintf(w, "  重索引失败：%v（可稍后手动 `mnemo note reindex`）\n", rerr)
+					} else {
+						fmt.Fprintf(w, "  重索引：笔记 %d 条\n", n)
+					}
+				}
+			}
+			if nNoteConflict > 0 {
+				fmt.Fprintln(w, "提示：有笔记两侧状态相反且本机不旧（对端是旧副本或时间戳相同）—— 没覆盖，需要人裁决：")
+				for _, s := range noteConflicts {
+					fmt.Fprintln(w, s)
+				}
+				fmt.Fprintln(w, "      `mnemo note ls --all` 看两边，或在对端重跑导出后再导一次。")
 			}
 			if nFactConflict > 0 {
 				fmt.Fprintln(w, "提示：有事实两侧状态相反（本机已否定、对端还是 active）—— 没复活，需要人裁决：")
@@ -495,6 +538,7 @@ func syncImportCmd() *cobra.Command {
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	f.StringVarP(&inPath, "in", "i", "-", "输入文件（默认 stdin；也可以当位置参数给）")
 	f.BoolVar(&dry, "dry", false, "只统计，不写入")
+	f.BoolVar(&noReindex, "no-reindex", false, "导入后不自动重索引笔记（默认重索引：不重算的话中文 FTS 搜不到新导的尾巴）")
 	return c
 }
 
