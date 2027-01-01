@@ -147,22 +147,29 @@ func resetCache() {
 	loaded, loadErrs = nil, nil
 }
 
+// builtinYAMLs 内置源 id → yaml 原文（唯一一份表）：BuiltinIDs / BuiltinYAML 都从它派生，
+// 新增/改名内置源只改这里（2027-01-01 债务：之前 id 列表与 switch 是两套口径）。
+var builtinYAMLs = map[string]string{
+	"pi": piYAML, "claude": claudeYAML, "codex": codexYAML, "dsh": dshYAML,
+}
+
+// BuiltinIDs 内置源 id 列表（升序，稳定顺序）：`--base` 文案/报错与内置源 id 判定共用。
+func BuiltinIDs() []string {
+	out := make([]string, 0, len(builtinYAMLs))
+	for id := range builtinYAMLs {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // BuiltinYAML 内置源的 yaml 原文（`mnemo src add --base <id>` 用它复制映射规则）。
 //
 // 为什么暴露原文而不是结构体：用户要拿到的是一份**能改**的 yaml（注释、字段顺序都在），
 // 不是一次序列化出来的等价物。
 func BuiltinYAML(id string) (string, bool) {
-	switch id {
-	case "pi":
-		return piYAML, true
-	case "claude":
-		return claudeYAML, true
-	case "codex":
-		return codexYAML, true
-	case "dsh":
-		return dshYAML, true
-	}
-	return "", false
+	y, ok := builtinYAMLs[id]
+	return y, ok
 }
 
 // Get 按 id 取源。

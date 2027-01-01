@@ -52,8 +52,8 @@ func TestNoteReviewAcceptedSampling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review: %v\n%s", err, out)
 	}
-	if n, _ := db.NoteByID(old); n.State != "accepted" {
-		t.Fatalf("y 不该改状态：%s", n.State)
+	if n, err := db.NoteByID(old); err != nil || n.State != "accepted" {
+		t.Fatalf("y 不该改状态：%+v err=%v", n, err)
 	}
 
 	// n = 作废（这一条确实该淘汰时，这是唯一动作）
@@ -61,11 +61,11 @@ func TestNoteReviewAcceptedSampling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review: %v\n%s", err, out)
 	}
-	if n, _ := db.NoteByID(old); n.State != "rejected" {
-		t.Fatalf("n 应把结论作废：%s", n.State)
+	if n, err := db.NoteByID(old); err != nil || n.State != "rejected" {
+		t.Fatalf("n 应把结论作废：%+v err=%v", n, err)
 	}
-	if n, _ := db.NoteByID(fresh); n.State != "accepted" {
-		t.Fatalf("没抽到的结论不该被动：%s", n.State)
+	if n, err := db.NoteByID(fresh); err != nil || n.State != "accepted" {
+		t.Fatalf("没抽到的结论不该被动：%+v err=%v", n, err)
 	}
 }
 

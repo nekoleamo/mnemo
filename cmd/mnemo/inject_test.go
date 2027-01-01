@@ -35,6 +35,10 @@ func TestProbeSkipReason(t *testing.T) {
 		// ③ 子代理模板头
 		{"Task: 审查范围是 HEAD~1..HEAD（若下文的 note 给了 diff 落盘路径就先 read 它）。这次改动的文件共 6 个", store.SkipTaskTemplate},
 		{"你是独立终审（第二次，不要参考任何已有结论）。审查范围是 6bd6ce6..HEAD：在仓库根执行 git diff", store.SkipTaskTemplate},
+		// ③b workflow 模板句（P3）：整句就是 agent 报告骨架，不是人问的话
+		{"严格只输出一个 ```json 对象，包含 verdict 与 findings", store.SkipTaskTemplate},
+		{"请只输出 JSON，不要解释", store.SkipTaskTemplate},
+		{"改动：x\ngate：绿\n待确认：无\n下一轮：无", store.SkipTaskTemplate},
 		// ④ 路径:行号引用
 		{"cmd/mnemo/ui_view.go: pageRevsVM:1109,", store.SkipPathRef},
 		{"- cmd/mnemo/ui_view.go: pageRevsVM:1109, pageRevVM:1142", store.SkipPathRef},
@@ -57,6 +61,8 @@ func TestProbeSkipReason(t *testing.T) {
 		"[Role definition omitted, 11666 chars total]",             // 方括号开头但不是 JSON 数组
 		"internal/store/adopt.go:45 AdoptStatsOf 里 cut 的边界是什么",     // 路径引用 + 中文提问 → 人在说话
 		"git diff 怎么用才能只看某个文件？",                                    // 含问号 → 是提问
+		"只输出 json 怎么配？",                                            // 裸「只输出」不算模板前缀（拍板 C）
+		"请只输出 JSON 的 hook 怎么配？",                                    // 问句 → 不是模板（即使带模板前缀）
 	}
 	for _, c := range drop {
 		if got := store.ProbeSkipReason(c.q); got != c.want {

@@ -75,6 +75,12 @@ USERS_URL_EXEMPT = (
 )
 
 
+def h3_home_ere(owner):
+    """H3 家目录形态的粗筛 ERE：要覆盖 home_dir_rules 两条规则的全部形态
+    （`Users[/\\]<owner>` 与 HOME_DIR 字面量，2027-01-01 债务）。"""
+    return "|".join([r"Users[\\/]" + re.escape(owner), re.escape(HOME_DIR)])
+
+
 def home_dir_rules(owner):
     """家目录形态的（名字, 正则）表：工作树第 3 条与 H3 历史扫描**共用同一份**。
 
@@ -875,7 +881,7 @@ def check_history_h3(rep, run=None):
         # grep 只做粗筛（-i 整行），判白名单用同一份 Python 正则。
         if owner:
             r = run(["git", "-c", "core.quotePath=false", "grep", "-n", "-z", "-I", "-i", "-E",
-                     r"Users[\\/]" + re.escape(owner), *revs])
+                     h3_home_ere(owner), *revs])
             scan_failed = scan_failed or r.returncode not in (0, 1)
             rules = home_dir_rules(owner)
             for rev, path, text in plan_grep_records(r.stdout):
@@ -1269,6 +1275,9 @@ def selftest():
     check_history_h3(rep, run=_fake_users_git(
         _plan("deadbeef", "docs/x.md", "实测 /Users/" + _owner + "/x")))
     want("H3：真家目录形态仍判 WARN（豁免不是整类放宽）", rep.worst() == WARN)
+    want("H3 家目录粗筛覆盖 HOME_DIR 字面量与 Users/<owner> 两种形态",
+         all(re.search(h3_home_ere(_owner), t, re.IGNORECASE)
+             for t in ("/Users/" + _owner + "/x", HOME_DIR + "/x")))
     want("module_slug 不为多层 group 丢 host",
          "/" not in module_slug().split("/")[0] and "." in module_slug().split("/")[0])
     want("密钥分流：夹具路径进 INFO、其余进 WARN（第 5 条与 H2 共用）",

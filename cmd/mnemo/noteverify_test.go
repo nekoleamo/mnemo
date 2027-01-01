@@ -163,7 +163,10 @@ func TestNoteAcceptVerifiesQuote(t *testing.T) {
 	if out, err := runCLI(t, "note", "accept", itoa(good), "--db", dbPath); err != nil {
 		t.Fatalf("accept: %v\n%s", err, out)
 	}
-	n, _ := db.NoteByID(good)
+	n, err := db.NoteByID(good)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if n.State != "accepted" || n.VerifiedAt == 0 {
 		t.Fatalf("核验通过应 accepted 且写 verified_at：state=%s verified=%d", n.State, n.VerifiedAt)
 	}
@@ -181,8 +184,8 @@ func TestNoteAcceptVerifiesQuote(t *testing.T) {
 	if !strings.Contains(out, "引文对不上来源会话") {
 		t.Fatalf("要说清是引文对不上：\n%s", out)
 	}
-	if n, _ := db.NoteByID(bad); n.State == "accepted" {
-		t.Fatal("被挡下的笔记不该变成 accepted")
+	if n, err := db.NoteByID(bad); err != nil || n.State == "accepted" {
+		t.Fatalf("被挡下的笔记不该变成 accepted：%+v err=%v", n, err)
 	}
 
 	// ③ --force → 接受但记成未核验
@@ -227,7 +230,10 @@ func TestNoteVerifyRecheck(t *testing.T) {
 	if !strings.Contains(out, "已核验 1 条") {
 		t.Fatalf("应核验 1 条：\n%s", out)
 	}
-	n, _ := db.NoteByID(id)
+	n, err := db.NoteByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if n.VerifiedAt == 0 {
 		t.Fatal("没写回 verified_at")
 	}

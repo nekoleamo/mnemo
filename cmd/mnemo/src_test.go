@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nekoleamo/mnemo/adapters/sources"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -66,5 +67,44 @@ func TestSrcDisableEnable(t *testing.T) {
 	// 未知源：报错并列出可用的
 	if _, err := runCLI(t, "src", "disable", "nope", "--db", dbPath); err == nil {
 		t.Fatal("未知源应报错")
+	}
+}
+
+// TestBuiltinSourceIDsMatchYAML builtinSourceIDs / BuiltinIDs 与 BuiltinYAML 的 case 必须同一批：
+// 新增或改名内置源时 --base 的帮助文案/报错不能静默漂移（2027-01-01 债务）。
+func TestBuiltinSourceIDsMatchYAML(t *testing.T) {
+	ids := builtinSourceIDs
+	if len(ids) == 0 {
+		t.Fatal("builtinSourceIDs 为空")
+	}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] {
+			t.Fatalf("builtinSourceIDs 有重复：%q", id)
+		}
+		seen[id] = true
+		if !isBuiltinSourceID(id) {
+			t.Fatalf("builtinSourceIDs 列了 %q 但 BuiltinYAML 没有它", id)
+		}
+	}
+	// 双向比对：sources.BuiltinIDs（由 builtinYAMLs 派生）与 builtinSourceIDs 必须同一批
+	got := map[string]bool{}
+	for _, id := range sources.BuiltinIDs() {
+		got[id] = true
+		if !seen[id] {
+			t.Fatalf("BuiltinIDs 的 %q 不在 builtinSourceIDs 里", id)
+		}
+		if _, ok := sources.BuiltinYAML(id); !ok {
+			t.Fatalf("BuiltinIDs 的 %q 没有对应 yaml", id)
+		}
+	}
+	for _, id := range ids {
+		if !got[id] {
+			t.Fatalf("builtinSourceIDs 列了 %q 但 BuiltinIDs 没有它", id)
+		}
+	}
+	// 非内置 id 不算
+	if isBuiltinSourceID("nope") {
+		t.Fatal("未知 id 不该算内置源")
 	}
 }

@@ -318,8 +318,14 @@ func TestFactOpsFourOutcomes(t *testing.T) {
 	}
 
 	// 3) update 换回同一句 → noop（不该白记一条历史）
-	db, _ = store.Open(dbPath)
-	cur, _ := db.ListFacts("", "", 10)
+	db, err = store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err := db.ListFacts("", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db.Close()
 	out = factOpsImport(t, dbPath, exportPath,
 		fmt.Sprintf(`{"ops":[{"op":"update","target_id":%d,"claim":"构建必须走 local/sandbox-run.sh","event":%d}]}`, cur[0].ID, evID), sid)
@@ -368,8 +374,14 @@ func TestFactOpsFourOutcomes(t *testing.T) {
 	if !strings.Contains(out, "构建必须走 local/sandbox-run.sh") {
 		t.Fatalf("被 delete 的事实应能在 --state invalid 里复查：\n%s", out)
 	}
-	db, _ = store.Open(dbPath)
-	final, _ := db.ListFacts("", "", 20)
+	db, err = store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	final, err := db.ListFacts("", "", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db.Close()
 	if len(final) != 1 || final[0].Subject != "老模板" {
 		t.Fatalf("最终应只剩老模板一条 active：%+v", final)
@@ -392,7 +404,10 @@ func TestFactOpsCrossProjectTarget(t *testing.T) {
 	if _, _, _, err := db.UpsertFacts([]store.Fact{{Project: "/tmp/other-project", Subject: "构建", Claim: "走 make"}}); err != nil {
 		t.Fatal(err)
 	}
-	others, _ := db.ListFacts("/tmp/other-project", "", 5)
+	others, err := db.ListFacts("/tmp/other-project", "", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db.Close()
 	if len(others) != 1 {
 		t.Fatalf("前置：别的项目应有 1 条：%+v", others)

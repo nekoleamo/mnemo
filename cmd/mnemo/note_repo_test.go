@@ -119,7 +119,10 @@ func TestNoteRepoStatusAndImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	notes, _ := db.ListNotes("", "", "", 10)
+	notes, err := db.ListNotes("", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(notes) != 2 {
 		t.Fatalf("库里应有 2 条，实际 %d", len(notes))
 	}

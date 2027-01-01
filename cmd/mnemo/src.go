@@ -306,8 +306,9 @@ func yamlString(s string) string {
 	return b.String()
 }
 
-// builtinSourceIDs 内置源 id（与 sources.BuiltinYAML 支持的取值同一批）：--base 文案/报错
-// 与内置源 id 判定共用，新增内置源时只改这一处。
+// builtinSourceIDs 内置源 id（展示顺序：pi 是默认值排首）：--base 文案/报错与内置源 id 判定
+// 共用。唯一真相在 sources.builtinYAMLs（sources.BuiltinIDs 由它派生）；本表只定文案顺序，
+// 两者是否同一批由 src_test.go 的 TestBuiltinSourceIDsMatchYAML 钉住。
 var builtinSourceIDs = []string{"pi", "claude", "codex", "dsh"}
 
 // isBuiltinSourceID 是否内置源 id（pi / claude / codex / dsh，与 --base 的取值同一批）。

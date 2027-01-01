@@ -218,7 +218,7 @@ END;
 CREATE TABLE IF NOT EXISTS sync_tombstones (
   project    TEXT NOT NULL,                 -- 认领键①：notes.project（AddNote 归一化后的值）
   kind       TEXT NOT NULL,                 -- 认领键②：notes.kind
-  text       TEXT NOT NULL,                 -- 原文（导出/人查用）；认领键③=text_hash=Hash(Normalize(text))，导入侧 text 精确匹配落空回退 hash
+  text       TEXT NOT NULL,                 -- 恒 ''（P5①：被删正文不入库，写/清两路都只落 text_hash）；认领键③=text_hash=Hash(Normalize(text))
   text_hash  TEXT NOT NULL,                 -- Hash(Normalize(text))：跨机比对判据（PRIMARY KEY 用它，不用 text）
   deleted_at INTEGER NOT NULL,              -- 删除时刻（ms）；export --since 按它切
   PRIMARY KEY (project, kind, text_hash)
@@ -234,6 +234,9 @@ CREATE TABLE inject_log (
   bytes        INTEGER NOT NULL,
   items_json   TEXT                         -- 注入了哪些条目（用于"为什么"面板）
 );
+-- InjectSeqFor 每轮注入按 session 计数（`#m:<sid>:<seq>`）；没这条索引 COUNT(*) 会全表扫。
+-- 存量库（v26）由 adopt.go 的 ensureInjectLogSessionIndex 幂等补建（同名索引 → no-op）。
+CREATE INDEX IF NOT EXISTS ix_inject_log_session ON inject_log(session_id);
 
 CREATE TABLE query_log (
   id         INTEGER PRIMARY KEY,

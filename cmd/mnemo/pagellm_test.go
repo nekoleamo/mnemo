@@ -128,7 +128,10 @@ func TestPageLLMImportAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, _ := db.PageByID(firstID)
+	before, err := db.PageByID(firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	db.Close()
 
 	outPath := filepath.Join(t.TempDir(), "pages.out.jsonl")
@@ -165,18 +168,27 @@ func TestPageLLMImportAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	after, _ := db.PageByID(firstID)
+	after, err := db.PageByID(firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(after.ContentMD, member) || !strings.Contains(after.ContentMD, "离线批处理") {
 		t.Fatalf("采用的页应换成模型正文 + 页脚：\n%s", after.ContentMD)
 	}
 	if after.Revision <= before.Revision {
 		t.Fatalf("回写要留 revision 历史（%d → %d）", before.Revision, after.Revision)
 	}
-	second, _ := db.PageByID(secondID)
+	second, err := db.PageByID(secondID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(second.ContentMD, "零模型抽取生成") {
 		t.Fatalf("没标来源的页应保留抽取式正文：\n%s", second.ContentMD)
 	}
-	manual, _ := db.PageByID(manualID)
+	manual, err := db.PageByID(manualID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(manual.ContentMD, "人写的正文") {
 		t.Fatalf("人工页被模型覆盖了：\n%s", manual.ContentMD)
 	}

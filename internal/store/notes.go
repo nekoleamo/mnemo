@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-
-	"github.com/nekoleamo/mnemo/internal/project"
 )
 
 // 显式记忆（notes）：人写 / 模型提议的短文本。
@@ -97,10 +95,7 @@ func (d *DB) AddNote(n Note) (int64, error) {
 	if text == "" {
 		return 0, fmt.Errorf("笔记文本不能为空")
 	}
-	if n.Project == "" {
-		n.Project = "*"
-	}
-	// B0（v14）：写路径统一过 Normalize。
+	// B0（v14）：写路径统一过 NormalizeNoteProject（与同步导入/墓碑认领同一份口径）。
 	//
 	// 为什么在这里而不是各个调用方：这道口子以前**没接上**（`project.Normalize` 只被
 	// timeline / synth rules / mcp / cluster 四处用），于是 notes/facts/cards 存的是裸路径，
@@ -110,12 +105,7 @@ func (d *DB) AddNote(n Note) (int64, error) {
 	// **例外：`scope='repo'` 不归一**。仓库内记忆（`.mnemo/memory.jsonl`）的 project 存的是
 	// 仓库根的**绝对路径**，它同时是"这条结论属于哪个仓库"的定位键（note.go 里 `project = repoRoot`）；
 	// 归一成目录名会让两个同名仓库的仓库记忆混成一份。
-	if n.Scope != "repo" {
-		n.Project = project.Normalize(n.Project)
-	}
-	if n.Project == "" {
-		n.Project = "*"
-	}
+	n.Project = NormalizeNoteProject(n.Project, n.Scope)
 	if n.Scope == "" {
 		n.Scope = "local"
 	}

@@ -192,10 +192,10 @@ var injectLogIdxOnce sync.Map // *DB -> struct{}
 
 // ensureInjectLogSessionIndex 给 inject_log(session_id) 补幂等索引。
 //
-// 为什么要补：InjectSeqFor 每轮注入都按 session 计数，而 schema.sql（v26）还没给
-// inject_log 建 session_id 索引，COUNT(*) 会全表扫 inject_log。写句柄在时补一条
-// CREATE INDEX IF NOT EXISTS（schema.sql 补上同名索引后这里就是 no-op）；只读句柄
-// （OpenRead）补不了，按原查询走。失败不致命：seq 只服务可读性，不能把注入搞挂。
+// 为什么要补：InjectSeqFor 每轮注入都按 session 计数，COUNT(*) 会全表扫 inject_log。
+// schema.sql 已写同名索引（新库直接有），但存量 v26 库不会再跑 repairSchemaRaw，所以写句柄在时
+// 补一条 CREATE INDEX IF NOT EXISTS 兑底（新库/已补过 → no-op）；只读句柄（OpenRead）补不了，
+// 按原查询走。失败不致命：seq 只服务可读性，不能把注入搞挂。
 func (d *DB) ensureInjectLogSessionIndex() {
 	if d.w == nil {
 		return

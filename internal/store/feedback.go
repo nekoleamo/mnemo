@@ -353,7 +353,8 @@ func ProbeSkipReason(q string) string {
 // 会被误拦 —— 只保留「严格只输出 / 请只输出」两个模板前缀。
 func isWorkflowTemplate(s string) bool {
 	// 「严格只输出一个 ```json …」/「请只输出 JSON，不要解释」
-	if strings.HasPrefix(s, "严格只输出") || strings.HasPrefix(s, "请只输出") {
+	// 问句（带？/?）不算模板：真人也会以「请只输出 JSON 怎么配？」开头提问（2027-01-01 债务）。
+	if (strings.HasPrefix(s, "严格只输出") || strings.HasPrefix(s, "请只输出")) && !strings.ContainsAny(s, "？?") {
 		low := strings.ToLower(s)
 		if strings.Contains(low, "json") || strings.Contains(s, "```") {
 			return true

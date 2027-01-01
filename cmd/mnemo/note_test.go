@@ -451,8 +451,8 @@ func TestMaintainPromotesNotes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db2.Close()
-	if got, _ := db2.ListNotes("", "", "provisional", 10); len(got) != 0 {
-		t.Fatalf("provisional 应已清空：%d", len(got))
+	if got, err := db2.ListNotes("", "", "provisional", 10); err != nil || len(got) != 0 {
+		t.Fatalf("provisional 应已清空：%d（err=%v）", len(got), err)
 	}
 }
 
