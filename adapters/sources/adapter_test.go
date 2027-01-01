@@ -696,7 +696,7 @@ cases:
 // compaction/summary 行按 dsh 核心内置压缩事件的形状构造（本机会话尚无压缩记录）：
 // {"type":"compaction/summary","seq":N,"time":<ms>,"data":{"summary":…,"shadowedSeqs":[…]}}。
 var dshFixtureReal = []string{
-	`{"type":"session","version":2,"id":"session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1","createdAt":1787785225944,"cwd":"/Users/nekoleamo/Downloads","isSeeded":false,"delegationDepth":0,"agentPreset":"standard"}`,
+	`{"type":"session","version":2,"id":"session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1","createdAt":1787785225944,"cwd":"/Users/demo/Downloads","isSeeded":false,"delegationDepth":0,"agentPreset":"standard"}`,
 	`{"type":"session/end-seed","seq":3,"time":1788027663992,"data":{}}`,
 	`{"type":"turn/start","seq":5,"time":1788662776647,"data":{"turn":1}}`,
 	`{"type":"user/message","seq":8,"time":1788662776670,"data":{"content":[{"type":"text","text":"你好"}],"source":{"kind":"user","rpcId":"0b260158-cd5c-4ff4-8e51-39879c4faa4d","clientTimeZone":"Asia/Shanghai"},"role":"user","id":"666e14d5-d0e8-44ab-83cc-cbeef1fb57df"},"surfaceOp":"append"}`,
@@ -746,7 +746,7 @@ func TestDshAdapter(t *testing.T) {
 	if err := db.R().QueryRow(`SELECT id, harness, COALESCE(cwd,''), started_at FROM sessions`).Scan(&sid, &harness, &cwd, &created); err != nil {
 		t.Fatal(err)
 	}
-	if sid != "session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1" || harness != "dsh" || cwd != "/Users/nekoleamo/Downloads" || created != 1787785225944 {
+	if sid != "session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1" || harness != "dsh" || cwd != "/Users/demo/Downloads" || created != 1787785225944 {
 		t.Fatalf("会话头解析不对: id=%q harness=%q cwd=%q started_at=%d", sid, harness, cwd, created)
 	}
 	var summaryN int
