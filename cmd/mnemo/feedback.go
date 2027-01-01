@@ -265,9 +265,9 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 			//
 			// 为什么默认不开：adopt 是**统计命令**，在别人的机器上随手一动就写库（新会话/新事件）。
 			// 只有显式传参才走采集，不传 = 零写操作（单测钉住这条）。
-			var badFiles []string
+			var reindexRes adoptReindexResult
 			if reindex {
-				badFiles = runAdoptReindex(db, out, asJSON, since, hook)
+				reindexRes = runAdoptReindex(db, out, asJSON, since, hook)
 			}
 			st, err := db.AdoptStatsOf(since, minAge.Milliseconds(), detail, hook)
 			if err != nil {
@@ -276,11 +276,16 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 			if asJSON {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
-				// AdoptStats 字段原样展开；预索引遇到的坏文件另开 bad_files 字段（不丢信号）
+				// AdoptStats 字段原样展开；预索引的坏文件/失败/跳过各自显式成字段：
+				// 未跑 --reindex 时它们为 null，跑过则至少是 []，机器消费方不会把
+				// 「预索引失败」误读成「预索引成功且无坏文件」（不丢信号）。
 				return enc.Encode(struct {
 					store.AdoptStats
-					BadFiles []string `json:"bad_files,omitempty"`
-				}{st, badFiles})
+					Reindexed       bool     `json:"reindexed"`
+					BadFiles        []string `json:"bad_files"`
+					PreindexErrors  []string `json:"preindex_errors"`
+					PreindexSkipped []string `json:"preindex_skipped"`
+				}{st, reindex, reindexRes.BadFiles, reindexRes.Errors, reindexRes.Skipped})
 			}
 			if st.Injects == 0 {
 				fmt.Fprintf(out, "近 %d 天没有注入记录\n", days)
@@ -334,38 +339,54 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 // 为什么不自己做"按会话 id 找 transcript"：采集源的登记就是唯一可信的真相（maintain 用的
 // 也是它）。实测近 14 天 61 个未索引会话，两个已登记根目录里**一个都找不到**——
 // 那说明缺的是采集时机（transcript 在采集前就被清了），不是缺一个补采按钮。
-// 返回值是预索引中遇到的坏文件告警（--json 时并入输出，不静默跳过）。
-func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook string) []string {
+// 返回值把预索引的信号全部带出来：坏文件（bad_files）、失败（preindex_errors）、
+// 停用跳过（preindex_skipped）。--json 时并入输出，人类文本走 out，非人类输出也不静默。
+type adoptReindexResult struct {
+	BadFiles []string
+	Errors   []string
+	Skipped  []string
+}
+
+func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook string) adoptReindexResult {
+	// 跑过 --reindex 就返回非 nil 切片：JSON 里 []（跑过无信号）与 null（没跑）可区分。
+	res := adoptReindexResult{BadFiles: []string{}, Errors: []string{}, Skipped: []string{}}
 	before, err := db.NotIndexedSessions(since, hook)
 	if err != nil {
+		msg := fmt.Sprintf("预索引：读未索引会话失败（%v），跳过", err)
+		res.Errors = append(res.Errors, msg)
 		if !asJSON {
-			fmt.Fprintf(out, "预索引：读未索引会话失败（%v），跳过\n\n", err)
+			fmt.Fprintf(out, "%s\n\n", msg)
 		}
-		return nil
+		return res
 	}
 	srcs, err := db.SourcesAll()
 	if err != nil {
+		msg := fmt.Sprintf("预索引：读采集源登记失败（%v），跳过", err)
+		res.Errors = append(res.Errors, msg)
 		if !asJSON {
-			fmt.Fprintf(out, "预索引：读采集源登记失败（%v），跳过\n\n", err)
+			fmt.Fprintf(out, "%s\n\n", msg)
 		}
-		return nil
+		return res
 	}
 	var events, sessions int
-	var badFiles []string
 	for _, s := range srcs {
 		if s.Kind != "jsonl" {
 			continue
 		}
 		if !s.Enabled {
+			msg := fmt.Sprintf("源 %s 已停用，跳过", s.ID)
+			res.Skipped = append(res.Skipped, msg)
 			if !asJSON {
-				fmt.Fprintf(out, "  源 %s 已停用，跳过\n", s.ID)
+				fmt.Fprintf(out, "  %s\n", msg)
 			}
 			continue
 		}
 		st, err := runIndexSource(db, s.ID, s.Root)
 		if err != nil {
+			msg := fmt.Sprintf("源 %s 索引失败：%v（继续）", s.ID, err)
+			res.Errors = append(res.Errors, msg)
 			if !asJSON {
-				fmt.Fprintf(out, "  源 %s 索引失败：%v（继续）\n", s.ID, err)
+				fmt.Fprintf(out, "  %s\n", msg)
 			}
 			continue
 		}
@@ -376,19 +397,21 @@ func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook
 				s.ID, st.Files, st.Skipped, st.Sessions, st.Events)
 			printBadFiles(out, st)
 		}
-		badFiles = append(badFiles, badFileWarnings(s.ID, st)...)
+		res.BadFiles = append(res.BadFiles, badFileWarnings(s.ID, st)...)
 	}
 	after, err := db.NotIndexedSessions(since, hook)
 	if err != nil {
 		after = before
-		fmt.Fprintf(os.Stderr, "预索引：统计未索引会话失败（%v），「救回」数字不可信\n", err)
+		msg := fmt.Sprintf("预索引：统计未索引会话失败（%v），「救回」数字不可信", err)
+		res.Errors = append(res.Errors, msg)
+		fmt.Fprintln(os.Stderr, msg)
 	}
 	if !asJSON {
 		fmt.Fprintf(out, "预索引完成：新增会话 %d / 事件 %d · 未索引 %d → %d（救回 %d 个会话）\n",
 			sessions, events, len(before), len(after), len(before)-len(after))
 		fmt.Fprintln(out, "　　还留在「未索引」的那些，是 transcript 不在任何登记源根里（被清理、在别的机器上，或所在源已停用——启用后可救回）。")
 	}
-	return badFiles
+	return res
 }
 
 // printAdoptFunnel 六级漏斗：注入 → 带归属 → 已索引 → 带片段 → 有新事件 → 采纳。

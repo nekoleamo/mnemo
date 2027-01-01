@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -174,6 +176,169 @@ func TestAdoptReindex(t *testing.T) {
 	}
 	if !strings.Contains(out, "采纳率 1 / 1 = 100%") {
 		t.Fatalf("补进来的事件里有判别片段，应判为采纳：\n%s", out)
+	}
+}
+
+// TestAdoptReindexJSONSignals `--json --reindex` 的非人类出口：坏文件进 bad_files，
+// 且「没跑 --reindex」（null）与「跑过但无坏文件」（[]）可区分。
+func TestAdoptReindexJSONSignals(t *testing.T) {
+	dbPath, sessionsRoot := fixtureDB(t)
+
+	out, err := runCLI(t, "feedback", "adopt", "--db", dbPath, "--days", "3650", "--min-age", "0", "--json")
+	if err != nil {
+		t.Fatalf("adopt --json: %v\n%s", err, out)
+	}
+	var plain map[string]any
+	if err := json.Unmarshal([]byte(out), &plain); err != nil {
+		t.Fatalf("adopt --json 不是纯 JSON: %v\n%s", err, out)
+	}
+	if v, ok := plain["reindexed"]; !ok || v != false {
+		t.Fatalf("没跑 --reindex 时 reindexed 应为 false: %v", plain["reindexed"])
+	}
+	if v, ok := plain["bad_files"]; !ok || v != nil {
+		t.Fatalf("没跑 --reindex 时 bad_files 应为显式 null: %v", plain["bad_files"])
+	}
+
+	// 悬空软链：Stat 失败计入 BadFiles（不改游标），走 badFileWarnings 出口
+	bad := filepath.Join(sessionsRoot, "bad-01.jsonl")
+	if err := os.Symlink(filepath.Join(sessionsRoot, "不存在"), bad); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, "feedback", "adopt", "--db", dbPath, "--days", "3650", "--min-age", "0", "--json", "--reindex")
+	if err != nil {
+		t.Fatalf("adopt --json --reindex: %v\n%s", err, out)
+	}
+	var res struct {
+		Reindexed       bool     `json:"reindexed"`
+		BadFiles        []string `json:"bad_files"`
+		PreindexErrors  []string `json:"preindex_errors"`
+		PreindexSkipped []string `json:"preindex_skipped"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("adopt --json --reindex 不是纯 JSON: %v\n%s", err, out)
+	}
+	if !res.Reindexed {
+		t.Fatalf("跑了 --reindex 应标 reindexed=true: %s", out)
+	}
+	if !strings.Contains(strings.Join(res.BadFiles, "|"), "坏文件 1") {
+		t.Fatalf("坏文件信号必须进 bad_files: %v\n%s", res.BadFiles, out)
+	}
+	if len(res.PreindexErrors) != 0 {
+		t.Fatalf("正常预索引不该有 preindex_errors: %v", res.PreindexErrors)
+	}
+	if !strings.Contains(out, `"bad_files": [`) || !strings.Contains(out, `"preindex_errors": []`) {
+		t.Fatalf("跑过 --reindex 时信号字段应是显式数组（不是 null/缺省）:\n%s", out)
+	}
+}
+
+// TestAdoptReindexJSONErrors 预索引失败在 --json 模式下不能静默：
+// 单源 runIndexSource 失败 + NotIndexedSessions/SourcesAll 失败都要落进 preindex_errors。
+func TestAdoptReindexJSONErrors(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 登记一个 jsonl 源但不给可用适配器 id → runIndexSource 报「暂不支持的源」
+	if err := db.UpsertSource(store.Source{ID: "bogus", Kind: "jsonl", Root: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "feedback", "adopt", "--db", dbPath, "--days", "3650", "--min-age", "0", "--json", "--reindex")
+	if err != nil {
+		t.Fatalf("adopt --json --reindex: %v\n%s", err, out)
+	}
+	var res struct {
+		PreindexErrors []string `json:"preindex_errors"`
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("adopt --json --reindex 不是纯 JSON: %v\n%s", err, out)
+	}
+	joined := strings.Join(res.PreindexErrors, "|")
+	if !strings.Contains(joined, "暂不支持的源") || !strings.Contains(joined, "bogus") {
+		t.Fatalf("单源索引失败必须进 preindex_errors: %v\n%s", res.PreindexErrors, out)
+	}
+
+	// 读未索引会话失败：关库后直接调 runAdoptReindex，asJSON 时 out 不写人类文本但错误要返回
+	dbClosed, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dbClosed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	r1 := runAdoptReindex(dbClosed, &buf, true, 0, "")
+	if !strings.Contains(strings.Join(r1.Errors, "|"), "读未索引会话失败") {
+		t.Fatalf("NotIndexedSessions 失败要进 Errors: %v", r1.Errors)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("asJSON 时不该往 out 写人类文本: %q", buf.String())
+	}
+
+	// 读采集源登记失败：删掉 sources 表（NotIndexedSessions 仍能跑）
+	db2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if _, err := db2.W().Exec(`PRAGMA foreign_keys=OFF`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db2.W().Exec(`DROP TABLE sources`); err != nil {
+		t.Fatal(err)
+	}
+	var buf2 strings.Builder
+	r2 := runAdoptReindex(db2, &buf2, true, 0, "")
+	if !strings.Contains(strings.Join(r2.Errors, "|"), "读采集源登记失败") {
+		t.Fatalf("SourcesAll 失败要进 Errors: %v", r2.Errors)
+	}
+	if buf2.Len() != 0 {
+		t.Fatalf("asJSON 时不该往 out 写人类文本: %q", buf2.String())
+	}
+}
+
+// TestSetupFirstIndexBadFileWarning setup 首索引遇坏文件：人类输出打印、--json 进 warnings。
+func TestSetupFirstIndexBadFileWarning(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MNEMO_AUTODETECT", "0")
+	dbPath := filepath.Join(home, "db", "mnemo.db")
+	sess := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(sess, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", sess, "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	// 悬空软链：首索引 Stat 失败计入 BadFiles（游标不动，下一轮重试）
+	if err := os.Symlink(filepath.Join(sess, "不存在"), filepath.Join(sess, "bad-01.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "setup", "--db", dbPath, "--no-mcp", "--no-hook")
+	if err != nil {
+		t.Fatalf("setup: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "坏文件 1") {
+		t.Fatalf("setup 人类输出应打印坏文件告警:\n%s", out)
+	}
+
+	cmd := rootCmd()
+	var outBuf, errBuf bytes.Buffer
+	cmd.SetOut(&outBuf)
+	cmd.SetErr(&errBuf)
+	cmd.SetArgs([]string{"setup", "--db", dbPath, "--json", "--no-mcp", "--no-hook"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("setup --json: %v\n%s", err, errBuf.String())
+	}
+	var rep setupReport
+	if err := json.Unmarshal(outBuf.Bytes(), &rep); err != nil {
+		t.Fatalf("setup --json 不是纯 JSON: %v\n%s", err, outBuf.String())
+	}
+	if !strings.Contains(strings.Join(rep.Warnings, "|"), "坏文件 1") {
+		t.Fatalf("setup --json 的 warnings 必须带坏文件告警: %v\n%s", rep.Warnings, outBuf.String())
 	}
 }
 
