@@ -39,7 +39,8 @@
   逐条路径（`--json` 进 `bad_files`/`preindex_errors`/`preindex_skipped`）；`maintain` 报摘要条数；
   `feedback gaps` 过滤 agent 固定报告模板句（`严格只输出…json`、四段收尾骨架）。
 - **文档与工具**：`docs/环境变量.md` 补 `MNEMO_INJECT_AUTO`/`MNEMO_INJECT_AUTO_N` 与钩子升号约定；
-  `docs/命令参考.md` 补 `dsh` 源；`scripts/precheck-public.py` 公开预检加固。
+  `docs/命令参考.md` 补 `dsh` 源；`scripts/precheck-public.py` 公开预检加固；
+  基线按 v0.5.19 开发构建重钉（10 套 × 2 档，schema v26），体积承诺对齐 dist 实测（18.1 / 19.5 MiB）。
 
 ## v0.5.18 · 2026-12-31
 
