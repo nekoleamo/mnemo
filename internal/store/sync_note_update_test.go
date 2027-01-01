@@ -133,3 +133,42 @@ func TestImportTombstoneFallsBackToHash(t *testing.T) {
 		t.Fatalf("笔记应已被删：%+v %v", cur, err)
 	}
 }
+
+// TestUpdateNoteProjectNormalized `note edit --project` 的写入口径与 AddNote / 同步导入同一份
+// （NormalizeNoteProject）：非 repo 作用域走 project.Normalize，scope='repo' 的仓库记忆保留
+// 绝对路径（定位键），否则认领键分叉会让墓碑拦截/同步认领落空（2027-01-01 债务）。
+func TestUpdateNoteProjectNormalized(t *testing.T) {
+	db := newNoteDB(t)
+	proj := func(id int64) string {
+		t.Helper()
+		var p string
+		if err := db.R().QueryRow(`SELECT project FROM notes WHERE id = ?1`, id).Scan(&p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	id, err := db.AddNote(Note{Project: "demo", Kind: "fact", Text: "改项目口径"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := "/Users/someone/Documents/Working/mnemo"
+	if ok, err := db.UpdateNote(id, NotePatch{Project: raw}); err != nil || !ok {
+		t.Fatalf("UpdateNote: ok=%v err=%v", ok, err)
+	}
+	if got, want := proj(id), NormalizeNoteProject(raw, "local"); got != want {
+		t.Fatalf("UpdateNote 的 project 应与 AddNote 同口径：%q，期望 %q", got, want)
+	}
+	rid, err := db.AddNote(Note{Project: "/tmp/repo", Scope: "repo", Kind: "fact", Text: "仓库记忆"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.UpdateNote(rid, NotePatch{Project: raw}); err != nil || !ok {
+		t.Fatalf("UpdateNote(repo): ok=%v err=%v", ok, err)
+	}
+	if got := proj(rid); got != raw {
+		t.Fatalf("scope=repo 的笔记改 project 不该归一：%q", got)
+	}
+	if ok, err := db.UpdateNote(9999, NotePatch{Project: "x"}); err != nil || ok {
+		t.Fatalf("不存在的 id 应返回 false：ok=%v err=%v", ok, err)
+	}
+}

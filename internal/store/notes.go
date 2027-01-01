@@ -174,6 +174,20 @@ func (d *DB) UpdateNote(id int64, p NotePatch) (bool, error) {
 	}
 	sets := []string{"updated_at = ?"}
 	args := []any{NowMS()}
+	if strings.TrimSpace(p.Project) != "" {
+		// 改 project 与 AddNote / 同步导入 / 墓碑认领同一口径（NormalizeNoteProject）：
+		// scope='repo' 的笔记（仓库记忆）不归一（绝对路径是定位键），其余走 project.Normalize。
+		// 不归一的话认领键分叉：墓碑拦截/复活判定与同步导入都会对这条笔记落空。
+		var scope string
+		err := d.R().QueryRow(`SELECT COALESCE(scope,'') FROM notes WHERE id = ?`, id).Scan(&scope)
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		p.Project = NormalizeNoteProject(p.Project, scope)
+	}
 	if strings.TrimSpace(p.Text) != "" {
 		text := strings.TrimSpace(p.Text)
 		// 改正文时把旧正文留一版：改写（note refine）之后 review 要能看出改了什么。

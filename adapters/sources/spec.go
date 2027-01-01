@@ -153,7 +153,8 @@ var builtinYAMLs = map[string]string{
 	"pi": piYAML, "claude": claudeYAML, "codex": codexYAML, "dsh": dshYAML,
 }
 
-// BuiltinIDs 内置源 id 列表（升序，稳定顺序）：`--base` 文案/报错与内置源 id 判定共用。
+// BuiltinIDs 内置源 id 列表（由 builtinYAMLs 派生，升序）：供 src_test.go 钉住与
+// cmd/mnemo 的 builtinSourceIDs（--base 文案顺序）同一批；--base 的 id 判定走 BuiltinYAML。
 func BuiltinIDs() []string {
 	out := make([]string, 0, len(builtinYAMLs))
 	for id := range builtinYAMLs {

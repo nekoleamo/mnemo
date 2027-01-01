@@ -236,3 +236,33 @@ func TestNormalizeEntry(t *testing.T) {
 		}
 	}
 }
+
+// TestProbeSkipWorkflowTemplate 模板句判据的收窄行为要钉住（2027-01-01 债务）：
+//   - 只留「严格只输出 / 请只输出」两个模板前缀，裸「只输出」不算模板（真人提问会被误拦）；
+//   - 问句（带？/?）即使带模板前缀也不算模板；
+//   - 四段收尾骨架（改动/gate/待确认/下一轮）照旧判模板。
+func TestProbeSkipWorkflowTemplate(t *testing.T) {
+	drop := []string{
+		"严格只输出一个 ```json 对象，包含 verdict 与 findings",
+		"请只输出 JSON，不要解释",
+		"改动：x\ngate：绿\n待确认：无\n下一轮：无",
+	}
+	for _, q := range drop {
+		if got := ProbeSkipReason(q); got != SkipTaskTemplate {
+			t.Fatalf("应判模板（%s）：%q 得到 %q", SkipTaskTemplate, q, got)
+		}
+	}
+	keep := []string{
+		"只输出 json 怎么配？",
+		"请只输出 JSON 的 hook 怎么配？",
+		"只输出 json 怎么配",
+	}
+	for _, q := range keep {
+		if got := ProbeSkipReason(q); got == SkipTaskTemplate {
+			t.Fatalf("不该判模板：%q 得到 %q", q, got)
+		}
+	}
+	if isWorkflowTemplate("只输出 json 怎么配") {
+		t.Fatal("裸「只输出」前缀不该再算模板")
+	}
+}
