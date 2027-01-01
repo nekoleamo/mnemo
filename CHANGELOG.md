@@ -7,6 +7,40 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## v0.5.19 · 2027-01-01
+
+发布说明：`docs/releases/v0.5.19.md`。**schema 从 v25 升到 v26**（`events_trgm` 谓词扩到 `kind IN ('tool_result','summary')`，打开旧库自动重灌）——
+这一版把压缩摘要接进采集与召回、新增内置 `dsh` 采集源与 Claude Code 压缩后重注入，
+补上跨机同步的删除传播（墓碑），并让坏文件/预索引信号不再静默。
+
+- **压缩摘要入库与召回（schema v26）**：内置源把压缩摘要统一入库为 `kind=summary`（`role=system`，
+  与同会话原文同 family，不 `++turn`）——Claude Code 认 `isCompactSummary: true` 的 user 行
+  （`type:summary` 的 `/resume` 标题摘要仍零入库）、Codex 认 `{"type":"compacted","payload":{"message":…}}`、
+  pi 的 compaction 行照旧。`events_trgm` 谓词扩为「≤500 字符 ∪ kind IN ('tool_result','summary')」，
+  超 500 字摘要也能走子串路，存量库一次性重灌；超 `InlineMax`（2 KB）的摘要全文进 `event_blobs`。
+  同族摘要折叠（摘要排前、其余同族命中折叠进 `family_summary_fold`，随 `MNEMO_FAMILY_EXPAND=0` 回退）。
+- **新采集源 `dsh`（DeepSeek Harness）**：`~/.dsh/sessions/**/session*.zstd`，事件溯源 jsonl +
+  zstd 流式解压（`compression: zstd`），采消息与 `compaction/summary` 摘要事件（`source.kind=plugin`
+  的 runtime-context 快照不落库）；声明式源规格新增 `compression` / `require_cases` / `path_keys`；
+  新增 `docs/适配矩阵.md`（各 harness 会话格式/压缩形态/可采集性/重注入通道）。
+- **Claude Code 压缩后重注入**：`mnemo inject --hook session_start` 输出
+  `hookSpecificOutput.additionalContext` JSON 信封，事件无 prompt 时取最后一条真实用户话当查询；
+  `mnemo setup` 装双钩子（`UserPromptSubmit` 每轮 + `SessionStart` matcher=compact），
+  命令路径含空格/引号自动单引号转义。
+- **注入记账与实验开关**：带会话的注入在块末尾追加判别锚 `#m:<会话短id>:<seq>`（`InjectKeys`
+  预留槽位），adopt 分母不再随渲染格式漂移；钩子模板升号 `mnemo-hook-version: 8`；
+  新增 `MNEMO_INJECT_AUTO=1`（默认关）连续 `MNEMO_INJECT_AUTO_N`（默认 5）轮 0 采纳自动把预算
+  1200 B 降到 600 B。
+- **跨机删除传播（sync 墓碑）**：新增 `sync_tombstones` 表（project/kind/正文 hash + 删除时间，
+  **不留正文**）；`note rm`/`forget` 硬删写墓碑，`sync export` 默认带 `tombstone` 类；
+  `sync import` 不复活同认领键笔记、`--apply-tombstones` 才传播删除，非 dry 导入后自动重索引；
+  笔记导入加内容 hash 第二判据；存量库一次性抹掉旧墓碑正文。
+- **信号不再静默**：坏文件在 `index`/`maintain`/`setup`/`feedback adopt --reindex` 四个出口报计数与
+  逐条路径（`--json` 进 `bad_files`/`preindex_errors`/`preindex_skipped`）；`maintain` 报摘要条数；
+  `feedback gaps` 过滤 agent 固定报告模板句（`严格只输出…json`、四段收尾骨架）。
+- **文档与工具**：`docs/环境变量.md` 补 `MNEMO_INJECT_AUTO`/`MNEMO_INJECT_AUTO_N` 与钩子升号约定；
+  `docs/命令参考.md` 补 `dsh` 源；`scripts/precheck-public.py` 公开预检加固。
+
 ## v0.5.18 · 2026-12-31
 
 发布说明：`docs/releases/v0.5.18.md`。**schema 从 v24 升到 v25**（`bench_results.embed_model` 归位正式迁移，打开库时自动补列）——
@@ -52,29 +86,6 @@
   `v0.5.17-1-g4d7eba2-dirty`，源码即提交 `8314266`）——与 12-26 表的逐格差异与归因见该页 2026-12-27 段，
   不要把本条的 9 套/52 行当成现状表的口径。
 
-## v0.5.16 · 2026-12-19
-
-发布说明：`docs/releases/v0.5.16.md`。**schema 仍为 v24**（无需迁移）。这一版补齐注入判别片段/标题测量质量，
-加一条 5 分钟「仅采集」快道，并把 MCP `memory_search` 取段默认从 2×600 B 调到 3×600 B。
-
-- **判别片段与标题治理**：`InjectKeys` 过滤工具输出行/路径/代码载荷/“用 X 工具”操作自述（真人短句保留）；
-  标题采集对机器首句（`}`/`git diff …`/`Task: …`）向后找首个自然语言 turn，全无回退旧行为；
-  新增 `mnemo maintain --retitle-titles` 存量标题一次性回填与只读脚本 `scripts/retitle-probe.py`。
-  活库回填实测：机器形状标题 739/1930（38.3%）→ 696（36.1%），改掉 43 条。
-- **钩子「仅采集」快道**：新增 `mnemo maintain --capture-only`（只做登记源增量索引，不碰派生层）；
-  `inject` / `mcp` 顺带触发两档：全量按 `MNEMO_MAINT_INTERVAL` 30m，未到期时按 `MNEMO_CAPTURE_INTERVAL`
-  默认 5m spawn 仅采集；`MNEMO_MAINT=0` 同时关两档；全量完成也推进仅采集计时；维护输出/`--dry` 固定行
-  `采集滞后：N 分钟`，`maint.Status` 并列展示快道状态（清洗控制字符/ANSI/Cf）。
-- **MCP 取段预算**：`MNEMO_SNIPPET_EVENTS` 默认 2→3（`MNEMO_SNIPPET_BYTES` 600）；六格扫参中 3×600
-  en-facts-v2 probe ② 33/60→40/60，recall p95 196 ms，实测 max 4092 B；`=0` 保留旧形状。
-- **维护错误/边界**：`Due()`/`CaptureDue()` 查询错误显式上抛，时钟回拨视为到期；`--retitle-titles` 与
-  `--capture-only` 同给报用法错，`--dry` 预演专用输出；回填失败仍尽力重建标题伪文档；
-  `docs/环境变量.md`、`docs/命令参考.md` 同步。
-- **地板**：同快照 A/B 下 `en-80 pro` 42/49/52 与三套可疑集 base/pro 网格逐格相同；`bench inject`
-  `en-facts-v2` 44/58·25/58·1090 B、`inject-notes` 10/10·10/10·890 B 前后一致。
-  发版后已用发布产物重钉（2026-12-19 17:38，`v0.5.16 / 5ae9558`，快照 `bench-auto-20261219-172331-81739.db`，
-  9 套 × 2 档 52 行），与 v0.5.15 表的 ±1 差异见 `docs/实测与基线.md`。
-
 ## 差账：别拿错数当基线
 
 - **LoCoMo `@1 323→482` 是假的**。v0.4.4 记的那笔外部集收益来自**覆盖率跨查询串味 bug**
@@ -83,10 +94,11 @@
 - 同一批里 LME raw `27→30` 同样被证伪（v0.5.0 已就地标注）。两笔都在 v0.5.0 的「把 v0.4.4 的
   两笔外部集收益证伪并写回去」里结清。
 
-## 历史版本一览（v0.5.15 及更早）
+## 历史版本一览（v0.5.16 及更早）
 
 | 版本 | 日期 | 一句话 |
 |---|---|---|
+| v0.5.16 | 2026-12-19 | 注入判别片段/标题测量质量 + 「仅采集」5 分钟快道 + MCP 取段默认 3×600 B；详见 `docs/releases/v0.5.16.md` |
 | v0.5.15 | 2026-12-17 | 探针输入预过滤（schema v24，机器输入不再发召回查询）+ `feedback adopt --reindex` + 预过滤账行 + refs 镜像按剥到提交比 tag；详见 `docs/releases/v0.5.15.md` |
 | v0.5.14 | 2026-12-16 | 发布链修复（无 Go 代码改动）：CI 两个镜像 job 串行、`$name` 全角标点下 `set -u` 崩、`mirror-manifests.sh` 剥 `.git` 后缀、refs 镜像不再剪远端独有 tag；详见 `docs/releases/v0.5.14.md` |
 | v0.5.13 | 2026-12-15 | 文档修正与发布链安全修复：README/英文页 MCP 绝对路径示例、`mirror-manifests.sh` 六处修（Gitee 令牌不串仓、镜像基址分离、authority 精确判据、去凭据 URL、临时仓清理、空仓库预检）、GitHub tap/bucket 补跑入口与四渠道矩阵；详见 `docs/releases/v0.5.13.md` |
