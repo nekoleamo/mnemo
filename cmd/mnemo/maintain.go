@@ -172,6 +172,7 @@ func maintainCmd() *cobra.Command {
 				}
 				fmt.Fprintf(out, "  源 %s：文件 %d（跳过 %d）新增会话 %d 事件 %d\n",
 					s.ID, st.Files, st.Skipped, st.Sessions, st.Events)
+				printBadFiles(out, st)
 				if st.Events > 0 {
 					notes = append(notes, fmt.Sprintf("%s +%d 事件", s.ID, st.Events))
 				}
@@ -525,6 +526,7 @@ func runCaptureOnly(db *store.DB, out io.Writer) (time.Time, string, int, error)
 			fmt.Fprintf(out, "  源 %s：文件 %d（跳过 %d）新增会话 %d 事件 %d\n",
 				s.ID, st.Files, st.Skipped, st.Sessions, st.Events)
 		}
+		printBadFiles(out, st)
 		if st.Events > 0 {
 			notes = append(notes, fmt.Sprintf("%s +%d 事件", s.ID, st.Events))
 		}
@@ -539,6 +541,20 @@ func runCaptureOnly(db *store.DB, out io.Writer) (time.Time, string, int, error)
 		note += fmt.Sprintf("（跳过停用源 %d 个：%s）", len(disabled), strings.Join(disabled, "、"))
 	}
 	return now, note, lag, nil
+}
+
+// printBadFiles 打印坏文件计数与逐条路径原因。
+//
+// runIndexSource 的 BadFiles/BadPaths 必须在每个生产调用点露出来，否则坏文件
+// 还是被静默跳过（runindexsource-badfiles-badpaths）；口径与 index 命令一致。
+func printBadFiles(out io.Writer, st runStats) {
+	if st.BadFiles == 0 {
+		return
+	}
+	fmt.Fprintf(out, "    坏文件 %d（已跳过，游标不动，下一轮会重试）\n", st.BadFiles)
+	for _, p := range st.BadPaths {
+		fmt.Fprintf(out, "      %s\n", p)
+	}
 }
 
 // runRetitleTitles 一次性回填存量垃圾标题：把 ProbeSkipReason 判为机器形状的标题

@@ -430,3 +430,126 @@ func TestSyncCarriesNoteRels(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncTombstoneRoundTrip CLI 墓碑接线：export 发 kind=tombstone（不带被删正文）、
+// import 记墓碑并拦下同认领键 note（不复活）、--apply-tombstones 才做删除传播。
+func TestSyncTombstoneRoundTrip(t *testing.T) {
+	srcPath, _ := fixtureDB(t)
+	src, err := store.Open(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const text = "构建必须走 sandbox.sh"
+	id, err := src.AddNote(store.Note{Project: "demo", Kind: "decision", Text: text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := src.DeleteNote(id); err != nil || !ok {
+		t.Fatalf("DeleteNote: ok=%v err=%v", ok, err)
+	}
+	src.Close()
+
+	dir := t.TempDir()
+	exp := filepath.Join(dir, "tomb.jsonl")
+	if out, err := runCLI(t, "sync", "export", "--db", srcPath, "-o", exp); err != nil {
+		t.Fatalf("export: %v\n%s", err, out)
+	}
+	b, err := os.ReadFile(exp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"kind":"tombstone"`) {
+		t.Fatalf("export 应发 kind=tombstone：\n%s", b)
+	}
+	if strings.Contains(string(b), text) {
+		t.Fatalf("export 不该带被删正文：\n%s", b)
+	}
+
+	// 默认（无 --apply-tombstones）：只记墓碑不删本地笔记
+	dstNoApply := filepath.Join(dir, "noapply.db")
+	if out, err := runCLI(t, "init", "--db", dstNoApply, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db, err := store.Open(dstNoApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", Text: text}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	out, err := runCLI(t, "sync", "import", "--db", dstNoApply, "-i", exp)
+	if err != nil {
+		t.Fatalf("import: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "墓碑：新增 1") || !strings.Contains(out, "删除传播 0") {
+		t.Fatalf("默认只记墓碑不删本地笔记：\n%s", out)
+	}
+	db2, err := store.Open(dstNoApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notes, _ := db2.ListNotes("demo", "", "", 10); len(notes) != 1 {
+		t.Fatalf("默认导入墓碑不该删本地笔记，实际 %d 条", len(notes))
+	}
+	db2.Close()
+
+	// 同认领键的 note 再进来：被墓碑拦下，不新增/不复活
+	noteLine := syncLine(t, store.SyncItem{Kind: "note", Note: &store.Note{Project: "demo", Kind: "decision",
+		State: "accepted", Text: text, UpdatedAt: store.NowMS() + 60_000}, Origin: "mac", Version: 1})
+	nf := filepath.Join(dir, "note.jsonl")
+	if err := os.WriteFile(nf, []byte(noteLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(t, "sync", "import", "--db", dstNoApply, "-i", nf)
+	if err != nil {
+		t.Fatalf("import note: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "墓碑拦下 1") {
+		t.Fatalf("墓碑应拦下同认领键的 note（不复活）：\n%s", out)
+	}
+
+	// --apply-tombstones：删除传播删掉本地同认领键笔记
+	dstApply := filepath.Join(dir, "apply.db")
+	if out, err := runCLI(t, "init", "--db", dstApply, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db3, err := store.Open(dstApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db3.AddNote(store.Note{Project: "demo", Kind: "decision", Text: text}); err != nil {
+		t.Fatal(err)
+	}
+	db3.Close()
+	out, err = runCLI(t, "sync", "import", "--db", dstApply, "-i", exp, "--apply-tombstones", "--no-reindex")
+	if err != nil {
+		t.Fatalf("import --apply-tombstones: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "删除传播 1") {
+		t.Fatalf("--apply-tombstones 应做删除传播 1：\n%s", out)
+	}
+	db4, err := store.Open(dstApply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db4.Close()
+	if notes, _ := db4.ListNotes("demo", "", "", 10); len(notes) != 0 {
+		t.Fatalf("删除传播后本地同认领键笔记应已删，实际剩 %d 条", len(notes))
+	}
+}
+
+// TestPrintBadFiles maintain 两个调用点用的坏文件出口：无坏文件不打印，
+// 有坏文件时必须露计数与逐条路径原因（不能静默跳过）。
+func TestPrintBadFiles(t *testing.T) {
+	var b strings.Builder
+	printBadFiles(&b, runStats{})
+	if b.String() != "" {
+		t.Fatalf("无坏文件不该打印：%q", b.String())
+	}
+	b.Reset()
+	printBadFiles(&b, runStats{BadFiles: 1, BadPaths: []string{"/x/bad.jsonl: 损坏"}})
+	if !strings.Contains(b.String(), "坏文件 1") || !strings.Contains(b.String(), "/x/bad.jsonl: 损坏") {
+		t.Fatalf("坏文件计数与路径原因都要打印：%q", b.String())
+	}
+}

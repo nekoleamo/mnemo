@@ -37,7 +37,9 @@ var hookTemplate string
 // v6（2026-12-06）：二进制/库路径不再写死某个仓库布局，改由 setup 渲染成安装位绝对路径。
 // v7（2026-12-06）：注入时传 `--hook per_turn`（不传的话 inject_log.hook 恒为 session_start，
 // "会话开头那次"与"每轮那次"的采纳率就永远分不开）。
-const hookVersion = "mnemo-hook-version: 7"
+// v8（2027-01-01）：模板新增 MNEMO_INJECT_AUTO 实验预算开关（effectiveBudget，默认关），
+// 模板内容变了必须同提交升号（否则 setup/doctor 把旧副本永远判"最新"）。
+const hookVersion = "mnemo-hook-version: 8"
 
 // 模板里的两个占位符：setup 渲染时替换成安装位的绝对路径。
 //
