@@ -40,6 +40,9 @@ func syncCmd() *cobra.Command {
     但本机 pinned（人编辑过）的不接受；pinned 只增不减。
   · 事实：按 (project, subject, claim) 认领；只接受"否定"方向（active → superseded/invalid），
     反向"复活"不接（记一条冲突，等人裁决）。来源会话不在本机的，session_id 置空而不是丢弃。
+  · 墓碑（kind=tombstone）：记下被删笔记的认领键（project/kind/正文 hash，**不带正文**）；
+    后续同认领键的笔记项不新增、不复活。默认只记墓碑不删本地笔记，
+    import --apply-tombstones 才把外部墓碑传播成删除。
 
 因此导入之后，**页/笔记/事实能命中，但那台机器的会话事件不在本地** —— 需要原始上下文时，
 要么在那台机器上查，要么用 ingest 把会话灌进来。`,
@@ -73,7 +76,7 @@ func syncExportCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			want := map[string]bool{"note": true, "fact": true, "page": true, "query": true}
+			want := map[string]bool{"note": true, "fact": true, "page": true, "query": true, "tombstone": true}
 			if k := strings.TrimSpace(kinds); k != "" {
 				want = map[string]bool{}
 				for _, part := range strings.Split(k, ",") {
@@ -98,7 +101,7 @@ func syncExportCmd() *cobra.Command {
 			defer bw.Flush()
 			enc := json.NewEncoder(bw)
 			origin := db.SyncOrigin()
-			var nNote, nFact, nPage, nQuery, nRel int
+			var nNote, nFact, nPage, nQuery, nRel, nTomb int
 			emit := func(it store.SyncItem) error {
 				it.Origin, it.Version = origin, 1
 				return enc.Encode(it)
@@ -169,8 +172,20 @@ func syncExportCmd() *cobra.Command {
 					nQuery++
 				}
 			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "导出：笔记 %d、声明边 %d、事实 %d、页 %d、合成问 %d（origin=%s）\n",
-				nNote, nRel, nFact, nPage, nQuery, origin)
+			if want["tombstone"] {
+				ts, err := db.TombstonesForSync(cut)
+				if err != nil {
+					return err
+				}
+				for i := range ts {
+					if err := emit(store.SyncItem{Kind: "tombstone", Tombstone: &ts[i]}); err != nil {
+						return err
+					}
+					nTomb++
+				}
+			}
+			fmt.Fprintf(cmd.ErrOrStderr(), "导出：笔记 %d、声明边 %d、事实 %d、页 %d、合成问 %d、墓碑 %d（origin=%s）\n",
+				nNote, nRel, nFact, nPage, nQuery, nTomb, origin)
 			if outPath != "" && outPath != "-" {
 				if st, err := os.Stat(outPath); err == nil {
 					fmt.Fprintf(cmd.ErrOrStderr(), "→ %s（%.1f KB）\n", outPath, float64(st.Size())/1024)
@@ -183,7 +198,7 @@ func syncExportCmd() *cobra.Command {
 	f.StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	f.StringVarP(&outPath, "out", "o", "-", "输出文件（默认 stdout；也可以当位置参数给）")
 	f.StringVar(&since, "since", "", "只导更新时间晚于该时刻（2006-01-02 或 RFC3339）")
-	f.StringVar(&kinds, "kinds", "", "只导这几类（note,fact,page,query 逗号分隔；默认全导）")
+	f.StringVar(&kinds, "kinds", "", "只导这几类（note,fact,page,query,tombstone 逗号分隔；默认全导）")
 	return c
 }
 
@@ -198,7 +213,7 @@ func noteSyncHash(n store.Note) string {
 
 func syncImportCmd() *cobra.Command {
 	var dbPath, inPath string
-	var dry, noReindex bool
+	var dry, noReindex, applyTombstones bool
 	c := &cobra.Command{
 		Use:   "import [文件]",
 		Short: "导入同步记录（只增不删；按内容认领；不复活被推翻的结论）",
@@ -225,12 +240,13 @@ func syncImportCmd() *cobra.Command {
 				defer f.Close()
 				in = f
 			}
-			var nNoteNew, nNoteDup, nNoteUpd, nNotePinnedSkip, nNoteConflict int
+			var nNoteNew, nNoteDup, nNoteUpd, nNotePinnedSkip, nNoteConflict, nNoteTombSkip int
 			var noteConflicts []string
 			var nFactNew, nFactDup, nFactUpd, nFactConflict, nFactDangling int
 			var nPageNew, nPageUpd, nPageSame int
 			var nQueryNew, nQueryDup, nQueryNoSession int
 			var nRelNew, nRelSame, nRelNoNote int
+			var nTombNew, nTombDup, nTombDel int
 			origins := map[string]int{}
 			sc := bufio.NewScanner(in)
 			sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
@@ -260,6 +276,15 @@ func syncImportCmd() *cobra.Command {
 					}
 					// 认领键 = (project, kind, 正文)；带上 kind 是因为同一句话在两个项目里
 					// 可能被归成不同 kind，只按正文认领会让两端互盖 kind。
+					// 写入口径统一走 NormalizeNoteProject（与 AddNote 一致）。
+					n.Project = store.NormalizeNoteProject(n.Project, n.Scope)
+					// P5①：同认领键已墓碑标记删除 → 不新增、不复活。
+					if tomb, err := db.NoteTombstoned(n.Project, kind, n.Text); err != nil {
+						return err
+					} else if tomb {
+						nNoteTombSkip++
+						continue
+					}
 					cur, err := db.NoteByTextKind(n.Project, kind, n.Text)
 					if err != nil {
 						return err
@@ -476,8 +501,38 @@ func syncImportCmd() *cobra.Command {
 					case store.ImportNoSession:
 						nQueryNoSession++
 					}
+				case "tombstone":
+					if it.Tombstone == nil {
+						continue
+					}
+					tb := *it.Tombstone
+					if dry {
+						// dry 只数：本地已有同认领键的笔记 = 会更新（--apply-tombstones 时才删）
+						if tb.Text != "" {
+							if cur, err := db.NoteByTextKind(strings.TrimSpace(tb.Project), strings.TrimSpace(tb.Kind), tb.Text); err != nil {
+								return err
+							} else if cur != nil && applyTombstones {
+								nTombDel++
+								continue
+							}
+						}
+						nTombNew++
+						continue
+					}
+					res, err := db.ImportTombstone(tb, applyTombstones)
+					if err != nil {
+						return fmt.Errorf("第 %d 行导入墓碑失败：%w", line, err)
+					}
+					switch res {
+					case store.ImportUpdated:
+						nTombDel++
+					case store.ImportNew:
+						nTombNew++
+					case store.ImportDup:
+						nTombDup++
+					}
 				default:
-					return fmt.Errorf("第 %d 行的 kind=%q 不认识（只支持 note/fact/page/query）", line, it.Kind)
+					return fmt.Errorf("第 %d 行的 kind=%q 不认识（只支持 note/note_rel/fact/page/query/tombstone）", line, it.Kind)
 				}
 			}
 			if err := sc.Err(); err != nil {
@@ -489,13 +544,14 @@ func syncImportCmd() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "%s导入完成：\n", prefix)
-			fmt.Fprintf(w, "  笔记：新增 %d、更新 %d、已存在 %d、pinned 拒改 %d、冲突 %d\n",
-				nNoteNew, nNoteUpd, nNoteDup, nNotePinnedSkip, nNoteConflict)
+			fmt.Fprintf(w, "  笔记：新增 %d、更新 %d、已存在 %d、pinned 拒改 %d、冲突 %d、墓碑拦下 %d\n",
+				nNoteNew, nNoteUpd, nNoteDup, nNotePinnedSkip, nNoteConflict, nNoteTombSkip)
 			fmt.Fprintf(w, "  事实：新增 %d（其中来源会话不在本机 %d）、否定更新 %d、已存在 %d、不复活 %d\n",
 				nFactNew, nFactDangling, nFactUpd, nFactDup, nFactConflict)
 			fmt.Fprintf(w, "  页：新增 %d、更新 %d、无需更新 %d\n", nPageNew, nPageUpd, nPageSame)
 			fmt.Fprintf(w, "  合成问：新增 %d、已存在 %d、会话不在本地 %d\n", nQueryNew, nQueryDup, nQueryNoSession)
 			fmt.Fprintf(w, "  声明边：新增 %d、已存在 %d、两端没都在本机 %d\n", nRelNew, nRelSame, nRelNoNote)
+			fmt.Fprintf(w, "  墓碑：新增 %d、已存在 %d、删除传播 %d\n", nTombNew, nTombDup, nTombDel)
 			if len(origins) > 0 {
 				var parts []string
 				for k, v := range origins {
@@ -539,6 +595,7 @@ func syncImportCmd() *cobra.Command {
 	f.StringVarP(&inPath, "in", "i", "-", "输入文件（默认 stdin；也可以当位置参数给）")
 	f.BoolVar(&dry, "dry", false, "只统计，不写入")
 	f.BoolVar(&noReindex, "no-reindex", false, "导入后不自动重索引笔记（默认重索引：不重算的话中文 FTS 搜不到新导的尾巴）")
+	f.BoolVar(&applyTombstones, "apply-tombstones", false, "对端墓碑也删本地同认领键的笔记（默认只记墓碑不删：外部删除不无条件生效）")
 	return c
 }
 

@@ -125,6 +125,18 @@ func (d *DB) ForgetSession(id string, hard bool) (ForgetReport, error) {
 	// 3) 派生笔记：非 pinned 删，pinned 保留正文但断源 + 退回 pending
 	// 笔记里的来源会话可能是**八位短写**（`--session 01a0004f`）：只按全等删会留下孤儿
 	// ——它记着的会话已经没了，而它自己还以为有出处（`note verify` 会报 orphan，召回侧降权也会误伤）。
+	//
+	// P5① 同类位置（2026-12-31）：硬删绕过 DeleteNote，必须同事务写墓碑（只落 hash 不落正文），
+	// 否则对端下一次同步会把这些被忘掉的结论复活。
+	if notes, err := notesToForget(tx, id); err != nil {
+		return rep, err
+	} else {
+		for _, n := range notes {
+			if err := tombstoneNoteTx(tx, n.Project, n.Kind, n.Text, NowMS()); err != nil {
+				return rep, err
+			}
+		}
+	}
 	if res, err := tx.Exec(`DELETE FROM notes WHERE pinned = 0
 		AND (source_session = ?1 OR (length(source_session) >= 8 AND ?1 LIKE source_session || '%'))`, id); err != nil {
 		return rep, err
@@ -186,6 +198,26 @@ func (d *DB) ForgetSession(id string, hard bool) (ForgetReport, error) {
 	return rep, tx.Commit()
 }
 
+// notesToForget 列出 ForgetSession 硬删会删掉的那批非 pinned 笔记（写墓碑用）。
+// 条件必须与下面的 DELETE 逐字一致（含八位短写会话 id 的 LIKE 口径）。
+func notesToForget(tx *sql.Tx, sessionID string) ([]Note, error) {
+	rows, err := tx.Query(`SELECT project, kind, text FROM notes WHERE pinned = 0
+		AND (source_session = ?1 OR (length(source_session) >= 8 AND ?1 LIKE source_session || '%'))`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Note
+	for rows.Next() {
+		var n Note
+		if err := rows.Scan(&n.Project, &n.Kind, &n.Text); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
 // ForgetNote 忘掉一条笔记。
 //
 // 软删走 state='rejected' 而不是新增列：召回只读 state='accepted'，rejected 本来就是
@@ -195,11 +227,13 @@ func (d *DB) ForgetNote(id int64, hard bool) error {
 		return ErrReadOnly
 	}
 	if hard {
-		res, err := d.w.Exec(`DELETE FROM notes WHERE id = ?1`, id)
+		// 硬删走 deleteNoteAt：同一事务里写墓碑（只落认领键 hash，不落正文），
+		// 否则对端同步会把这条复活。
+		ok, err := d.deleteNoteAt(id, NowMS())
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		if !ok {
 			return sql.ErrNoRows
 		}
 		return nil

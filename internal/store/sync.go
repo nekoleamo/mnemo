@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+
+	"github.com/nekoleamo/mnemo/internal/project"
 )
 
 // 跨机器同步的读写口。
@@ -275,7 +277,7 @@ func (d *DB) NoteByTextKind(project, kind, text string) (*Note, error) {
 		COALESCE(tags_json,''), COALESCE(pinned,0), COALESCE(source_session,''), COALESCE(created_at,0),
 		COALESCE(updated_at,0), COALESCE(superseded_by,0)
 		FROM notes WHERE project = ?1 AND kind = ?2 AND text = ?3 ORDER BY id LIMIT 1`,
-		project, kind, strings.TrimSpace(text))
+		strings.TrimSpace(project), strings.TrimSpace(kind), strings.TrimSpace(text))
 	var n Note
 	var pinned int
 	err := row.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
@@ -552,8 +554,99 @@ func (d *DB) ImportFact(f Fact) (ImportResult, error) {
 //	A 删（DeleteNote 写墓碑）→ export 带上 kind=tombstone → C import（删本地同条 + 记墓碑）
 //	→ A 再 import（同认领键的 note 项被墓碑拦下，不复活、不新增）。
 
+// NoteClaimKey 笔记的跨机认领键：`(project, kind, 正文 hash)`。
+//
+// 单一口径：写墓碑（DeleteNote）、查墓碑（NoteTombstoned）、导入认领（cmd sync）、
+// 导出（TombstonesForSync）全部走它 —— 之前三处各自 trim / 各自归一 project，
+// 结果“墓碑拦截键”与“笔记认领键”可能对不上（删了拦不住 / 拦了没删）。
+// 返回值 project/kind 已 trim，hash = TombstoneTextHash(text)。
+// project 为空时**不**缺省成 "*"：那会把全局墓碑放大到所有项目。
+func NoteClaimKey(project, kind, text string) (string, string, string) {
+	return strings.TrimSpace(project), strings.TrimSpace(kind), TombstoneTextHash(text)
+}
+
 // TombstoneTextHash 墓碑认领键的正文 hash（跨机同口径：双方都走 Normalize+Hash）。
 func TombstoneTextHash(text string) string { return Hash(Normalize(strings.TrimSpace(text))) }
+
+// NormalizeNoteProject 笔记 project 的写入口径（与 AddNote 一致）：
+// 非 repo 作用域走 project.Normalize；空值落 "*"；scope='repo' 保留仓库根绝对路径。
+// 导入侧用它先把 project 归一再算认领键，否则墓碑拦截键与笔记认领键对不上。
+func NormalizeNoteProject(projectName, scope string) string {
+	p := strings.TrimSpace(projectName)
+	if p == "" {
+		return "*"
+	}
+	if scope != "repo" {
+		if n := project.Normalize(p); n != "" {
+			return n
+		}
+		return "*"
+	}
+	return p
+}
+
+// tombstoneNoteTx 在事务里为被删笔记写墓碑：只落认领键 hash（正文恒为 ”），
+// 删除时间只进不退（旧墓碑不把新的推回去；同认领键重删刷新成最新）。
+func tombstoneNoteTx(tx *sql.Tx, projectName, kind, text string, deletedAt int64) error {
+	cp, ck, ch := NoteClaimKey(projectName, kind, text)
+	if cp == "" {
+		return nil // 没有项目维度的认领键不写墓碑（不能放大成 "*"）
+	}
+	if deletedAt <= 0 {
+		deletedAt = NowMS()
+	}
+	_, err := tx.Exec(`INSERT INTO sync_tombstones(project, kind, text, text_hash, deleted_at)
+		VALUES (?1, ?2, '', ?3, ?4)
+		ON CONFLICT(project, kind, text_hash) DO UPDATE SET
+			text = '',
+			deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at)`,
+		cp, ck, ch, deletedAt)
+	return err
+}
+
+// deleteNoteAt 硬删一条笔记 + 写墓碑（同一事务，墓碑只落 hash）；deletedAt<=0 用本机时钟。
+// 删除传播要把对端的 deleted_at 原样落下（不落成本地时钟），所以单独开这一层。
+func (d *DB) deleteNoteAt(id int64, deletedAt int64) (bool, error) {
+	if d.w == nil {
+		return false, ErrReadOnly
+	}
+	var projectName, kind, text string
+	err := d.w.QueryRow(`SELECT project, kind, text FROM notes WHERE id = ?1`, id).Scan(&projectName, &kind, &text)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := d.ensureSyncTombstones(); err != nil {
+		return false, err
+	}
+	tx, err := d.w.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM notes WHERE id = ?1`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return n > 0, err
+	}
+	if err := tombstoneNoteTx(tx, projectName, kind, text, deletedAt); err != nil {
+		return false, err
+	}
+	// 硬删留不下 superseded_by 这种“作废痕迹”，但声明边要留住（关系本身是历史）。
+	// 标 stale 而不是删：悬空边保留审计，召回侧靠 stale 过滤。
+	if _, err := tx.Exec(`UPDATE note_links SET stale = 1 WHERE (src = ?1 OR dst = ?1) AND origin = 'declared'`, id); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 // queryRower 只需要 QueryRow 的连接（*sql.DB 与 *sql.Tx 都满足）。
 type queryRower interface {
@@ -571,9 +664,9 @@ func hasSyncTombstones(q queryRower) (bool, error) {
 
 // ensureSyncTombstones 老库（v26 建的）还没有墓碑表时按 schema.sql 的差集补建一次。
 //
-// 为什么不直接改 ensureSchema：开启时只对 v < SchemaVersion 跑 repair（schema.go），
-// 而 SchemaVersion 26→27 的升号不在本轮 scope（已 leftover）；不补的话老库第一次
-// `note rm` 会报 no such table。唯一 schema 真相仍是 schema.sql，这里不重复 DDL。
+// 墓碑表已写进 schema.sql（老库由 repairSchemaRaw 补），这里保留作为写路径的幂等自愈
+// （同版本漂移 / 手改库 / 从旧备份恢复时不让 `note rm` 报 no such table）。
+// 唯一 schema 真相仍是 schema.sql，这里不重复 DDL。
 func (d *DB) ensureSyncTombstones() error {
 	ok, err := hasSyncTombstones(d.w)
 	if err != nil || ok {
@@ -584,6 +677,9 @@ func (d *DB) ensureSyncTombstones() error {
 }
 
 // TombstonesForSync 导出墓碑（since>0 时只导删除时间晚于它的）。
+//
+// 不导正文（只带 hash）：被删笔记的正文不能因为“删过”反而长期留在
+// 同步通道里反复外发 —— 对端用 text_hash 认领即可（NoteTombstoned 也按 hash 查）。
 func (d *DB) TombstonesForSync(since int64) ([]SyncTombstone, error) {
 	ok, err := hasSyncTombstones(d.R())
 	if err != nil {
@@ -592,7 +688,7 @@ func (d *DB) TombstonesForSync(since int64) ([]SyncTombstone, error) {
 	if !ok {
 		return nil, nil // 老库还没建表 = 还没有墓碑
 	}
-	q := `SELECT project, kind, text, text_hash, deleted_at FROM sync_tombstones`
+	q := `SELECT project, kind, text_hash, deleted_at FROM sync_tombstones`
 	var args []any
 	if since > 0 {
 		q += ` WHERE deleted_at > ?`
@@ -607,7 +703,7 @@ func (d *DB) TombstonesForSync(since int64) ([]SyncTombstone, error) {
 	var out []SyncTombstone
 	for rows.Next() {
 		var t SyncTombstone
-		if err := rows.Scan(&t.Project, &t.Kind, &t.Text, &t.TextHash, &t.DeletedAt); err != nil {
+		if err := rows.Scan(&t.Project, &t.Kind, &t.TextHash, &t.DeletedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -622,61 +718,120 @@ func (d *DB) NoteTombstoned(project, kind, text string) (bool, error) {
 	if err != nil || !ok {
 		return false, err
 	}
+	cp, ck, ch := NoteClaimKey(project, kind, text)
+	if cp == "" {
+		return false, nil // 没有项目维度就不匹配墓碑（不能放大成 "*"）
+	}
 	var one int
 	err = d.R().QueryRow(`SELECT 1 FROM sync_tombstones WHERE project = ?1 AND kind = ?2 AND text_hash = ?3 LIMIT 1`,
-		project, kind, TombstoneTextHash(text)).Scan(&one)
+		cp, ck, ch).Scan(&one)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
 	return err == nil && one == 1, err
 }
 
-// ImportTombstone 导入一条墓碑（幂等）：记墓碑 + 删本地同认领键的笔记（删除传播）。
+// NoteByTextHash 按墓碑认领键 (project, kind, 正文 hash) 找本地笔记（导出侧不带正文时靠它）。
+// 注：notes.text 没有 hash 列，只能扫同 project/kind 的行算 hash（笔记量级千条，且只在墓碑导入时跑）。
+func (d *DB) NoteByTextHash(project, kind, hash string) (*Note, error) {
+	rows, err := d.R().Query(`SELECT id, project, COALESCE(scope,''), COALESCE(kind,''), COALESCE(state,''), text,
+		COALESCE(tags_json,''), COALESCE(pinned,0), COALESCE(source_session,''), COALESCE(created_at,0),
+		COALESCE(updated_at,0), COALESCE(superseded_by,0), COALESCE(source_foreign,0)
+		FROM notes WHERE project = ?1 AND kind = ?2 ORDER BY id`, project, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n Note
+		var pinned, sf int
+		if err := rows.Scan(&n.ID, &n.Project, &n.Scope, &n.Kind, &n.State, &n.Text, &n.Tags, &pinned,
+			&n.SourceSession, &n.CreatedAt, &n.UpdatedAt, &n.SupersededBy, &sf); err != nil {
+			return nil, err
+		}
+		if TombstoneTextHash(n.Text) == hash {
+			n.Pinned = pinned == 1
+			n.SourceForeign = sf == 1
+			return &n, nil
+		}
+	}
+	return nil, rows.Err()
+}
+
+// ImportTombstone 导入一条墓碑（幂等）：记墓碑；apply=true 时额外做删除传播。
+//
+// 来源校验（cls-e32b0893）：外部墓碑默认**不**删本地笔记（apply=false）—— 同步通道
+// 里任何人塞一条墓碑就能删本机结论，代价太高。默认只记墓碑：后续同认领键的 note 项会被
+// NoteTombstoned 拦下（不复活、不新增），本地已有那条留给人裁决（`import --apply-tombstones`
+// 显式开启删除传播）。
+//
+// 删除传播保留对端的 deleted_at（不落成本地时钟）；认领键统一走 NoteClaimKey，
+// project 为空直接报错（不能缺省成 "*" 放大删除/拦截范围）。
 //
 // 返回值：
-//   - ImportUpdated：本地有同认领键的笔记，已删（DeleteNote 顺手写/刷新了墓碑）；
+//   - ImportUpdated：本地有同认领键的笔记且 apply=true，已删（墓碑时间用对端 deleted_at）；
 //   - ImportNew：新记了一条墓碑；
 //   - ImportDup：墓碑已存在（删除时间只前进，不被更旧的覆盖）。
-func (d *DB) ImportTombstone(t SyncTombstone) (ImportResult, error) {
+func (d *DB) ImportTombstone(t SyncTombstone, apply bool) (ImportResult, error) {
 	if d.w == nil {
 		return ImportFailed, ErrReadOnly
 	}
 	text := strings.TrimSpace(t.Text)
 	kind := strings.TrimSpace(t.Kind)
-	if text == "" || kind == "" {
-		return ImportFailed, fmt.Errorf("墓碑缺 kind 或正文")
-	}
 	project := strings.TrimSpace(t.Project)
+	// 认领键可以是 (project, kind, 正文) 或 (project, kind, text_hash) —— 导出侧不导正文。
+	hash := strings.TrimSpace(t.TextHash)
+	if text != "" {
+		hash = TombstoneTextHash(text)
+	} else if hash == "" {
+		return ImportFailed, fmt.Errorf("墓碑缺正文或 text_hash")
+	}
+	if kind == "" {
+		return ImportFailed, fmt.Errorf("墓碑缺 kind")
+	}
 	if project == "" {
-		project = "*"
-	}
-	// 删除传播：本地还有同认领键的笔记 → 删掉（DeleteNote 会写墓碑并刷声明边 stale）。
-	cur, err := d.NoteByTextKind(project, kind, text)
-	if err != nil {
-		return ImportFailed, err
-	}
-	if cur != nil {
-		if _, err := d.DeleteNote(cur.ID); err != nil {
-			return ImportFailed, err
-		}
-		return ImportUpdated, nil
-	}
-	if err := d.ensureSyncTombstones(); err != nil {
-		return ImportFailed, err
+		return ImportFailed, fmt.Errorf("墓碑缺 project（不能缺省成 \"*\"：会把删除放大到所有项目）")
 	}
 	deletedAt := t.DeletedAt
 	if deletedAt <= 0 {
 		deletedAt = NowMS()
 	}
-	hash := TombstoneTextHash(text)
+	if err := d.ensureSyncTombstones(); err != nil {
+		return ImportFailed, err
+	}
+	deleted := false
+	if apply {
+		// 删除传播：本地还有同认领键的笔记 → 删掉（deleteNoteAt 会写墓碑并刷声明边 stale）。
+		// 导出侧不带正文（只带 hash），所以两种认领方式都试。
+		var cur *Note
+		var err error
+		if text != "" {
+			cur, err = d.NoteByTextKind(project, kind, text)
+		} else {
+			cur, err = d.NoteByTextHash(project, kind, hash)
+		}
+		if err != nil {
+			return ImportFailed, err
+		}
+		if cur != nil {
+			if ok, err := d.deleteNoteAt(cur.ID, deletedAt); err != nil {
+				return ImportFailed, err
+			} else if ok {
+				deleted = true
+			}
+		}
+	}
 	res, err := d.w.Exec(`INSERT INTO sync_tombstones(project, kind, text, text_hash, deleted_at)
-		VALUES (?1, ?2, ?3, ?4, ?5)
+		VALUES (?1, ?2, '', ?3, ?4)
 		ON CONFLICT(project, kind, text_hash) DO NOTHING`,
-		project, kind, text, hash, deletedAt)
+		project, kind, hash, deletedAt)
 	if err != nil {
 		return ImportFailed, err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
+		if deleted {
+			return ImportUpdated, nil
+		}
 		return ImportNew, nil
 	}
 	// 已有墓碑：删除时间只前进（对端时钟漂移时不让更旧的墓碑把新的推回去）。
@@ -684,6 +839,9 @@ func (d *DB) ImportTombstone(t SyncTombstone) (ImportResult, error) {
 		WHERE project = ?1 AND kind = ?2 AND text_hash = ?3 AND deleted_at < ?4`,
 		project, kind, hash, deletedAt); err != nil {
 		return ImportFailed, err
+	}
+	if deleted {
+		return ImportUpdated, nil
 	}
 	return ImportDup, nil
 }

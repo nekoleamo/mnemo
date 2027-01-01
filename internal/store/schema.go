@@ -152,7 +152,30 @@ func ensureSchema(db *sql.DB, dbPath string) error {
 	if err := dedupeBenchSetPaths(db); err != nil {
 		return fmt.Errorf("v16 收拢 bench_results.set_path: %w", err)
 	}
+	// P5① 的数据步骤：sync_tombstones.text 只留认领键 hash，不再留被删笔记正文
+	// （否则“删了”的正文会永久留库并随 sync export 反复外发）。幂等，跑完写 meta 标记。
+	if err := clearTombstoneText(db); err != nil {
+		return fmt.Errorf("抹掉 sync_tombstones 里的被删正文: %w", err)
+	}
 	return nil
+}
+
+// clearTombstoneText 抹掉存量墓碑里的被删笔记正文（只留 text_hash）。
+//
+// 为什么不是 v27 迁移：schema.sql 的 PRAGMA user_version 本轮不在 scope，不能升号；
+// 而正文留在库里是个隐私/外发问题，不能等下一版。做法同 finishTextNorm：
+// 幂等 + meta 标记，首次打开跑一次 UPDATE，之后一次 MetaGet 就跳过。
+func clearTombstoneText(db *sql.DB) error {
+	if hasMetaRaw(db, "tombstone_text_cleared") {
+		return nil
+	}
+	if !tableExists(db, "sync_tombstones") {
+		return nil
+	}
+	if _, err := db.Exec(`UPDATE sync_tombstones SET text = '' WHERE text <> ''`); err != nil {
+		return err
+	}
+	return setMetaRaw(db, "tombstone_text_cleared", "1")
 }
 
 // rebuildTrgmV26 v26 的一次性数据步骤：events_trgm 谓词扩成「≤500 ∪ tool_result ∪ summary」。
