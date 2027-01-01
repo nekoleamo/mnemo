@@ -178,7 +178,11 @@ func TestNoteHitsAndPromote(t *testing.T) {
 	if _, err := db.PromoteNotes(map[int64]int{accepted: 99}, 3); err != nil {
 		t.Fatal(err)
 	}
-	if prov, _ := db.ListNotes("", "", "provisional", 10); len(prov) != 0 {
+	prov, err := db.ListNotes("", "", "provisional", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prov) != 0 {
 		t.Fatalf("provisional 应已清空：%d", len(prov))
 	}
 }

@@ -171,4 +171,12 @@ func TestUpdateNoteProjectNormalized(t *testing.T) {
 	if ok, err := db.UpdateNote(9999, NotePatch{Project: "x"}); err != nil || ok {
 		t.Fatalf("不存在的 id 应返回 false：ok=%v err=%v", ok, err)
 	}
+	// 纯空白 project 与空串同义（不改该字段），不得被原样写入。
+	before := proj(id)
+	if ok, err := db.UpdateNote(id, NotePatch{Project: "   "}); err != nil || !ok {
+		t.Fatalf("UpdateNote(纯空白): ok=%v err=%v", ok, err)
+	}
+	if got := proj(id); got != before {
+		t.Fatalf("纯空白 project 不该改写已有值：%q，期望保持 %q", got, before)
+	}
 }

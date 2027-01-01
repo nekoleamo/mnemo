@@ -187,6 +187,10 @@ func (d *DB) UpdateNote(id int64, p NotePatch) (bool, error) {
 			return false, err
 		}
 		p.Project = NormalizeNoteProject(p.Project, scope)
+	} else {
+		// 空串 / 纯空白都算「不改该字段」（与 NotePatch 语义一致）：
+		// 下方写循环按 `!= ""` 判定，不在这里清掉的话纯空白会被原样写入 project 列。
+		p.Project = ""
 	}
 	if strings.TrimSpace(p.Text) != "" {
 		text := strings.TrimSpace(p.Text)
