@@ -265,8 +265,9 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 			//
 			// 为什么默认不开：adopt 是**统计命令**，在别人的机器上随手一动就写库（新会话/新事件）。
 			// 只有显式传参才走采集，不传 = 零写操作（单测钉住这条）。
+			var badFiles []string
 			if reindex {
-				runAdoptReindex(db, out, asJSON, since, hook)
+				badFiles = runAdoptReindex(db, out, asJSON, since, hook)
 			}
 			st, err := db.AdoptStatsOf(since, minAge.Milliseconds(), detail, hook)
 			if err != nil {
@@ -275,7 +276,11 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 			if asJSON {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
-				return enc.Encode(st)
+				// AdoptStats 字段原样展开；预索引遇到的坏文件另开 bad_files 字段（不丢信号）
+				return enc.Encode(struct {
+					store.AdoptStats
+					BadFiles []string `json:"bad_files,omitempty"`
+				}{st, badFiles})
 			}
 			if st.Injects == 0 {
 				fmt.Fprintf(out, "近 %d 天没有注入记录\n", days)
@@ -329,22 +334,24 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 // 为什么不自己做"按会话 id 找 transcript"：采集源的登记就是唯一可信的真相（maintain 用的
 // 也是它）。实测近 14 天 61 个未索引会话，两个已登记根目录里**一个都找不到**——
 // 那说明缺的是采集时机（transcript 在采集前就被清了），不是缺一个补采按钮。
-func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook string) {
+// 返回值是预索引中遇到的坏文件告警（--json 时并入输出，不静默跳过）。
+func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook string) []string {
 	before, err := db.NotIndexedSessions(since, hook)
 	if err != nil {
 		if !asJSON {
 			fmt.Fprintf(out, "预索引：读未索引会话失败（%v），跳过\n\n", err)
 		}
-		return
+		return nil
 	}
 	srcs, err := db.SourcesAll()
 	if err != nil {
 		if !asJSON {
 			fmt.Fprintf(out, "预索引：读采集源登记失败（%v），跳过\n\n", err)
 		}
-		return
+		return nil
 	}
 	var events, sessions int
+	var badFiles []string
 	for _, s := range srcs {
 		if s.Kind != "jsonl" {
 			continue
@@ -367,7 +374,9 @@ func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook
 		if !asJSON {
 			fmt.Fprintf(out, "  源 %s：文件 %d（跳过 %d）新增会话 %d 事件 %d\n",
 				s.ID, st.Files, st.Skipped, st.Sessions, st.Events)
+			printBadFiles(out, st)
 		}
+		badFiles = append(badFiles, badFileWarnings(s.ID, st)...)
 	}
 	after, err := db.NotIndexedSessions(since, hook)
 	if err != nil {
@@ -379,6 +388,7 @@ func runAdoptReindex(db *store.DB, out io.Writer, asJSON bool, since int64, hook
 			sessions, events, len(before), len(after), len(before)-len(after))
 		fmt.Fprintln(out, "　　还留在「未索引」的那些，是 transcript 不在任何登记源根里（被清理、在别的机器上，或所在源已停用——启用后可救回）。")
 	}
+	return badFiles
 }
 
 // printAdoptFunnel 六级漏斗：注入 → 带归属 → 已索引 → 带片段 → 有新事件 → 采纳。

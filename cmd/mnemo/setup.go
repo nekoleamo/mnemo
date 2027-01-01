@@ -122,6 +122,8 @@ func setupCmd() *cobra.Command {
 					}
 					fmt.Fprintf(tx, "  源 %s：文件 %d（跳过 %d）会话 %d 事件 %d\n",
 						s.ID, st.Files, st.Skipped, st.Sessions, st.Events)
+					printBadFiles(tx, st)
+					rep.Warnings = append(rep.Warnings, badFileWarnings(s.ID, st)...)
 					rep.Indexed += st.Events
 				}
 				// 模板问：零模型、几百毫秒，是 base 档表达类查询的主力

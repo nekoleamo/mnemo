@@ -547,6 +547,8 @@ func runCaptureOnly(db *store.DB, out io.Writer) (time.Time, string, int, error)
 //
 // runIndexSource 的 BadFiles/BadPaths 必须在每个生产调用点露出来，否则坏文件
 // 还是被静默跳过（runindexsource-badfiles-badpaths）；口径与 index 命令一致。
+// 四个生产调用点全部覆盖：index（自带等价出口）、maintain 两处（此处）、
+// feedback adopt --reindex 预索引、setup 首索引；非人类输出（--json）走 badFileWarnings。
 func printBadFiles(out io.Writer, st runStats) {
 	if st.BadFiles == 0 {
 		return
@@ -555,6 +557,19 @@ func printBadFiles(out io.Writer, st runStats) {
 	for _, p := range st.BadPaths {
 		fmt.Fprintf(out, "      %s\n", p)
 	}
+}
+
+// badFileWarnings 把坏文件信号并入告警列表（setup 的 rep.Warnings / feedback --json 共用），
+// 让非人类输出路径也不会把坏文件丢掉；口径与 printBadFiles 一致。
+func badFileWarnings(srcID string, st runStats) []string {
+	if st.BadFiles == 0 {
+		return nil
+	}
+	ws := []string{fmt.Sprintf("源 %s 坏文件 %d（已跳过，游标不动，下一轮会重试）", srcID, st.BadFiles)}
+	for _, p := range st.BadPaths {
+		ws = append(ws, fmt.Sprintf("源 %s 坏文件：%s", srcID, p))
+	}
+	return ws
 }
 
 // runRetitleTitles 一次性回填存量垃圾标题：把 ProbeSkipReason 判为机器形状的标题
