@@ -52,9 +52,12 @@ OWNER_PUBLIC_SHAPES = (
 HOME_DIR = os.path.expanduser("~")
 # 家目录那两条规则加了 IGNORECASE 之后与 GitHub 的公开地址同形：`api.github.com/users/<owner>`
 # （标准 REST 路径）与网页版 `github.com/users/<owner>` 里的 `/users/` 不是本机痕迹，
-# 命中一次整次发布就判 BAD（2026-12-31 审查）。两者域名都以 `github.com` 收尾，用一条定长
-# 反向断言直接在正则里豁免（`(?<!...)` 只吃定长）。
-USERS_URL_EXEMPT = r"(?<!github\.com)"
+# 命中一次整次发布就判 BAD（2026-12-31 审查）。两者域名都以 `github.com` 收尾，用两条定长
+# 反向断言豁免（`(?<!...)` 只吃定长）：
+#   - 前面紧跟 `github.com` → 豁免；
+#   - 但若 `github.com` 前面又紧跟着域名字符（`evilgithub.com`）→ 不豁免（旧版只看前 10 个
+#     字符恰为 `github.com`，恶意子域串也放行）；子域 `api.github.com` 前是 `.`，仍豁免。
+USERS_URL_EXEMPT = r"(?:(?<!github\.com)|(?<=[A-Za-z0-9-]github\.com))"
 
 # 测试夹具：这些文件里**故意**写着真实格式的假密钥（红act 用例需要），
 # 报 INFO 而不是 BAD，免得每次都把同一个假值当成泄漏。
@@ -697,15 +700,12 @@ def check_history(rep):
     # -o 让每行带**命中串**：这样才能对"门禁脚本自身"只豁免那几个占位值，而不是整文件豁免
     # （2026-12-09 审查）。输出形状是 `<rev>:<path>:<match>`（路径里没有冒号，match 是
     # [A-Za-z0-9_-]，所以按第一个冒号剥 rev、最后一个冒号取 match 是安全的）。
-    hist = subprocess.run(
+    # 按 \n 切记录（grep_records），不能 .stdout.split()：路径含空格时命中会被切碎/归错路径。
+    hist = grep_records(subprocess.run(
         "git grep -o -E 'sk-[A-Za-z0-9_-]{20}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}' $(git rev-list --all) 2>/dev/null",
-        shell=True, capture_output=True, text=True).stdout.split()
+        shell=True, capture_output=True, text=True).stdout)
     hist_fixtures, hist_bad = set(), set()
-    for line in hist:
-        if ":" not in line:
-            continue
-        rest, match = line.rsplit(":", 1)
-        path = rest.split(":", 1)[1] if ":" in rest else rest
+    for path, match in h2_records("\n".join(hist)):
         if secret_is_fixture(path):
             hist_fixtures.add(path)  # 夹具文件整文件豁免（红act 用例要真实格式的假值）
             continue
@@ -731,6 +731,24 @@ def check_history(rep):
 def git_run(args):
     """跑一条 git 命令并把输出抓下来（H3 的默认执行器；selftest 会换成假的）。"""
     return subprocess.run(args, capture_output=True, text=True)
+
+
+def h2_records(out):
+    """把 `git grep -o` 的 stdout 解析成 `[(path, match), …]`。
+
+    只按 `\n` 切记录（grep_records），**不能**按空白 split：路径含空格时命中会被
+    切碎、归到错路径（2026-12-31 审查：h2-git-grep）。输出形状 `<rev>:<path>:<match>`：
+    rev 是 sha（不含冒号），match 是 [A-Za-z0-9_-]，所以按第一个冒号剥 rev、最后一个冒号
+    取 match 是安全的。
+    """
+    recs = []
+    for line in grep_records(out):
+        if ":" not in line:
+            continue
+        rest, match = line.rsplit(":", 1)
+        path = rest.split(":", 1)[1] if ":" in rest else rest
+        recs.append((path, match))
+    return recs
 
 
 def grep_records(out):
@@ -1012,6 +1030,12 @@ def selftest():
     check_history_h3(rep, run=_fake_git(grep_out="deadbeef:docs/x.md:01a" + "12345\n"))
     want("H3：有命中判 WARN（洗不洗历史由人拍板，不是 BAD）", rep.worst() == WARN)
 
+    # H2：`git grep -o` 记录只按 \n 切（grep_records），不能按空白 split —— 路径含空格
+    # 时命中必须归到完整路径，不能截断/归错（2026-12-31 审查：h2-git-grep）。
+    _h2m = "sk-" + "A" * 24
+    want("H2：路径含空格时命中归对路径（不按空白 split）",
+         h2_records("deadbeef:docs/my notes.md:" + _h2m + "\n") == [("docs/my notes.md", _h2m)])
+
     def _plan(rev, path, text, lno="1"):
         """`git grep -n -z` 的一条记录：`<rev>:<path>\0<行号>\0<整行>` + 行尾 `\n`。
 
@@ -1174,6 +1198,9 @@ def selftest():
     want("家目录规则放行 github.com/users/<owner>（公开网页地址）",
          not any(rx.search("https://github.com/users/" + _owner + "/repos")
                  for _, rx in private_markers()))
+    want("家目录规则不放行恶意串（evilgithub.com/users/<owner> 仍报）",
+         any(rx.search("https://evilgithub.com/users/" + _owner + "/x")
+             for _, rx in private_markers()))
     want("3. 公开地址豁免不是整类放宽（同文本里的真家目录仍报）",
          any(rx.search("https://api.github.com/users/" + _owner + " and " + HOME_DIR + "/x")
              for _, rx in private_markers()))

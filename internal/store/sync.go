@@ -807,6 +807,11 @@ func (d *DB) ImportTombstone(t SyncTombstone, apply bool) (ImportResult, error) 
 		var err error
 		if text != "" {
 			cur, err = d.NoteByTextKind(project, kind, text)
+			// 精确匹配落空再按 hash 认领（与导出侧不带正文同一口径）：本地正文只有空白/
+			// 大小写差异时精确匹配会漏删（sync.go 债务：apply 删除传播不回退 hash）。
+			if err == nil && cur == nil {
+				cur, err = d.NoteByTextHash(project, kind, hash)
+			}
 		} else {
 			cur, err = d.NoteByTextHash(project, kind, hash)
 		}

@@ -18,6 +18,7 @@ package store
 import (
 	"encoding/json"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -186,13 +187,40 @@ func clipRunes(s string, n int) string {
 // InjectMarkPrefix 判别片段的前缀（注入块末尾 `#m:<会话短id>:<seq>`）。
 const InjectMarkPrefix = "#m:"
 
+// injectLogIdxOnce 每个 *DB 句柄只尝试补一次 inject_log(session_id) 索引。
+var injectLogIdxOnce sync.Map // *DB -> struct{}
+
+// ensureInjectLogSessionIndex 给 inject_log(session_id) 补幂等索引。
+//
+// 为什么要补：InjectSeqFor 每轮注入都按 session 计数，而 schema.sql（v26）还没给
+// inject_log 建 session_id 索引，COUNT(*) 会全表扫 inject_log。写句柄在时补一条
+// CREATE INDEX IF NOT EXISTS（schema.sql 补上同名索引后这里就是 no-op）；只读句柄
+// （OpenRead）补不了，按原查询走。失败不致命：seq 只服务可读性，不能把注入搞挂。
+func (d *DB) ensureInjectLogSessionIndex() {
+	if d.w == nil {
+		return
+	}
+	if _, loaded := injectLogIdxOnce.LoadOrStore(d, struct{}{}); loaded {
+		return
+	}
+	_, _ = d.w.Exec(`CREATE INDEX IF NOT EXISTS ix_inject_log_session ON inject_log(session_id)`)
+}
+
 // InjectSeqFor 该会话已记账的注入次数 + 1（`#m:<sid>:<seq>` 里的 seq）。
 //
 // 口径：inject_log 按 session 计数，**不新列**（v26 定案）—— seq 只服务"这次注入在这个
 // 会话里是第几次"的可读性，不参与任何统计。读库失败退 1（不能让记账把注入本身搞挂）。
+// 查询条件必须可走索引（`session_id = ?1`，不再用 COALESCE(session_id,”) 包住列，
+// 否则即使有索引也用不上）。
 func (d *DB) InjectSeqFor(sessionID string) int {
+	d.ensureInjectLogSessionIndex()
+	q := `SELECT COUNT(*) FROM inject_log WHERE session_id = ?1`
+	if sessionID == "" {
+		// 与旧口径等价：空会话 id 也计入 session_id 为 NULL 的行。
+		q = `SELECT COUNT(*) FROM inject_log WHERE session_id IS NULL OR session_id = ''`
+	}
 	var n int
-	if err := d.R().QueryRow(`SELECT COUNT(*) FROM inject_log WHERE COALESCE(session_id,'') = ?1`, sessionID).Scan(&n); err != nil {
+	if err := d.R().QueryRow(q, sessionID).Scan(&n); err != nil {
 		return 1
 	}
 	return n + 1

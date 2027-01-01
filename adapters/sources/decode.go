@@ -22,6 +22,14 @@ func (s Spec) decodeLine(line []byte, sessionID string, turn *int) (rows []store
 	if !eligible {
 		return nil, ts, false, false
 	}
+	// case 级 require 先于 key 分派（与 spec.go 的 decodeLineRule 同口径）：命中即整行走
+	// 该规则，不再落回 key 分派。以前这一步只在 decodeLineRule 里做，decodeLine 直接调
+	// 会漏掉 require_cases（两条入口行为分叉）；两边都接上后 decodeLine 单独跑也等价。
+	for i := range s.RequireCases {
+		if requireMatch(root, s.RequireCases[i].Require) {
+			return s.decodeCase(root, raw, &s.RequireCases[i].Case, sessionID, turn, ts), ts, true, false
+		}
+	}
 	key := firstStr(root, s.Key)
 	if key == "" {
 		return nil, ts, true, false
