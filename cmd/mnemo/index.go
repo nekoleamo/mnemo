@@ -29,7 +29,7 @@ func indexCmd() *cobra.Command {
 	)
 	c := &cobra.Command{
 		Use:   "index",
-		Short: "增量索引会话（内置 pi / claude / codex，可扩展）",
+		Short: fmt.Sprintf("增量索引会话（内置 %s，可扩展）", strings.Join(sources.IDs(), " / ")),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			spec, ok := sources.Get(source)
 			if !ok {
@@ -76,6 +76,14 @@ func indexCmd() *cobra.Command {
 			if st.BadLines > 0 {
 				fmt.Fprintf(out, "坏行 %d（已跳过）\n", st.BadLines)
 			}
+			// 坏文件（损坏/截断/解压超限/stat 失败等）：以前被 runStats 丢掉，坏文件从此静默
+			// 消失（游标不动 → 每轮重试却永远没人知道）。必须有生产出口：计数 + 逐条路径原因。
+			if st.BadFiles > 0 {
+				fmt.Fprintf(out, "坏文件 %d（已跳过，游标不动，下一轮会重试）\n", st.BadFiles)
+				for _, p := range st.BadPaths {
+					fmt.Fprintf(out, "  %s\n", p)
+				}
+			}
 			fmt.Fprintf(out, "耗时 %s（%.0f ms）\n", elapsed.Round(time.Millisecond), float64(elapsed.Microseconds())/1000)
 			// 派生层自动刷新（opt-in）：LSA / 向量 / 模板问都是快照，不刷新就会悄悄变旧。
 			// 默认关——三个层各有代价（LSA 8s+42MB、向量 34s+需服务在线），不该让一次普通索引变慢。
@@ -103,7 +111,7 @@ func indexCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&source, "source", "pi", "采集源（内置 pi / claude / codex，可扩展）")
+	c.Flags().StringVar(&source, "source", "pi", fmt.Sprintf("采集源（内置 %s，可扩展）", strings.Join(sources.IDs(), " / ")))
 	c.Flags().StringVar(&root, "root", "", "会话根目录（默认取该源声明里的路径）")
 	c.Flags().StringVar(&dbPath, "db", defaultDB(), "数据库路径")
 	c.Flags().BoolVarP(&verbose, "verbose", "v", false, "打印库内条数")
@@ -134,7 +142,9 @@ func runIndexSource(db *store.DB, srcID, root string) (runStats, error) {
 		_ = db.FailCursor(srcID, err)
 		return runStats{}, err
 	}
-	st := runStats{s.Files, s.Pruned, s.Skipped, s.Sessions, s.Events, s.BytesRead, s.BadLines}
+	st := runStats{Files: s.Files, Pruned: s.Pruned, Skipped: s.Skipped, Sessions: s.Sessions,
+		Events: s.Events, BytesRead: s.BytesRead, BadLines: s.BadLines,
+		BadFiles: s.BadFiles, BadPaths: s.BadPaths}
 	blob, err := json.Marshal(cur)
 	if err != nil {
 		return st, err
@@ -235,4 +245,8 @@ type runStats struct {
 	Events    int
 	BytesRead int64
 	BadLines  int
+	// BadFiles / BadPaths 必须原样带出去：适配器侧统计了却在 runStats 丢掉，
+	// 坏文件就没有任何生产出口（badfile-signal-dropped / silent-error-swallow）。
+	BadFiles int
+	BadPaths []string
 }

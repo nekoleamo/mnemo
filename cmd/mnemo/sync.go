@@ -211,6 +211,25 @@ func noteSyncHash(n store.Note) string {
 	return store.Hash(store.Normalize(n.Text) + "\x00" + n.State + "\x00" + n.Tags)
 }
 
+// normalizeTombstoneProject 墓碑认领键的 project 归一：与笔记导入侧
+// store.NormalizeNoteProject 同一口径（否则墓碑拦截键与笔记认领键对不上）。
+// 墓碑不带 scope：本地存在该目录的绝对路径按 scope='repo' 原样保留（仓库记忆的
+// project 故意存仓库根绝对路径），其余按普通项目名归一；空值保持空（留给
+// ImportTombstone 报错，不能缺省成 "*" 放大删除/拦截范围）。
+func normalizeTombstoneProject(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	scope := ""
+	if filepath.IsAbs(p) {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			scope = "repo"
+		}
+	}
+	return store.NormalizeNoteProject(p, scope)
+}
+
 func syncImportCmd() *cobra.Command {
 	var dbPath, inPath string
 	var dry, noReindex, applyTombstones bool
@@ -506,10 +525,11 @@ func syncImportCmd() *cobra.Command {
 						continue
 					}
 					tb := *it.Tombstone
+					tb.Project = normalizeTombstoneProject(tb.Project)
 					if dry {
 						// dry 只数：本地已有同认领键的笔记 = 会更新（--apply-tombstones 时才删）
 						if tb.Text != "" {
-							if cur, err := db.NoteByTextKind(strings.TrimSpace(tb.Project), strings.TrimSpace(tb.Kind), tb.Text); err != nil {
+							if cur, err := db.NoteByTextKind(tb.Project, strings.TrimSpace(tb.Kind), tb.Text); err != nil {
 								return err
 							} else if cur != nil && applyTombstones {
 								nTombDel++

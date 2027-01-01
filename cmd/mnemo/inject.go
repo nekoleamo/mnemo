@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -185,15 +186,7 @@ func injectCmd() *cobra.Command {
 			// 加了反而会挤掉预算里的正文（cli 手动跑/评测都走无会话路径，输出逐字节不变）。
 			if rendered != "" && strings.TrimSpace(sessionID) != "" {
 				if mark := injectMark(db, r, sessionID); mark != "" {
-					// 判别片段也是输出，必须一起受 --budget 约束（预算连锚都放不下时不加）。
-					if avail := budget - len(mark); avail > 0 {
-						if len(rendered) > avail {
-							rendered = clipInjectBytes(rendered, avail)
-						}
-						if rendered != "" {
-							rendered += mark
-						}
-					}
+					rendered = withInjectMark(rendered, mark, budget)
 				}
 			}
 			// 答案存在性自检（`MNEMO_ANSWER_GATE=1`）：只走 stderr，stdout 一字不动 ——
@@ -574,8 +567,32 @@ func clipInjectToTokenBudget(s string, maxTokens int) string {
 	return out
 }
 
+// withInjectMark 在 --budget 内把计量锚追加到注入块末尾。
+//
+// P3 不变式：锚必须**独占一行**（InjectKeys 按行识别 `#m:`）；以前直接拼接，
+// 预算裁剪的兜底路径不带尾换行时锚会被粘进截断行，adopt 就认不出来了。
+// 预算连锚（含它前面的换行）都放不下时保持原块、不加锚。
+func withInjectMark(rendered, mark string, budget int) string {
+	if rendered == "" || mark == "" {
+		return rendered
+	}
+	avail := budget - len(mark) - 1 // 预留锚前的换行，保证锚独占一行
+	if avail <= 0 {
+		return rendered
+	}
+	if len(rendered) > avail {
+		rendered = clipInjectBytes(rendered, avail)
+	}
+	rendered = strings.TrimRight(rendered, "\n")
+	if rendered == "" {
+		return ""
+	}
+	return rendered + "\n" + mark
+}
+
 // clipInjectBytes 按字节上限裁注入块（保留首行提示，优先按行丢尾部；
 // 单行超限时按 UTF-8 边界截断）。
+// 两条路径都保证结果带尾换行：后面要接计量锚，没有换行锚会被粘进断行。
 func clipInjectBytes(s string, max int) string {
 	if max <= 0 {
 		return ""
@@ -594,11 +611,18 @@ func clipInjectBytes(s string, max int) string {
 		}
 		lines = lines[:len(lines)-1]
 	}
-	cut := max
+	if max < 2 {
+		return ""
+	}
+	cut := max - 1 // 预留尾换行
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut]
+	out := strings.TrimRight(s[:cut], "\n")
+	if out == "" {
+		return ""
+	}
+	return out + "\n"
 }
 
 const (
@@ -888,7 +912,7 @@ func notesFirst(hits []retrieve.Hit) []retrieve.Hit {
 // （维持“这轮不注入”，不拿事件元数据当查询）。
 func sessionStartTranscriptQuery(raw string) string {
 	path := jsonField(raw, "transcript_path")
-	if path == "" {
+	if !validTranscriptPath(path) {
 		return ""
 	}
 	f, err := os.Open(path)
@@ -920,6 +944,23 @@ func sessionStartTranscriptQuery(raw string) string {
 		}
 	}
 	return ""
+}
+
+// validTranscriptPath 校验外部 JSON 递进来的 transcript_path（低危：不校验就是
+// 任意路径读取）。必须是绝对路径、无 `..` 绕行、.jsonl 结尾、且是常规文件
+// （Lstat：拒绝设备/FIFO/目录/软链）。不合法就当作没有 transcript。
+func validTranscriptPath(p string) bool {
+	if p == "" || !filepath.IsAbs(p) || filepath.Ext(p) != ".jsonl" {
+		return false
+	}
+	if filepath.Clean(p) != p {
+		return false
+	}
+	st, err := os.Lstat(p)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	return true
 }
 
 // transcriptUserText 取 Claude Code transcript 一行里的用户正文（纯字符串或 text 块）。

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nekoleamo/mnemo/internal/maint"
 	"github.com/nekoleamo/mnemo/internal/store"
@@ -745,5 +746,155 @@ func TestInjectMarkWithinBudget(t *testing.T) {
 	}
 	if len(out) > budget {
 		t.Fatalf("输出超过预算 %d：实际 %d\n%s", budget, len(out), out)
+	}
+	// P3 不变式：计量锚必须独占末行、能被 InjectKeys 原样认出
+	// （被粘进截断行时 Contains("#m:") 仍为真，旧断言断不出来）。
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	markLine := lines[len(lines)-1]
+	if !strings.HasPrefix(markLine, store.InjectMarkPrefix) {
+		t.Fatalf("计量锚必须独占末行（不能粘进断行）：%q\n%s", markLine, out)
+	}
+	found := false
+	for _, k := range store.InjectKeys(out, 6) {
+		if k == markLine {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("InjectKeys 没认出计量锚 %q：%v\n%s", markLine, store.InjectKeys(out, 6), out)
+	}
+}
+
+// TestClipInjectBytesFallbackKeepsNewline 单行超限兜底路径（clipInjectBytes 最后那段）：
+// 必须带尾换行且不切坏 UTF-8，否则后面接的计量锚会被粘进截断行（adopt-anchor-evicted）。
+func TestClipInjectBytesFallbackKeepsNewline(t *testing.T) {
+	long := strings.Repeat("记", 100) // 无换行单行 → 必走兜底
+	got := clipInjectBytes(long, 40)
+	if len(got) > 40 {
+		t.Fatalf("兜底路径越界：%d > 40", len(got))
+	}
+	if !strings.HasSuffix(got, "\n") {
+		t.Fatalf("兜底路径必须带尾换行：%q", got)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("兜底路径切坏了 UTF-8：%q", got)
+	}
+	marked := withInjectMark(long, "#m:01abcdef:7\n", 40)
+	if len(marked) > 40 {
+		t.Fatalf("追加锚后超预算：%d > 40", len(marked))
+	}
+	ml := strings.Split(strings.TrimRight(marked, "\n"), "\n")
+	if ml[len(ml)-1] != "#m:01abcdef:7" {
+		t.Fatalf("锚必须独占末行：%q", marked)
+	}
+	keys := store.InjectKeys(marked, 6)
+	ok := false
+	for _, k := range keys {
+		if k == "#m:01abcdef:7" {
+			ok = true
+		}
+	}
+	if !ok {
+		t.Fatalf("InjectKeys 没认出锚：%v（%q）", keys, marked)
+	}
+	// 多行块裁到只剩首行也超限时同样走兜底：同样要尾换行
+	multi := "> 首行很长" + strings.Repeat("甲", 40) + "\n- 条目\n"
+	if g := clipInjectBytes(multi, 30); len(g) > 30 || !strings.HasSuffix(g, "\n") {
+		t.Fatalf("多行块兜底也要尾换行：%q", g)
+	}
+}
+
+// TestValidTranscriptPath 外部 JSON 的 transcript_path 不能直接当文件路径读：
+// 只收绝对、无绕行、.jsonl、常规文件（软链/目录/设备都拒）。
+func TestValidTranscriptPath(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "session.jsonl")
+	if err := os.WriteFile(good, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !validTranscriptPath(good) {
+		t.Fatalf("合法 transcript 应通过：%q", good)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "dir.jsonl"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		"",
+		"session.jsonl",
+		filepath.Join(dir, "session.txt"),
+		dir + "/../" + filepath.Base(dir) + "/session.jsonl",
+		filepath.Join(dir, "missing.jsonl"),
+		filepath.Join(dir, "dir.jsonl"),
+	} {
+		if validTranscriptPath(bad) {
+			t.Fatalf("不合法路径应拒绝：%q", bad)
+		}
+	}
+	link := filepath.Join(dir, "link.jsonl")
+	if err := os.Symlink(good, link); err == nil {
+		if validTranscriptPath(link) {
+			t.Fatalf("软链应拒绝：%q", link)
+		}
+	}
+	if got := sessionStartTranscriptQuery(`{"transcript_path":"session.jsonl"}`); got != "" {
+		t.Fatalf("相对路径不应被读取：%q", got)
+	}
+}
+
+// TestIndexSurfacesBadFiles 坏文件信号必须有生产出口：
+// 以前 runStats 把 BadFiles/BadPaths 整体丢掉，坏文件静默消失（badfile-signal-dropped /
+// silent-error-swallow）；这里同时钉住 stat 失败分支（悬空软链 → os.Stat 失败跳过）。
+func TestIndexSurfacesBadFiles(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "sessions")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(root, "bad.jsonl")
+	if err := os.Symlink(filepath.Join(dir, "missing-target.jsonl"), bad); err != nil {
+		t.Skipf("当前环境不能建软链：%v", err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "idx.db")
+	out, err := runCLI(t, "index", "--source", "pi", "--root", root, "--db", dbPath)
+	if err != nil {
+		t.Fatalf("index: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "坏文件 1") {
+		t.Fatalf("index 输出必须报坏文件数（坏文件信号不能被丢掉）：\n%s", out)
+	}
+	if !strings.Contains(out, "bad.jsonl") {
+		t.Fatalf("index 输出必须带坏文件路径与原因：\n%s", out)
+	}
+}
+
+// TestSyncImportTombstoneProjectNormalized 墓碑认领键 project 必须与笔记导入侧同口径归一
+// （绝对路径归一成项目短名），否则墓碑拦不住 / 删不到同认领键的本地笔记。
+func TestSyncImportTombstoneProjectNormalized(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "sync.db")
+	const text = "构建必须走 sandbox.sh"
+	if out, err := runCLI(t, "note", "add", "--db", dbPath, "--kind", "decision", "--project", "mnemo", "--", text); err != nil {
+		t.Fatalf("note add: %v\n%s", err, out)
+	}
+	row, _ := json.Marshal(store.SyncItem{Kind: "tombstone", Tombstone: &store.SyncTombstone{
+		Project: "/Users/nobody/Documents/Working/mnemo/", Kind: "decision", Text: text,
+		DeletedAt: time.Now().UnixMilli(),
+	}})
+	nd := string(row) + "\n"
+	inPath := filepath.Join(t.TempDir(), "sync.ndjson")
+	if err := os.WriteFile(inPath, []byte(nd), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// dry 口径也要归一（否则预演说 0、真跑却删）
+	if out, err := runCLI(t, "sync", "import", inPath, "--db", dbPath, "--dry", "--apply-tombstones"); err != nil {
+		t.Fatalf("sync import --dry: %v\n%s", err, out)
+	} else if !strings.Contains(out, "删除传播 1") {
+		t.Fatalf("dry 应按归一后的认领键数出删除传播 1：\n%s", out)
+	}
+	out, err := runCLI(t, "sync", "import", inPath, "--db", dbPath, "--apply-tombstones", "--no-reindex")
+	if err != nil {
+		t.Fatalf("sync import: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "删除传播 1") {
+		t.Fatalf("墓碑应按归一后的 project 认领并删除本地笔记：\n%s", out)
 	}
 }
