@@ -50,14 +50,52 @@ OWNER_PUBLIC_SHAPES = (
     "{owner}.github.io/",        # GitHub Pages 站点：<owner>.github.io/<repo>/
 )
 HOME_DIR = os.path.expanduser("~")
-# 家目录那两条规则加了 IGNORECASE 之后与 GitHub 的公开地址同形：`api.github.com/users/<owner>`
-# （标准 REST 路径）与网页版 `github.com/users/<owner>` 里的 `/users/` 不是本机痕迹，
-# 命中一次整次发布就判 BAD（2026-12-31 审查）。两者域名都以 `github.com` 收尾，用两条定长
-# 反向断言豁免（`(?<!...)` 只吃定长）：
-#   - 前面紧跟 `github.com` → 豁免；
-#   - 但若 `github.com` 前面又紧跟着域名字符（`evilgithub.com`）→ 不豁免（旧版只看前 10 个
+# 家目录那两条规则加了 IGNORECASE 之后与公开站点的 `/users/<owner>` 路径同形：
+# `api.github.com/users/<owner>`（标准 REST 路径）、网页版 `github.com/users/<owner>`、
+# 以及 gitee/gitlab 等托管站点的同名路径里的 `/users/` 不是本机痕迹，命中一次整次发布
+# 就判 BAD（2026-12-31 审查）。
+#
+# 豁免只认**枚举的公开站点**（USERS_URL_HOSTS），不按「任意域名 /users/」放宽 ——
+# 后者会把 `evilgithub.com/users/<owner>` 这类恶意串一起放行（自检反例钉着，
+# 2027-01-01 债务：users-github-com）。
+USERS_URL_HOSTS = (
+    "github.com", "api.github.com", "gitee.com", "gitlab.com",
+    "bitbucket.org", "codeberg.org", "git.sr.ht",
+)
+# 豁免写成两条定长反向断言（`(?<!...)` 只吃定长）：
+#   - 前面紧跟任一公开站点域名 → 豁免（一组负向 lookbehind 取交，就是“不是其中任何一个”）；
+#   - 但若站点域名前面又紧跟着域名字符（`evilgithub.com`）→ 不豁免（旧版只看前 10 个
 #     字符恰为 `github.com`，恶意子域串也放行）；子域 `api.github.com` 前是 `.`，仍豁免。
-USERS_URL_EXEMPT = r"(?:(?<!github\.com)|(?<=[A-Za-z0-9-]github\.com))"
+# 工作树（:private_markers 的 home_dir_rules）与 H3 历史扫描共用同一份，避免两套口径再漂移
+# （2027-01-01 债务：users-url-h3）。
+USERS_URL_EXEMPT = (
+    "(?:"
+    + "".join(r"(?<!" + re.escape(h) + ")" for h in USERS_URL_HOSTS)
+    + r"|(?<=[A-Za-z0-9-]github\.com))"
+)
+
+
+def home_dir_rules(owner):
+    """家目录形态的（名字, 正则）表：工作树第 3 条与 H3 历史扫描**共用同一份**。
+
+    为什么不各写一套（2027-01-01 债务：users-url-h3）：H3 的 grep 是 ERE，不支持
+    lookbehind，以前两边各拼各的 —— 豁免只加在工作树，历史扫描仍把公开 `/users/` 地址报成
+    命中。现在两边都走这里（H3 用 grep 粗筛整行再用同一份正则判白名单）。
+    """
+    out = [
+        # 与 H3 的 `git grep -i` 同口径：大小写变体同样是本机痕迹（2026-12-31 审查）
+        ("家目录", re.compile(USERS_URL_EXEMPT + re.escape(HOME_DIR), re.IGNORECASE)),
+    ]
+    if owner:
+        # 两侧都要边界，且两种分隔符都吃（2026-12-08 审查）：
+        # 左边放宽到行首或 `\ / ~`（反斜杠形态 `C:\Users\<owner>\...` 是本机真语料，
+        # 以前整类漏报）；右边用负向前瞻挡住同名前缀（`Users/<owner>x` 不是家目录，却会被
+        # 当 BAD 硬挡发布）。
+        out.append(("家目录（无前导斜杠）", re.compile(
+            USERS_URL_EXEMPT + r"(?:^|[\\/~])Users[\\/]" + re.escape(owner)
+            + r"(?![A-Za-z0-9_.-])",
+            re.IGNORECASE)))
+    return out
 
 # 测试夹具：这些文件里**故意**写着真实格式的假密钥（红act 用例需要），
 # 报 INFO 而不是 BAD，免得每次都把同一个假值当成泄漏。
@@ -94,22 +132,9 @@ def private_markers():
     名字取 `repo_owner()`（读 go.mod）：本机与 CI 同一判据，不把用户名写死在源码里。
     """
     owner = repo_owner()
-    out = [
-        # 与 H3 的 `git grep -i` 同口径：大小写变体同样是本机痕迹（2026-12-31 审查）
-        ("家目录", re.compile(USERS_URL_EXEMPT + re.escape(HOME_DIR), re.IGNORECASE)),
-        # 字面量拆开拼：第 3 条不再整文件豁免本脚本（2026-12-09 审查），规则文本本身
-        # 不能把自己判红。
-        ("私有 Plan 路径", PLAN_REAL_RX),
-    ]
-    if owner:
-        # 两侧都要边界，且两种分隔符都吃（2026-12-08 审查）：
-        # 左边放宽到行首或 `\ / ~`（反斜杠形态 `C:\Users\<owner>\...` 是本机真语料，
-        # 以前整类漏报）；右边用负向前瞻挡住同名前缀（`Users/<owner>x` 不是家目录，却会被
-        # 当 BAD 硬挡发布）。
-        out.append(("家目录（无前导斜杠）", re.compile(
-            USERS_URL_EXEMPT + r"(?:^|[\\/~])Users[\\/]" + re.escape(owner)
-            + r"(?![A-Za-z0-9_.-])",
-            re.IGNORECASE)))
+    # 字面量拆开拼：第 3 条不再整文件豁免本脚本（2026-12-09 审查），规则文本本身
+    # 不能把自己判红。
+    out = home_dir_rules(owner) + [("私有 Plan 路径", PLAN_REAL_RX)]
     return out
 
 # ❌ 类：本机私有词（产品名 / 旧系统名 / 基础设施名）。
@@ -831,9 +856,6 @@ def check_history_h3(rep, run=None):
         if ere:
             pats.append(ere)
         owner = repo_owner()
-        if owner:
-            # 两侧都要形态：`/Users/<owner>` 与相对形态 `Users/<owner>`（历史注释里就是这么写的）
-            pats.append(r"Users[\\/]" + re.escape(owner))
         if pats:
             # -o 要命中串：这样才能"只放行门禁脚本里那几个自指字面量"，而不是整文件豁免
             # （与密钥侧 H2 同一手法）。输出形状 `<rev>:<path>:<match>`。
@@ -848,6 +870,17 @@ def check_history_h3(rep, run=None):
                 if not path:
                     continue
                 hist_hits.setdefault(path, set()).add(rev[:7])
+        # 家目录形态单独一把（2027-01-01 债务：users-url-h3）：与工作树第 3 条共用
+        # home_dir_rules()（带 USERS_URL_EXEMPT 豁免）—— ERE 不支持 lookbehind，两套口径会再漂移。
+        # grep 只做粗筛（-i 整行），判白名单用同一份 Python 正则。
+        if owner:
+            r = run(["git", "-c", "core.quotePath=false", "grep", "-n", "-z", "-I", "-i", "-E",
+                     r"Users[\\/]" + re.escape(owner), *revs])
+            scan_failed = scan_failed or r.returncode not in (0, 1)
+            rules = home_dir_rules(owner)
+            for rev, path, text in plan_grep_records(r.stdout):
+                if any(rx.search(text) for _, rx in rules):
+                    hist_hits.setdefault(path, set()).add(rev[:7])
         # 私有 Plan 路径单独一把（2026-12-31）：要整行（`-n`，不带 `-o`），因为「裸前缀 vs
         # 带具体子目录」必须看前缀后面那一个字符 —— 合并进 -o 那把时两者命中串都是
         # `Documents/Plan/`，区分不开（adopt.go 的 10 个历史版本因此被报成永远洗不掉的 ⚠）。
@@ -1204,6 +1237,38 @@ def selftest():
     want("3. 公开地址豁免不是整类放宽（同文本里的真家目录仍报）",
          any(rx.search("https://api.github.com/users/" + _owner + " and " + HOME_DIR + "/x")
              for _, rx in private_markers()))
+    # 豁免不挑单一域名（2027-01-01 债务：users-github-com）：枚举的公开站点（gitee/gitlab…）
+    # 的 /users/<owner> 也不误报；未枚举的域名（含 evilgithub.com）仍报。
+    want("家目录规则放行 gitee.com/users/<owner>（枚举公开站点，不只 github.com）",
+         not any(rx.search("https://gitee.com/users/" + _owner + "/repos")
+                 for _, rx in private_markers()))
+    want("家目录规则放行 gitlab.com/users/<owner>",
+         not any(rx.search("https://gitlab.com/users/" + _owner)
+                 for _, rx in private_markers()))
+    want("家目录规则不放行未枚举域名（evil.example/users/<owner> 仍报）",
+         any(rx.search("https://evil.example/users/" + _owner + "/x")
+             for _, rx in private_markers()))
+    want("USERS_URL_EXEMPT 由 USERS_URL_HOSTS 枚举生成（不挑单一域名）",
+         all(re.escape(h) in USERS_URL_EXEMPT for h in USERS_URL_HOSTS) and len(USERS_URL_HOSTS) >= 3)
+    # H3 历史扫描与工作树共用 home_dir_rules（含同一份 users-URL 豁免，2027-01-01 债务）
+    def _fake_users_git(users_out):
+        """只让家目录形态那条 grep 出（带 -n -z 整行），其余 grep rc=1。"""
+        def run(args):
+            if "rev-list" in args:
+                return _CP(0, "deadbeef\n")
+            if "-n" in args and any("Users[" in a for a in args):
+                return _CP(0, users_out)
+            return _CP(1, "")
+        return run
+
+    rep = Report()
+    check_history_h3(rep, run=_fake_users_git(
+        _plan("deadbeef", "docs/x.md", "见 https://github.com/users/" + _owner)))
+    want("H3：公开站点 users-URL 不判 WARN（与工作树同一豁免）", rep.worst() not in (WARN, BAD))
+    rep = Report()
+    check_history_h3(rep, run=_fake_users_git(
+        _plan("deadbeef", "docs/x.md", "实测 /Users/" + _owner + "/x")))
+    want("H3：真家目录形态仍判 WARN（豁免不是整类放宽）", rep.worst() == WARN)
     want("module_slug 不为多层 group 丢 host",
          "/" not in module_slug().split("/")[0] and "." in module_slug().split("/")[0])
     want("密钥分流：夹具路径进 INFO、其余进 WARN（第 5 条与 H2 共用）",

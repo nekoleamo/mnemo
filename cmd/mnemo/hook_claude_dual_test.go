@@ -113,3 +113,40 @@ func TestClaudeHookCompactMatcherFixed(t *testing.T) {
 		t.Fatalf("doctor 应认已安装：%s", sb.String())
 	}
 }
+
+// TestClaudeHookUserSubstringNotSwallowed 用户钩子命令里含 ` inject --db ` 子串（但可执行文件
+// 不是 mnemo）时不能被当成我们的钩子误改/误删（2027-01-01 债务：hook-marker 松绑）。
+func TestClaudeHookUserSubstringNotSwallowed(t *testing.T) {
+	home := t.TempDir()
+	const userCmd = "/opt/foo inject --db /tmp/x --stdin-json prompt"
+	const userCmd2 = "echo mnemo inject --db /tmp/y"
+	path := writeClaudeSettings(t, home, `{
+	  "hooks": {"UserPromptSubmit": [{"hooks": [
+	    {"type": "command", "command": "`+userCmd+`"},
+	    {"type": "command", "command": "`+userCmd2+`"}
+	  ]}]}
+	}`)
+	if err := installClaudeHook(os.Stdout, home, "/tmp/a.db", "/usr/local/bin/mnemo", false); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), userCmd) || !strings.Contains(string(raw), userCmd2) {
+		t.Fatalf("用户含同名子串的钩子被吞了：\n%s", raw)
+	}
+	// 用户 2 条 + mnemo 1 条 = UserPromptSubmit 共 3 条命令
+	n := 0
+	for _, g := range claudeHookGroups(t, path, "UserPromptSubmit") {
+		n += len(g.Hooks)
+	}
+	if n != 3 {
+		t.Fatalf("UserPromptSubmit 应恰好 3 条命令（用户 2 + mnemo 1），实际 %d：%s", n, raw)
+	}
+	// 重复 install 仍幂等（不会把用户钩子当重复项丢掉）
+	if err := installClaudeHook(os.Stdout, home, "/tmp/a.db", "/usr/local/bin/mnemo", false); err != nil {
+		t.Fatalf("install2: %v", err)
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != string(raw) {
+		t.Fatalf("重复 install 不该改文件：\n前 %s\n后 %s", raw, after)
+	}
+}

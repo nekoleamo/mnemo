@@ -340,7 +340,15 @@ func syncImportCmd() *cobra.Command {
 							}
 							nNoteUpd++
 						default:
-							nNoteDup++
+							// hash 不同但状态一致、时间前进：只能是标签变了（认领键含正文，正文没变）。
+							// 采纳（只更 tags/updated_at），不能按 dup 静默丢弃（P5 ④ 的 hash 双判就是
+							// 为区分「一字未改」与「有变更」）。
+							if !dry {
+								if err := db.UpdateNoteFromSync(cur.ID, cur.State, n.Tags, n.UpdatedAt); err != nil {
+									return err
+								}
+							}
+							nNoteUpd++
 						}
 						continue
 					}
@@ -527,16 +535,21 @@ func syncImportCmd() *cobra.Command {
 					tb := *it.Tombstone
 					tb.Project = normalizeTombstoneProject(tb.Project)
 					if dry {
-						// dry 只数：本地已有同认领键的笔记 = 会更新（--apply-tombstones 时才删）
-						if tb.Text != "" {
-							if cur, err := db.NoteByTextKind(tb.Project, strings.TrimSpace(tb.Kind), tb.Text); err != nil {
-								return err
-							} else if cur != nil && applyTombstones {
-								nTombDel++
-								continue
-							}
+						// dry 预演直接复用 ImportTombstone 的校验/认领口径（store.PreviewTombstone）：
+						// hash-only 墓碑按 text_hash 认领，认领命中 + --apply-tombstones 才计删除传播，
+						// 本地已有墓碑计已存在 —— 口径与真跑逐位一致。
+						res, err := db.PreviewTombstone(tb, applyTombstones)
+						if err != nil {
+							return fmt.Errorf("第 %d 行导入墓碑失败：%w", line, err)
 						}
-						nTombNew++
+						switch res {
+						case store.ImportUpdated:
+							nTombDel++
+						case store.ImportNew:
+							nTombNew++
+						case store.ImportDup:
+							nTombDup++
+						}
 						continue
 					}
 					res, err := db.ImportTombstone(tb, applyTombstones)

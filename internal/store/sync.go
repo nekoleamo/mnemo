@@ -758,6 +758,87 @@ func (d *DB) NoteByTextHash(project, kind, hash string) (*Note, error) {
 	return nil, rows.Err()
 }
 
+// tombstoneClaim 归一化并校验墓碑认领键（ImportTombstone 与 PreviewTombstone 共用，
+// 防 dry 预演与真跑两套口径再漂移）。
+//
+// 认领键可以是 (project, kind, 正文) 或 (project, kind, text_hash) —— 导出侧不导正文。
+func tombstoneClaim(t SyncTombstone) (project, kind, hash string, deletedAt int64, err error) {
+	text := strings.TrimSpace(t.Text)
+	kind = strings.TrimSpace(t.Kind)
+	project = strings.TrimSpace(t.Project)
+	hash = strings.TrimSpace(t.TextHash)
+	if text != "" {
+		hash = TombstoneTextHash(text)
+	} else if hash == "" {
+		return "", "", "", 0, fmt.Errorf("墓碑缺正文或 text_hash")
+	}
+	if kind == "" {
+		return "", "", "", 0, fmt.Errorf("墓碑缺 kind")
+	}
+	if project == "" {
+		return "", "", "", 0, fmt.Errorf("墓碑缺 project（不能缺省成 \"*\"：会把删除放大到所有项目）")
+	}
+	deletedAt = t.DeletedAt
+	if deletedAt <= 0 {
+		deletedAt = NowMS()
+	}
+	return project, kind, hash, deletedAt, nil
+}
+
+// tombstoneTarget 删除传播的认领：本地同认领键的笔记。
+//
+// 有正文先按正文精确匹配；落空再按 hash 认领（与导出侧不带正文同一口径）：本地正文只有
+// 空白/大小写差异时精确匹配会漏删。
+func (d *DB) tombstoneTarget(project, kind, text, hash string) (*Note, error) {
+	if text != "" {
+		cur, err := d.NoteByTextKind(project, kind, text)
+		if err != nil || cur != nil {
+			return cur, err
+		}
+	}
+	return d.NoteByTextHash(project, kind, hash)
+}
+
+// PreviewTombstone 是 ImportTombstone 的只读预演（sync import --dry）：校验与认领口径
+// 与真跑完全同一份（tombstoneClaim / tombstoneTarget），只是不落库、不删笔记。
+//
+// 返回值口径同 ImportTombstone：
+//   - ImportUpdated：apply=true 且本地有同认领键的笔记（真跑会做删除传播）；
+//   - ImportNew：墓碑本地还没有；
+//   - ImportDup：墓碑已在（删除时间只前进）。
+func (d *DB) PreviewTombstone(t SyncTombstone, apply bool) (ImportResult, error) {
+	project, kind, hash, _, err := tombstoneClaim(t)
+	if err != nil {
+		return ImportFailed, err
+	}
+	if apply {
+		cur, err := d.tombstoneTarget(project, kind, strings.TrimSpace(t.Text), hash)
+		if err != nil {
+			return ImportFailed, err
+		}
+		if cur != nil {
+			return ImportUpdated, nil
+		}
+	}
+	ok, err := hasSyncTombstones(d.R())
+	if err != nil {
+		return ImportFailed, err
+	}
+	if !ok {
+		return ImportNew, nil
+	}
+	var one int
+	err = d.R().QueryRow(`SELECT 1 FROM sync_tombstones WHERE project = ?1 AND kind = ?2 AND text_hash = ?3 LIMIT 1`,
+		project, kind, hash).Scan(&one)
+	if err == sql.ErrNoRows {
+		return ImportNew, nil
+	}
+	if err != nil {
+		return ImportFailed, err
+	}
+	return ImportDup, nil
+}
+
 // ImportTombstone 导入一条墓碑（幂等）：记墓碑；apply=true 时额外做删除传播。
 //
 // 来源校验（cls-e32b0893）：外部墓碑默认**不**删本地笔记（apply=false）—— 同步通道
@@ -777,24 +858,9 @@ func (d *DB) ImportTombstone(t SyncTombstone, apply bool) (ImportResult, error) 
 		return ImportFailed, ErrReadOnly
 	}
 	text := strings.TrimSpace(t.Text)
-	kind := strings.TrimSpace(t.Kind)
-	project := strings.TrimSpace(t.Project)
-	// 认领键可以是 (project, kind, 正文) 或 (project, kind, text_hash) —— 导出侧不导正文。
-	hash := strings.TrimSpace(t.TextHash)
-	if text != "" {
-		hash = TombstoneTextHash(text)
-	} else if hash == "" {
-		return ImportFailed, fmt.Errorf("墓碑缺正文或 text_hash")
-	}
-	if kind == "" {
-		return ImportFailed, fmt.Errorf("墓碑缺 kind")
-	}
-	if project == "" {
-		return ImportFailed, fmt.Errorf("墓碑缺 project（不能缺省成 \"*\"：会把删除放大到所有项目）")
-	}
-	deletedAt := t.DeletedAt
-	if deletedAt <= 0 {
-		deletedAt = NowMS()
+	project, kind, hash, deletedAt, err := tombstoneClaim(t)
+	if err != nil {
+		return ImportFailed, err
 	}
 	if err := d.ensureSyncTombstones(); err != nil {
 		return ImportFailed, err
@@ -802,19 +868,7 @@ func (d *DB) ImportTombstone(t SyncTombstone, apply bool) (ImportResult, error) 
 	deleted := false
 	if apply {
 		// 删除传播：本地还有同认领键的笔记 → 删掉（deleteNoteAt 会写墓碑并刷声明边 stale）。
-		// 导出侧不带正文（只带 hash），所以两种认领方式都试。
-		var cur *Note
-		var err error
-		if text != "" {
-			cur, err = d.NoteByTextKind(project, kind, text)
-			// 精确匹配落空再按 hash 认领（与导出侧不带正文同一口径）：本地正文只有空白/
-			// 大小写差异时精确匹配会漏删（sync.go 债务：apply 删除传播不回退 hash）。
-			if err == nil && cur == nil {
-				cur, err = d.NoteByTextHash(project, kind, hash)
-			}
-		} else {
-			cur, err = d.NoteByTextHash(project, kind, hash)
-		}
+		cur, err := d.tombstoneTarget(project, kind, text, hash)
 		if err != nil {
 			return ImportFailed, err
 		}

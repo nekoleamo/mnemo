@@ -2,7 +2,7 @@
 
 > **Deep dives stay Chinese-only.** They are measured on a Chinese coding-agent corpus, and translating
 > measurement notes is how numbers quietly drift apart. This page is the English map: what to read, in
-> what order, and where to stop.
+> what order, and where to stop. The Chinese map (same structure, full doc set) is [../README.md](../README.md).
 
 ## First run (English)
 
@@ -12,6 +12,7 @@
 | 2 | [getting-started.md](getting-started.md) | install → `setup` → first query, with the exact JSON it writes |
 | 3 | [commands.md](commands.md) | command surface: 27 first-screen + 12 second-screen commands |
 | 4 | [../agent-自动配置.md](../agent-自动配置.md) | hands-off config for agents / CI (Chinese: decision tree, idempotent sequence, JSON exits, failure table) |
+| 5 | [../适配矩阵.md](../适配矩阵.md) | harness matrix: session formats, compaction shapes, collectability, inject channels (Chinese) |
 
 ## Tuning recall (Chinese-only)
 

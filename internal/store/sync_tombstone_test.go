@@ -318,7 +318,11 @@ func TestTombstoneClearsStoredText(t *testing.T) {
 		t.Fatalf("抹正文不该动 deleted_at：%v %v", ts, err)
 	}
 	// 导出侧也不带正文
-	if ts, _ := db2.TombstonesForSync(0); len(ts) == 1 && ts[0].Text != "" {
-		t.Fatalf("导出墓碑不该带正文：%+v", ts[0])
+	ts, err := db2.TombstonesForSync(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ts) != 1 || ts[0].Text != "" {
+		t.Fatalf("导出墓碑应 1 条且不带正文：%+v", ts)
 	}
 }

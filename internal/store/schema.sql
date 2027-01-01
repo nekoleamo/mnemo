@@ -218,8 +218,8 @@ END;
 CREATE TABLE IF NOT EXISTS sync_tombstones (
   project    TEXT NOT NULL,                 -- 认领键①：notes.project（AddNote 归一化后的值）
   kind       TEXT NOT NULL,                 -- 认领键②：notes.kind
-  text       TEXT NOT NULL,                 -- 认领键③：正文（trim 后原文，导出/人查用）
-  text_hash  TEXT NOT NULL,                 -- Hash(Normalize(text))：跨机比对判据
+  text       TEXT NOT NULL,                 -- 原文（导出/人查用）；认领键③=text_hash=Hash(Normalize(text))，导入侧 text 精确匹配落空回退 hash
+  text_hash  TEXT NOT NULL,                 -- Hash(Normalize(text))：跨机比对判据（PRIMARY KEY 用它，不用 text）
   deleted_at INTEGER NOT NULL,              -- 删除时刻（ms）；export --since 按它切
   PRIMARY KEY (project, kind, text_hash)
 ) WITHOUT ROWID;

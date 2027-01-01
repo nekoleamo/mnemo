@@ -112,9 +112,13 @@ func (r *Recaller) summarySessions(ids []string) map[string]struct{} {
 	for rows.Next() {
 		var sid string
 		if err := rows.Scan(&sid); err != nil {
-			return out
+			return map[string]struct{}{}
 		}
 		out[sid] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		// 读错当「没摘要」（同上面的错误口径）：绝不把半截摘要集合当真集合用。
+		return map[string]struct{}{}
 	}
 	return out
 }

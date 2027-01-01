@@ -27,11 +27,61 @@ import (
 // 命令把自己的 stdout 当上下文加进去，非 0 退出则丢弃 —— 所以 `mnemo inject` 天然适配
 // （无命中输出 0 字节）。**不让用户装 jq**：读 JSON 取 prompt 由 mnemo 自己做（--stdin-json）。
 
-// claudeHookMarker 用来识别"这条钩子是我们写的"（升级时按它去重，不碰用户自己的钩子）。
+// claudeHookMarker 钩子命令里认出「这是 mnemo inject」的子串形状（isClaudeHookCmd 只用它
+// 定位参数段，前面还要求可执行文件基名是 mnemo）。
 //
-// 注意不要带前导空格：命令里的二进制路径是 `…/bin/mnemo inject`，前面是斜杠不是空格
-// （2026-11-27 踩过：marker 写成 " mnemo inject " 匹配不上，setup 每跑一次就多写一条钩子）。
+// 注意不要带前导空格（2026-11-27 踩过：marker 写成 " mnemo inject " 匹配不上，setup 每跑一次
+// 就多写一条钩子）。
 const claudeHookMarker = " inject --db "
+
+// isClaudeHookCmd 用来识别「这条钩子是我们写的」（升级时按它去重，不碰用户自己的钩子）。
+//
+// 判据是可执行文件路径形态，不是裸子串：命令必须形如 `<exe> inject --db …`，且 `<exe>` 的
+// 基名是 mnemo（含 shellArg 加的单引号与 .exe 后缀）。早先用裸子串 ` inject --db `：
+// 用户自己的钩子命令里只要含这段字（如 `/opt/foo inject --db /tmp/x`）就会被当成
+// mnemo 钩子去重/删掉（2027-01-01 债务：hook-marker）。
+func isClaudeHookCmd(cmd string) bool {
+	idx := strings.Index(cmd, claudeHookMarker)
+	if idx <= 0 {
+		return false
+	}
+	exe := strings.TrimSpace(cmd[:idx])
+	if len(exe) >= 2 && exe[0] == '\'' && exe[len(exe)-1] == '\'' {
+		exe = exe[1 : len(exe)-1]
+	}
+	base := filepath.Base(exe)
+	return base == "mnemo" || base == "mnemo.exe"
+}
+
+// hasClaudeHookCmd 从 settings.json 原始字节里找有没有我们写的 mnemo 注入钩子
+// （与 mergeClaudeHookGroup 同一判据 isClaudeHookCmd，不按裸子串扫）。
+func hasClaudeHookCmd(raw []byte) bool {
+	var root map[string]any
+	if json.Unmarshal(raw, &root) != nil {
+		return false
+	}
+	hooks, _ := root["hooks"].(map[string]any)
+	for _, v := range hooks {
+		groups, _ := v.([]any)
+		for _, g := range groups {
+			gm, ok := g.(map[string]any)
+			if !ok {
+				continue
+			}
+			list, _ := gm["hooks"].([]any)
+			for _, h := range list {
+				hm, ok := h.(map[string]any)
+				if !ok {
+					continue
+				}
+				if cmd, _ := hm["command"].(string); isClaudeHookCmd(cmd) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // claudeSettingsPath Claude Code 的用户级设置（hooks 在这里）。
 func claudeSettingsPath(home string) string {
@@ -122,7 +172,7 @@ func mergeClaudeHookGroup(hooks map[string]any, sp claudeHookSpec) bool {
 		for _, h := range list {
 			hm, ok := h.(map[string]any)
 			cmd, _ := hm["command"].(string)
-			if !ok || !strings.Contains(cmd, claudeHookMarker) {
+			if !ok || !isClaudeHookCmd(cmd) {
 				keep = append(keep, h) // 用户自己的钩子：原样留着
 				continue
 			}
@@ -277,7 +327,7 @@ func checkClaudeHook(out io.Writer, ok func(string, ...any), home, dbPath, exe s
 		fmt.Fprintf(out, "· Claude Code 缺每轮注入钩子（UserPromptSubmit）→ mnemo setup 可补装\n")
 		return
 	}
-	if strings.Contains(string(raw), claudeHookMarker) {
+	if hasClaudeHookCmd(raw) {
 		// 只报一句话，不进问题集：测试里跑的是临时二进制、用户也可能故意指另一个库 ——
 		// 这属于"信息"不属于"坏了"（钩子本身在，注入就不会静默消失）。
 		//

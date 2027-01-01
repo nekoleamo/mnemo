@@ -146,7 +146,7 @@ func srcAddCmd(dbPath *string) *cobra.Command {
 
 为什么要复制内置源的规则而不是让你从零写：映射规则（首行取 id、message 的哪一段是正文…）
 是实测出来的，写错一个键的结果是"索引成功但 0 条会话"，而它不会报错。
---base 指向内置源（pi / claude / codex），生成出来的 yaml 你可以再手改。`,
+--base 指向内置源（` + strings.Join(builtinSourceIDs, " / ") + `），生成出来的 yaml 你可以再手改。`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			id = strings.TrimSpace(id)
@@ -184,7 +184,7 @@ func srcAddCmd(dbPath *string) *cobra.Command {
 			}
 			doc, ok := sources.BuiltinYAML(base)
 			if !ok {
-				return fmt.Errorf("--base 只能是 pi / claude / codex（拿到 %q）", base)
+				return fmt.Errorf("--base 只能是 %s（拿到 %q）", strings.Join(builtinSourceIDs, " / "), base)
 			}
 			// 改写头部三行：id / label / root（其余映射规则原样保留）
 			out, err := rewriteSourceHeader(doc, id, root)
@@ -223,7 +223,7 @@ func srcAddCmd(dbPath *string) *cobra.Command {
 	c.Flags().StringVar(&id, "id", "", "源 id（写进 sessions.source_id）")
 	c.Flags().StringVar(&root, "root", "", "源根目录（会话文件所在处）")
 	c.Flags().StringVar(&kind, "kind", "jsonl", "采集类型（目前只有 jsonl）")
-	c.Flags().StringVar(&base, "base", "pi", "复制哪个内置源的映射规则：pi / claude / codex")
+	c.Flags().StringVar(&base, "base", "pi", "复制哪个内置源的映射规则："+strings.Join(builtinSourceIDs, " / "))
 	c.Flags().BoolVar(&force, "force", false, "覆盖已存在的 yaml")
 	return c
 }
@@ -306,7 +306,11 @@ func yamlString(s string) string {
 	return b.String()
 }
 
-// isBuiltinSourceID 是否内置源 id（pi / claude / codex，与 --base 的取值同一批）。
+// builtinSourceIDs 内置源 id（与 sources.BuiltinYAML 支持的取值同一批）：--base 文案/报错
+// 与内置源 id 判定共用，新增内置源时只改这一处。
+var builtinSourceIDs = []string{"pi", "claude", "codex", "dsh"}
+
+// isBuiltinSourceID 是否内置源 id（pi / claude / codex / dsh，与 --base 的取值同一批）。
 func isBuiltinSourceID(id string) bool {
 	_, ok := sources.BuiltinYAML(id)
 	return ok

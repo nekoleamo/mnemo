@@ -50,6 +50,7 @@ type Counts struct {
 	Blobs    int64
 	// Summary 压缩摘要事件数（kind='summary'）：v26 起 pi compaction / claude isCompactSummary /
 	// codex compacted / dsh compaction/summary 统一入库为这个 kind，status 用它对账回填结果。
+	// 口径与 Events 一致：只数未删（deleted_at IS NULL）会话里的事件。
 	Summary int64
 }
 
@@ -64,7 +65,7 @@ func (d *DB) CountsNow() (Counts, error) {
 		{`SELECT COUNT(*) FROM events WHERE session_id IN (SELECT id FROM sessions WHERE deleted_at IS NULL)`, &c.Events},
 		{`SELECT COUNT(*) FROM notes`, &c.Notes},
 		{`SELECT COUNT(*) FROM event_blobs`, &c.Blobs},
-		{`SELECT COUNT(*) FROM events WHERE kind = 'summary'`, &c.Summary},
+		{`SELECT COUNT(*) FROM events WHERE kind = 'summary' AND session_id IN (SELECT id FROM sessions WHERE deleted_at IS NULL)`, &c.Summary},
 	} {
 		if err := d.r[0].QueryRow(q.sql).Scan(q.dst); err != nil {
 			return c, err

@@ -125,7 +125,11 @@ func TestSyncImportDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dst.Close()
-	if notes, _ := dst.ListNotes("", "", "", 10); len(notes) != 0 {
+	notes, err := dst.ListNotes("", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 0 {
 		t.Fatalf("dry-run 不该写库，实际有 %d 条", len(notes))
 	}
 }
@@ -243,11 +247,17 @@ func TestSyncFacts(t *testing.T) {
 	if got.SessionID != "" {
 		t.Fatalf("来源会话不在本机时必须置空，实际 %q", got.SessionID)
 	}
-	keep, _ := db2.FactByClaim("demo", "模型档位", "主模型用 4B")
+	keep, err := db2.FactByClaim("demo", "模型档位", "主模型用 4B")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if keep == nil || keep.State == "active" {
 		t.Fatalf("被推翻的结论不该被复活：%+v", keep)
 	}
-	port, _ := db2.FactByClaim("demo", "端口", "重排服务在 18202")
+	port, err := db2.FactByClaim("demo", "端口", "重排服务在 18202")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if port == nil || port.State != "superseded" || port.InvalidAt != 1900 {
 		t.Fatalf("对端的否定没采纳：%+v", port)
 	}
@@ -489,7 +499,11 @@ func TestSyncTombstoneRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if notes, _ := db2.ListNotes("demo", "", "", 10); len(notes) != 1 {
+	notes, err := db2.ListNotes("demo", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 {
 		t.Fatalf("默认导入墓碑不该删本地笔记，实际 %d 条", len(notes))
 	}
 	db2.Close()
@@ -534,7 +548,11 @@ func TestSyncTombstoneRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db4.Close()
-	if notes, _ := db4.ListNotes("demo", "", "", 10); len(notes) != 0 {
+	notes, err = db4.ListNotes("demo", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 0 {
 		t.Fatalf("删除传播后本地同认领键笔记应已删，实际剩 %d 条", len(notes))
 	}
 }
