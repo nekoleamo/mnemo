@@ -52,6 +52,10 @@ type Stats struct {
 	Events    int
 	BytesRead int64
 	BadLines  int
+	// BadFiles / BadPaths：单个文件读取失败（损坏/截断 zstd、解压超限、单行超限等）
+	// 被跳过，不中断整源索引；游标不动，下一轮会重试。BadPaths 是 "路径: 原因" 摘要。
+	BadFiles int
+	BadPaths []string
 }
 
 func (a Adapter) root() string {
@@ -118,7 +122,10 @@ func (a Adapter) Index(sink Sink, cur *Cursor) (Stats, error) {
 		st.Files++
 		fs, err := os.Stat(path)
 		if err != nil {
-			return st, err
+			// 单文件 stat 失败也只跳过它：一个坏文件不该挡住整源的增量索引。
+			st.BadFiles++
+			st.BadPaths = append(st.BadPaths, fmt.Sprintf("%s: %v", path, err))
+			continue
 		}
 		prev, seen := cur.Files[path]
 		if seen && !capture.Fresh(path, fs, prev) {
@@ -127,7 +134,11 @@ func (a Adapter) Index(sink Sink, cur *Cursor) (Stats, error) {
 		}
 		fcs, fst, err := a.indexFile(path, sink, prev)
 		if err != nil {
-			return st, fmt.Errorf("%s: %w", path, err)
+			// 单文件读失败（损坏/截断 zstd、解压超限、单行超限等）不再 return：
+			// 跳过该文件（游标不动、下一轮重试），继续索引剩余文件，收尾由 BadPaths 汇总。
+			st.BadFiles++
+			st.BadPaths = append(st.BadPaths, fmt.Sprintf("%s: %v", path, err))
+			continue
 		}
 		cur.Files[path] = fcs
 		st.Sessions++
@@ -183,6 +194,11 @@ func readLineBounded(rd *bufio.Reader, max int) (line []byte, eof bool, err erro
 
 // streamZstd 整文件流式解压后逐行喂 fn（行尾换行/回车剥离口径与 capture.Stream 一致）。
 func streamZstd(path string, fn capture.LineFunc) (FileCursor, int64, error) {
+	return streamZstdLimit(path, fn, zstdMaxTotal)
+}
+
+// streamZstdLimit 同 streamZstd，但解压总字节上限可传（负例测试用；生产恒走 zstdMaxTotal）。
+func streamZstdLimit(path string, fn capture.LineFunc, maxTotal int64) (FileCursor, int64, error) {
 	// 游标尺寸**读之前**取（cursor-race，2026-12-31 审查）：读完之后再 stat 会把「读窗口内
 	// 追加的字节」一起标成已验证，若文件此后不再变化，那些事件永远不会被索引。读前取尺寸
 	// 后，追加会让磁盘 Size 超过落库游标 → 下次 capture.Fresh 判为要重读整份
@@ -209,8 +225,8 @@ func streamZstd(path string, fn capture.LineFunc) (FileCursor, int64, error) {
 			return FileCursor{}, read, rerr
 		}
 		read += int64(len(line))
-		if read > zstdMaxTotal {
-			return FileCursor{}, read, fmt.Errorf("解压后超过 %d 字节", int64(zstdMaxTotal))
+		if read > maxTotal {
+			return FileCursor{}, read, fmt.Errorf("解压后超过 %d 字节", maxTotal)
 		}
 		if l := capture.TrimEOL(line); len(l) > 0 {
 			if e := fn(l); e != nil {

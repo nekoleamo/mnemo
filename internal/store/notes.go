@@ -335,53 +335,11 @@ func (d *DB) ListNotes(project, kind, state string, limit int) ([]Note, error) {
 // 下一次从 C 导回来就复活了。所以硬删的同时往 `sync_tombstones` 写一行（认领键
 // project/kind/正文 hash + 删除时间）：export 带出去，对端 import 见到它就删本地同条、
 // 后续同认领键的笔记也不再新增（不复活、不新增）。
+//
+// 实现统一走 deleteNoteAt（sync.go）：墓碑正文恒 ”（只留 hash），并复用 NoteClaimKey
+// 的 trim / 空 project 守卫 —— 删除传播也走同一入口。
 func (d *DB) DeleteNote(id int64) (bool, error) {
-	if d.w == nil {
-		return false, ErrReadOnly
-	}
-	// 认领键要在删之前读出来（删完就查不到了）。
-	var project, kind, text string
-	err := d.w.QueryRow(`SELECT project, kind, text FROM notes WHERE id = ?1`, id).Scan(&project, &kind, &text)
-	if err == sql.ErrNoRows {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if err := d.ensureSyncTombstones(); err != nil {
-		return false, err
-	}
-	tx, err := d.w.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	res, err := tx.Exec(`DELETE FROM notes WHERE id = ?1`, id)
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil || n == 0 {
-		return n > 0, err
-	}
-	// 墓碑行：删除时间只进不退（旧墓碑不把新的推回去；同认领键重删就刷新成最新）。
-	if _, err := tx.Exec(`INSERT INTO sync_tombstones(project, kind, text, text_hash, deleted_at)
-		VALUES (?1, ?2, ?3, ?4, ?5)
-		ON CONFLICT(project, kind, text_hash) DO UPDATE SET
-			text = excluded.text,
-			deleted_at = MAX(sync_tombstones.deleted_at, excluded.deleted_at)`,
-		project, kind, text, TombstoneTextHash(text), NowMS()); err != nil {
-		return false, err
-	}
-	// 硬删留不下 superded_by 这种“作废痕迹”，但声明边要留住（关系本身是历史）。
-	// 标 stale 而不是删：悬空边保留审计，召回侧靠 stale 过滤。
-	if _, err := tx.Exec(`UPDATE note_links SET stale = 1 WHERE (src = ?1 OR dst = ?1) AND origin = 'declared'`, id); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
+	return d.deleteNoteAt(id, 0)
 }
 
 // NotesByIDs 批量取笔记（召回侧 hydrate 用）。

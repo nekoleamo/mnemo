@@ -31,7 +31,7 @@ import (
 //
 // 注意不要带前导空格：命令里的二进制路径是 `…/bin/mnemo inject`，前面是斜杠不是空格
 // （2026-11-27 踩过：marker 写成 " mnemo inject " 匹配不上，setup 每跑一次就多写一条钩子）。
-const claudeHookMarker = "mnemo inject --db"
+const claudeHookMarker = " inject --db "
 
 // claudeSettingsPath Claude Code 的用户级设置（hooks 在这里）。
 func claudeSettingsPath(home string) string {
@@ -51,13 +51,30 @@ func claudeAbsPaths(exe, dbPath string) (string, string) {
 	return exe, dbPath
 }
 
+// shellArg 把一个参数安全地拼进 POSIX shell 命令：安全字符原样，否则单引号包裹
+// （内部 `'` 转义为 `'\”`）。路径里的空格/引号/`$`/反引号不会注入或截断钩子命令。
+// 安全路径不加引号，保持旧命令形状与 doctor 的字符串比较口径不变。
+func shellArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	for _, r := range s {
+		safe := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' ||
+			strings.ContainsRune("_./:@%+=,-", r)
+		if !safe {
+			return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		}
+	}
+	return s
+}
+
 // claudeHookCommand 要写进 settings.json 的 UserPromptSubmit 命令（每轮注入）。
 func claudeHookCommand(exe, dbPath string) string {
 	exe, dbPath = claudeAbsPaths(exe, dbPath)
 	// --hook per_turn：这条钩子挂在 UserPromptSubmit 上，每轮都触发（不是会话开头那一次）。
-	// 不传它，inject_log.hook 就恒为 session_start，"两种时机的采纳率"永远分不开。
+	// 不传它，inject_log.hook 就恒为 session_start，“两种时机的采纳率”永远分不开。
 	return fmt.Sprintf("%s inject --db %s --budget %d --hook per_turn --stdin-json prompt",
-		exe, dbPath, DefaultInjectBudget)
+		shellArg(exe), shellArg(dbPath), DefaultInjectBudget)
 }
 
 // claudeCompactHookCommand 要写进 settings.json 的 SessionStart(matcher=compact) 命令。
@@ -67,7 +84,7 @@ func claudeHookCommand(exe, dbPath string) string {
 func claudeCompactHookCommand(exe, dbPath string) string {
 	exe, dbPath = claudeAbsPaths(exe, dbPath)
 	return fmt.Sprintf("%s inject --db %s --budget %d --hook session_start --stdin-json prompt",
-		exe, dbPath, DefaultInjectBudget)
+		shellArg(exe), shellArg(dbPath), DefaultInjectBudget)
 }
 
 // claudeHookSpec 一条要合并进 settings.json 的钩子（事件名 + matcher（可空）+ 命令）。
@@ -268,9 +285,9 @@ func checkClaudeHook(out io.Writer, ok func(string, ...any), home, dbPath, exe s
 		// `--budget 800` 没跟着变，而这里原话是"指向的二进制/库与当前不同"——
 		// 人会去查路径，而路径是对的。差的是参数，不是路径。
 		switch {
-		case !strings.Contains(string(raw), exeAbs):
+		case !strings.Contains(string(raw), shellArg(exeAbs)):
 			fmt.Fprintf(out, "· Claude Code 钩子指向的二进制不是当前这个（%s）→ mnemo setup\n", exeAbs)
-		case !strings.Contains(string(raw), dbAbs):
+		case !strings.Contains(string(raw), shellArg(dbAbs)):
 			fmt.Fprintf(out, "· Claude Code 钩子指向的库不是当前这个（%s）→ mnemo setup\n", dbAbs)
 		default:
 			fmt.Fprintf(out, "· Claude Code 钩子的参数与当前版本不同（二进制与库都对，例如注入预算）→ mnemo setup 可更新\n")

@@ -1,6 +1,7 @@
 package sources
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"os"
@@ -819,5 +820,87 @@ func TestDshIncrementalRedo(t *testing.T) {
 	}
 	if st3.Skipped != 1 || st3.Events != 0 {
 		t.Fatalf("二次索引应跳过: skipped=%d events=%d", st3.Skipped, st3.Events)
+	}
+}
+
+// TestDshBadFileSkipped 单个坏 zstd 文件不能中断整源索引：跳过它（游标不动、
+// 计入 BadFiles/BadPaths），继续索引后面的好文件；下一轮坏文件重试但仍不挡路。
+func TestDshBadFileSkipped(t *testing.T) {
+	dir := t.TempDir()
+	name1 := "session-11111111-1111-1111-1111-111111111111/session.v2.jsonl.zstd"
+	nameBad := "session-22222222-2222-2222-2222-222222222222/session.v2.jsonl.zstd"
+	name2 := "session-33333333-3333-3333-3333-333333333333/session.v2.jsonl.zstd"
+	p1 := writeZstdFixture(t, dir, name1, dshFixtureReal)
+	good2 := make([]string, len(dshFixtureReal))
+	for i, l := range dshFixtureReal {
+		l = strings.ReplaceAll(l, "session-a1e788ed-66ff-4021-ad3b-1f06d49fc2a1", "session-33333333-3333-3333-3333-333333333333")
+		good2[i] = strings.ReplaceAll(l, "你好", "第二份会话提问")
+	}
+	p2 := writeZstdFixture(t, dir, name2, good2)
+	pBad := filepath.Join(dir, nameBad)
+	if err := os.MkdirAll(filepath.Dir(pBad), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pBad, []byte("not a zstd stream"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	spec, ok := Get("dsh")
+	if !ok {
+		t.Fatal("缺 dsh.yaml")
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.UpsertSource(store.Source{ID: spec.ID, Kind: "jsonl", Root: dir}); err != nil {
+		t.Fatal(err)
+	}
+	var cur Cursor
+	st, err := (Adapter{Spec: spec, Root: dir}).Index(db, &cur)
+	if err != nil {
+		t.Fatalf("坏文件不该让 Index 返回错误: %v", err)
+	}
+	if st.BadFiles != 1 || len(st.BadPaths) != 1 || !strings.Contains(st.BadPaths[0], pBad) {
+		t.Fatalf("坏文件应计入 BadFiles/BadPaths: bad=%d paths=%v", st.BadFiles, st.BadPaths)
+	}
+	if st.Sessions != 2 || st.Events != 6 {
+		t.Fatalf("坏文件后面的好文件也要索引: sessions=%d events=%d", st.Sessions, st.Events)
+	}
+	if _, ok := cur.Files[pBad]; ok {
+		t.Fatalf("坏文件游标不该推进: %+v", cur.Files[pBad])
+	}
+	if _, ok := cur.Files[p1]; !ok {
+		t.Fatalf("好文件 1 缺游标: %v", cur.Files)
+	}
+	if _, ok := cur.Files[p2]; !ok {
+		t.Fatalf("坏文件之后的好文件 2 缺游标: %v", cur.Files)
+	}
+
+	st2, err := (Adapter{Spec: spec, Root: dir}).Index(db, &cur)
+	if err != nil {
+		t.Fatalf("二次索引不该报错: %v", err)
+	}
+	if st2.BadFiles != 1 || st2.Skipped != 2 || st2.Events != 0 {
+		t.Fatalf("二次索引: bad=%d skipped=%d events=%d", st2.BadFiles, st2.Skipped, st2.Events)
+	}
+}
+
+// TestStreamZstdGuards 解压守卫负例：单行超 MaxLine / 解压总字节超上限都要报错
+// （被 Index 降级成文件级 bad，不影响其余文件）。
+func TestStreamZstdGuards(t *testing.T) {
+	if _, _, err := readLineBounded(bufio.NewReaderSize(strings.NewReader("1234567890\n"), 4), 5); err == nil ||
+		!strings.Contains(err.Error(), "单行超过") {
+		t.Fatalf("单行超限应报错，得到 %v", err)
+	}
+	dir := t.TempDir()
+	p := writeZstdFixture(t, dir, "g/session.v2.jsonl.zstd", []string{`{"a":1}`})
+	if _, _, err := streamZstdLimit(p, func([]byte) error { return nil }, 3); err == nil ||
+		!strings.Contains(err.Error(), "解压后超过") {
+		t.Fatalf("解压总字节超限应报错，得到 %v", err)
+	}
+	if _, _, err := streamZstdLimit(p, func([]byte) error { return nil }, 1<<20); err != nil {
+		t.Fatalf("预算内不该报错: %v", err)
 	}
 }

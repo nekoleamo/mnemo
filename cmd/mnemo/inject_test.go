@@ -694,3 +694,56 @@ func TestBenchInjectABMode(t *testing.T) {
 		t.Fatalf("A/B 段缺指标：\n%s", out)
 	}
 }
+
+// TestInjectSessionStartTranscriptFallback Claude Code SessionStart 事件没有 prompt 字段：
+// 必须从 transcript_path 的最后一条真实用户话构造查询，/compact 后重注入才有输出
+// （工具结果消息要跳过，不能拿它当查询）。
+func TestInjectSessionStartTranscriptFallback(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	transcript := filepath.Join(t.TempDir(), "session.jsonl")
+	lines := []string{
+		`{"type":"user","message":{"role":"user","content":"把构建脚本改成增量索引"}}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"好的"}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"沙箱里跑构建脚本总失败"}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"工具输出"}]}}`,
+	}
+	if err := os.WriteFile(transcript, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"session_id":      "01cli0000-aaaa-bbbb-cccc-dddddddddddd",
+		"transcript_path": transcript,
+		"cwd":             "/tmp",
+		"hook_event_name": "SessionStart",
+		"source":          "compact",
+	})
+	out, err := runCLIStdin(t, string(payload), "inject", "--db", dbPath,
+		"--hook", "session_start", "--stdin-json", "prompt", "--min-score", "0")
+	if err != nil {
+		t.Fatalf("inject session_start: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "hookSpecificOutput") || !strings.Contains(out, "additionalContext") {
+		t.Fatalf("SessionStart 应输出 additionalContext 信封（不能恒零输出）：\n%s", out)
+	}
+	if !strings.Contains(out, "沙箱里跑构建脚本总失败") {
+		t.Fatalf("应从 transcript 的最后一条用户话召回命中：\n%s", out)
+	}
+}
+
+// TestInjectMarkWithinBudget 判别片段追加后总字节仍不超 --budget（之前 mark 在预算裁剪后
+// 追加，输出可超 budget）。
+func TestInjectMarkWithinBudget(t *testing.T) {
+	dbPath, _ := fixtureDB(t)
+	const budget = 120
+	out, err := runCLI(t, "inject", "沙箱里跑构建脚本总失败", "--db", dbPath,
+		"--min-score", "0", "--session", "s-budget", "--budget", strconv.Itoa(budget))
+	if err != nil {
+		t.Fatalf("inject: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "#m:") {
+		t.Fatalf("带 --session 的非空注入必须有判别片段：\n%s", out)
+	}
+	if len(out) > budget {
+		t.Fatalf("输出超过预算 %d：实际 %d\n%s", budget, len(out), out)
+	}
+}

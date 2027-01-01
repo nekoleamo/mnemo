@@ -35,6 +35,14 @@ func TestDeleteNoteWritesTombstone(t *testing.T) {
 	if tb.Text != "" {
 		t.Fatalf("导出墓碑不该带被删正文：%q", tb.Text)
 	}
+	// 库里存的 text 也必须恒 ''：clearTombstoneText 的隐私不变量不能被新删除写回全文。
+	var storedText string
+	if err := db.R().QueryRow(`SELECT text FROM sync_tombstones WHERE project='demo' AND kind='decision'`).Scan(&storedText); err != nil {
+		t.Fatalf("查墓碑行: %v", err)
+	}
+	if storedText != "" {
+		t.Fatalf("sync_tombstones.text 必须是空串，得到 %q", storedText)
+	}
 	if tb.TextHash != TombstoneTextHash("构建必须走 sandbox.sh") {
 		t.Fatalf("正文 hash 不对：%q", tb.TextHash)
 	}

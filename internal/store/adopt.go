@@ -29,10 +29,29 @@ func InjectKeys(rendered string, max int) []string {
 	if max <= 0 {
 		max = 6
 	}
+	lines := strings.Split(rendered, "\n")
+	// 计量锚（#m:…）在注入块末尾：必须先给它预留一个槽位，否则前面 ≥3 行内容
+	// （每行最多 2 个片段）就能把 out 填满，锚被 len(out)<max 挡掉 ——
+	// 而 P3 的不变式是“每次非空注入必有锚”。
+	hasMark := false
+	for _, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), InjectMarkPrefix) {
+			hasMark = true
+			break
+		}
+	}
+	contentMax := max
+	if hasMark {
+		if contentMax > 1 {
+			contentMax = max - 1 // 留一个槽给计量锚
+		} else {
+			contentMax = 0
+		}
+	}
 	var out []string
 	seen := map[string]bool{}
 	add := func(s string) {
-		if len(out) >= max {
+		if len(out) >= contentMax {
 			return
 		}
 		s = strings.TrimSpace(strings.Trim(s, " \t-·，。、；：（）()[]【】<>《》\"'`"))
@@ -46,7 +65,7 @@ func InjectKeys(rendered string, max int) []string {
 		seen[n] = true
 		out = append(out, s)
 	}
-	for _, line := range strings.Split(rendered, "\n") {
+	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, ">") || strings.HasPrefix(line, "⚠") {
 			continue // 前缀提示行与冲突提示行不是"注入的内容"

@@ -138,6 +138,21 @@ func TestClaudeHookSkipWithoutClaude(t *testing.T) {
 	}
 }
 
+// TestClaudeHookShellEscapesPaths 路径含空格/引号时必须做 POSIX shell 转义，
+// 否则会注入/截断钩子命令；安全路径保持原样（doctor 的字符串比较口径不变）。
+func TestClaudeHookShellEscapesPaths(t *testing.T) {
+	cmd := claudeCompactHookCommand("/opt/my app/mnemo", "/tmp/a'b.db")
+	if !strings.Contains(cmd, `'/opt/my app/mnemo' inject --db '/tmp/a'\''b.db'`) {
+		t.Fatalf("转义后的命令形状不对：%q", cmd)
+	}
+	if !strings.Contains(cmd, claudeHookMarker) {
+		t.Fatalf("转义后的命令必须仍能被 marker 认出：%q vs %q", cmd, claudeHookMarker)
+	}
+	if got := claudeHookCommand("/usr/local/bin/mnemo", "/tmp/a.db"); strings.Contains(got, "'") {
+		t.Fatalf("安全路径不该加引号：%q", got)
+	}
+}
+
 // TestInjectStdinJSON harness 钩子事件是 JSON：从指定字段取查询，解析不了就静默。
 func TestInjectStdinJSON(t *testing.T) {
 	if got := jsonField(`{"prompt":"沙箱里跑构建总失败","session_id":"x"}`, "prompt"); got != "沙箱里跑构建总失败" {
