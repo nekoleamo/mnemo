@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nekoleamo/mnemo/internal/maint"
+	"github.com/nekoleamo/mnemo/internal/retrieve"
 	"github.com/nekoleamo/mnemo/internal/store"
 )
 
@@ -923,5 +924,32 @@ func TestShortSessionStripsControlChars(t *testing.T) {
 	}
 	if got := shortSession("01cli000abcdef"); got != "01cli000" {
 		t.Fatalf("仍按 8 字节截短：%q", got)
+	}
+	// 空格 / 字段分隔符 · / 全角冒号 / 双向控制符 U+202E 都能伪造注入字段或改展示顺序
+	if got := shortSession("01 cli000"); got != "01cli00" {
+		t.Fatalf("空格应被剔除：%q", got)
+	}
+	if got := shortSession("01·cli000"); got != "01cli0" {
+		t.Fatalf("分隔符 · 应被剔除：%q", got)
+	}
+	if got := shortSession("01：cli000"); got != "01cli" {
+		t.Fatalf("全角冒号应被剔除：%q", got)
+	}
+	if got := shortSession("01\u202ecli000"); got != "01cli" {
+		t.Fatalf("双向控制符应被剔除：%q", got)
+	}
+}
+
+// TestRecountNearMissUsesFinalRendered 收尾裁剪（withInjectMark 占预算）把 kept 条目裁掉后，
+// near-miss 必须以**最终**叉入文本为准，否则被裁掉的条目会被误判为「已渲染」而漏记。
+func TestRecountNearMissUsesFinalRendered(t *testing.T) {
+	h := []retrieve.Hit{
+		{SessionID: "01aaaaaa11111111", Score: 0.2},
+		{SessionID: "01bbbbbb22222222", Score: 0.18},
+	}
+	r := injectResult{hits: h, kept: h, minScore: 0.02}
+	r.recountNearMiss("- 第一条 · 项目 · 01aaaaaa\n")
+	if len(r.NearMiss) != 1 || r.NearMiss[0].SID != "01bbbbbb22222222" {
+		t.Fatalf("最终叉文本里没出现的 kept 应记 near-miss：%+v", r.NearMiss)
 	}
 }

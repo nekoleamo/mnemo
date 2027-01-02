@@ -204,10 +204,15 @@ func (d *DB) ensureInjectLogSessionIndex() {
 	if d.w == nil {
 		return
 	}
-	if _, loaded := injectLogIdxOnce.LoadOrStore(d.path, struct{}{}); loaded {
+	if _, loaded := injectLogIdxOnce.Load(d.path); loaded {
 		return
 	}
-	_, _ = d.w.Exec(`CREATE INDEX IF NOT EXISTS ix_inject_log_session ON inject_log(session_id)`)
+	// 先 Exec 成功再记「已补」：失败不缓存，下次调用还能重试（之前 LoadOrStore 在前
+	// 且吞错，一次失败就永久跳过补索引）。并发重复 Exec 也是 IF NOT EXISTS 幂等的。
+	if _, err := d.w.Exec(`CREATE INDEX IF NOT EXISTS ix_inject_log_session ON inject_log(session_id)`); err != nil {
+		return
+	}
+	injectLogIdxOnce.Store(d.path, struct{}{})
 }
 
 // InjectSeqFor 该会话已记账的注入次数 + 1（`#m:<sid>:<seq>` 里的 seq）。

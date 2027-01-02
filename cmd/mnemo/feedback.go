@@ -315,6 +315,9 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 			fmt.Fprintln(out, store.ShadowThresholdLine)
 			if st.Injects == 0 {
 				fmt.Fprintf(out, "近 %d 天没有注入记录\n", days)
+				// 零注入也要出这两节：docs 承诺它们，--json 也一直带（不能文本路径早退吞掉）。
+				printNoteUsage(out, usage, zeroOpen)
+				printNearMiss(out, nearRep)
 				return nil
 			}
 			if hook != "" {

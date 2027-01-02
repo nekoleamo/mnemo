@@ -189,6 +189,9 @@ func injectCmd() *cobra.Command {
 					rendered = withInjectMark(rendered, mark, budget)
 				}
 			}
+			// near-miss 以最终叉入文本为准：withInjectMark 可能再裁掉尾部条目，
+			// 不重算就会把它们当成「已渲染」，shadow 计数偏少。
+			r.recountNearMiss(rendered)
 			// 答案存在性自检（`MNEMO_ANSWER_GATE=1`）：只走 stderr，stdout 一字不动 ——
 			// 注入块是进模型上下文的东西，自检结论只能给人看/进 JSON。
 			if r.AnswerGate != "" {
@@ -373,9 +376,19 @@ type injectResult struct {
 	Stats retrieve.Stats
 	// NearMiss 被 minScore/预算裁剪的近失候选（只带 sid+score）。
 	NearMiss []store.NearMiss
+	// hits/kept/minScore 仅服务 near-miss 重算：判别片段/尾提示会在 runInjectQuery
+	// 之外再裁一次（withInjectMark），必须拿最终叉入文本算「是否真渲染了」。
+	hits     []retrieve.Hit
+	kept     []retrieve.Hit
+	minScore float64
 	// AnswerGate 答案存在性自检结论（仅 `MNEMO_ANSWER_GATE=1` 时非空，见 retrieve.AnswerGateCheck）。
 	// 只是诊断字段：不影响 Kept/Text。
 	AnswerGate string
+}
+
+// recountNearMiss 拿**最终**注入文本重算 near-miss。
+func (r *injectResult) recountNearMiss(rendered string) {
+	r.NearMiss = retrieve.CollectNearMiss(r.hits, r.kept, rendered, r.minScore, 5)
 }
 
 // runInjectQuery `inject` 的整条主链：召回 → 注入门 → 笔记优先 → 渲染。
@@ -431,6 +444,9 @@ func runInjectQuery(ctx context.Context, db *store.DB, o injectOpts) (injectResu
 		}
 	}
 	// near-miss 通道（P1）：记录被 minScore/预算裁剪的候选（只带 sid+score）。
+	// 这里的 body 还不是最终叉文本（命中的还会拼尾提示/判别片段并再裁）；
+	// 调用方拿到最终 rendered 后要 recountNearMiss 一次。
+	out.hits, out.kept, out.minScore = res.Hits, kept, o.MinScore
 	out.NearMiss = retrieve.CollectNearMiss(res.Hits, kept, body, o.MinScore, 5)
 	if len(kept) > 0 {
 		// 尾提示（P3）：有命中才追加一行展开指引，指向现存命令 `mnemo sessions ctx <短id>`。

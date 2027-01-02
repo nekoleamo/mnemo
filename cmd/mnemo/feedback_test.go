@@ -364,3 +364,26 @@ func dbSize(t *testing.T, dbPath string) string {
 	}
 	return fmt.Sprintf("sessions=%d events=%d cursor=%s", sess, ev, cur)
 }
+
+// TestAdoptZeroInjectsKeepsNoteSections 零注入时文本路径也要出 usage / zero-open 与 near-miss
+// 两节（docs 承诺、--json 一直带；旧版早退把两节静默吞掉，文本与 JSON 两套口径）。
+func TestAdoptZeroInjectsKeepsNoteSections(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "zero.db")
+	if out, err := runCLI(t, "init", "--db", dbPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	out, err := runCLI(t, "feedback", "adopt", "--db", dbPath, "--days", "14")
+	if err != nil {
+		t.Fatalf("adopt: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"近 14 天没有注入记录",
+		"近 30 天 per-note 使用", "zero-open 清单",
+		"near-miss 直方图",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("零注入文本路径缺少 %q：\n%s", want, out)
+		}
+	}
+}

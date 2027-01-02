@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -210,17 +211,17 @@ func recallCmd() *cobra.Command {
 	return c
 }
 
-// shortSession 会话短 id（展示/拼进注入文本用）：截前 8 字节 + **剔除控制字符**。
+// shortSession 会话短 id（展示/拼进注入文本用）：截前 8 字节 + **剔除控制字符与分隔符**。
 //
-// 为什么要剔：会话 id 是库里的数据（采集源/导入），里面带换行或控制符时拼进注入块
-// （`- 标题 · 项目 · 短 id`、尾提示）会把注入切出一行伪造内容（数据 → 提示注入）。
-// 只剔控制符不改成白名单：`note:123` 这类伪会话 id 带冒号，照旧要原样展示。
+// 为什么要剔：会话 id 是库里的数据（采集源/导入），带换行/控制符/双向控制符或字段分隔符时
+// 拼进注入块（`- 标题 · 项目 · 短 id`、尾提示）能切行或伪造字段（数据 → 提示注入）。
+// 保留 ASCII `:`：`note:123` 这类伪会话 id 带冒号，照旧要原样展示。
 func shortSession(id string) string {
 	if len(id) > 8 {
 		id = id[:8]
 	}
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == '·' || r == '：' {
 			return -1
 		}
 		return r

@@ -634,14 +634,14 @@ func TestSyncNoteEmptyStateConverges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tags 变更 import: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "更新 1") {
+	if !strings.Contains(out, "笔记：新增 0、更新 1、已存在 0") {
 		t.Fatalf("tags 真变了应计更新 1：\n%s", out)
 	}
 	out, err = runCLI(t, "sync", "import", "--db", dstPath, "-i", file2, "--no-reindex")
 	if err != nil {
 		t.Fatalf("二次 import: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "更新 0、已存在 1") {
+	if !strings.Contains(out, "笔记：新增 0、更新 0、已存在 1") {
 		t.Fatalf("二次导入必须收敛到已存在：\n%s", out)
 	}
 

@@ -7,6 +7,27 @@
 > 存在本机 `.backups/CHANGELOG-完整-20261209.md` —— 它从真实语料里量出来，带本机路径、会话标题与
 > 题面片段，不随仓库发布。本文件只留最近三版的条目，更早的折成下文的「历史版本一览」。
 
+## v0.5.20 · 2027-01-02
+
+发布说明：`docs/releases/v0.5.20.md`。**schema 从 v26 升到 v27**（`query_log` 加 `near_miss`/`echo_blocked` + 新增 `note_usage` 表，打开旧库自动迁移）——
+这一版把「注入之后到底有没有被用」做成影子数据先行，并修掉同步预演口径分叉与注入文本安全边界。
+
+- **schema v27（影子先行）**：`query_log` 加 `near_miss`（被 minScore/预算裁剪的候选，只存 `[{sid,score}]`）
+  与 `echo_blocked`（回声抑制挡下的条数）；新增 `note_usage` 表（per-note 近 30 天注入/采纳/最后采纳），
+  由 `maintain` 按 1 天窗口粒度重算（空转不再全量重算，跨窗不失真）。
+- **`feedback adopt` 回流视图**：顶部一行 30 天摘要；新增 usage 列 + zero-open 清单（30 天注入 ≥5 且采纳=0）；
+  near-miss 直方图 + 自动调参建议行（分桶下界 0.016 避开随机串噪声带 0.013~0.016）；
+  零注入时文本路径也照常输出 usage/zero-open 与 near-miss 两节（与 `--json` 同口径）。
+- **注入侧**：回声抑制默认排除来源会话 = 当前 `--session` 的笔记（`MNEMO_ECHO=0` 关，只记计数）；
+  有命中时在预算内追加尾提示 `深读: mnemo context <Top-1 短id>`（超预算先截尾提示不截正文）；
+  near-miss 的「是否已渲染」以**最终**注入文本为准（含判别锚/尾提示裁剪后），并处理短 id 前缀碰撞。
+- **注入文本安全加固**：`shortSession` 除控制符外再剔除空格、`·`、全角冒号与双向控制符（U+202E 等；
+  `note:` 伪 id 的 ASCII 冒号保留）；尾提示 sid 加字符白名单（字母数字 `. _ -`，≤64 字节）。
+- **同步与体检**：`sync import --dry` 与真实导入共用缺省口径（空 `state` → `active`、空 `project` → `*`）；
+  `ensureInjectLogSessionIndex` 补索引 Exec 失败不再缓存「已补」（下次调用重试），清掉一批存量低危债并补回归测试。
+- **文档**：`docs/命令参考.md` / `docs/设计取舍.md` 补回声抑制、尾提示、near-miss 与 shadow 达标线口径；
+  基线按 v0.5.20 发布产物重钉（10 套 × 2 档，schema v27）。
+
 ## v0.5.19 · 2027-01-01
 
 发布说明：`docs/releases/v0.5.19.md`。**schema 从 v25 升到 v26**（`events_trgm` 谓词扩到 `kind IN ('tool_result','summary')`，打开旧库自动重灌）——
@@ -70,23 +91,6 @@
 - **升级提醒**：会话向量编码变了，0.6B 用户建议跑一次 `mnemo vector build --rebuild`（本机 17k 段 ≈35 min，
   离线）；跑完前 `doctor` 会提示「还有 N 段旧 f32 未迁成 int8」。
 
-## v0.5.17 · 2026-12-26
-
-发布说明：`docs/releases/v0.5.17.md`。**schema 仍为 v24**（无需迁移）。这一版修配置/输出与采集口径：
-
-- `setup`：embedding key 按 `embed_key_env` 指定的变量名读取（`MNEMO_EMBED_KEY_ENV` 环境覆盖，与 `modelcfg.Get` 同源）；
-  key 未设置告警只在 `cfg.Remote() && Configured()` 时报，带 `⚠` 前缀并入 warnings；`--json` 时输出纯 JSON（告警进 `warnings` 字段并去重）；
-  探测尊重 `MNEMO_AUTODETECT`；`warnTee` 只收 ⚠ 整行 + `Flush` 补齐（续行并入只在 `embedNoteWarnings`）
-- 采集/反馈：`--entrance all` 与非空分支同口径说明（`inject_skip` 排除）；索引循环跳过停用源（`SourcesAll` 带 `Enabled`）；
-  `maintain` 停用源写 `capNote`；`--entrance` 帮助补注
-- 诊断/脚本：三处脚本 SQLite URI 路径编码；`docs/命令参考.md` 注明 `all` 不含 `inject_skip`
-- **地板**：本轮不改召回打分/注入渲染主链；发版后已用发布产物重钉（2026-12-26 05:04，`mnemo v0.5.17 / 4f29907`，
-  快照 `bench-auto-20261226-044651-66952.db`，9 套 × 2 档 52 行），与 v0.5.16 表的 ±1 差异见 `docs/实测与基线.md` 的 12-26 段。
-  **注意：`docs/实测与基线.md` 当前表已换成 2026-12-27 的重钉**（dev 构建 `8314266`、10 套 × 2 档，
-  新增 `beam-long-30`，快照 `bench-auto-20261227-004739-54355.db`；生成时 P0–P7 未提交故印记为
-  `v0.5.17-1-g4d7eba2-dirty`，源码即提交 `8314266`）——与 12-26 表的逐格差异与归因见该页 2026-12-27 段，
-  不要把本条的 9 套/52 行当成现状表的口径。
-
 ## 差账：别拿错数当基线
 
 - **LoCoMo `@1 323→482` 是假的**。v0.4.4 记的那笔外部集收益来自**覆盖率跨查询串味 bug**
@@ -95,10 +99,11 @@
 - 同一批里 LME raw `27→30` 同样被证伪（v0.5.0 已就地标注）。两笔都在 v0.5.0 的「把 v0.4.4 的
   两笔外部集收益证伪并写回去」里结清。
 
-## 历史版本一览（v0.5.16 及更早）
+## 历史版本一览（v0.5.17 及更早）
 
 | 版本 | 日期 | 一句话 |
 |---|---|---|
+| v0.5.17 | 2026-12-26 | setup/采集/诊断口径清理与脚本修；详见 `docs/releases/v0.5.17.md` |
 | v0.5.16 | 2026-12-19 | 注入判别片段/标题测量质量 + 「仅采集」5 分钟快道 + MCP 取段默认 3×600 B；详见 `docs/releases/v0.5.16.md` |
 | v0.5.15 | 2026-12-17 | 探针输入预过滤（schema v24，机器输入不再发召回查询）+ `feedback adopt --reindex` + 预过滤账行 + refs 镜像按剥到提交比 tag；详见 `docs/releases/v0.5.15.md` |
 | v0.5.14 | 2026-12-16 | 发布链修复（无 Go 代码改动）：CI 两个镜像 job 串行、`$name` 全角标点下 `set -u` 崩、`mirror-manifests.sh` 剥 `.git` 后缀、refs 镜像不再剪远端独有 tag；详见 `docs/releases/v0.5.14.md` |

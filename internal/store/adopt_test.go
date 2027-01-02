@@ -457,3 +457,19 @@ func TestEnsureInjectLogSessionIndexLegacyDB(t *testing.T) {
 		t.Fatalf("重开句柄后索引应仍在（n=%d）", n)
 	}
 }
+
+// TestEnsureInjectLogIndexRetriesAfterFailure Exec 失败不能缓存「已补」：旧版 LoadOrStore 在前
+// 且吞错，一次失败（如瞬时锁）就永久跳过补索引。
+func TestEnsureInjectLogIndexRetriesAfterFailure(t *testing.T) {
+	db := openFactDB(t)
+	// 用独立库文件路径，避免与其它用例共享幂等表状态
+	db.path = filepath.Join(t.TempDir(), "idx-retry.db")
+	// 关掉写句柄制造 Exec 失败（不是 d.w == nil 的只读早退）
+	if err := db.w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db.ensureInjectLogSessionIndex()
+	if _, loaded := injectLogIdxOnce.Load(db.path); loaded {
+		t.Fatalf("Exec 失败后不应标记为已补索引，否则永不重试")
+	}
+}
