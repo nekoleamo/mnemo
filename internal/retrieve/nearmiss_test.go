@@ -101,3 +101,46 @@ func TestCollectNearMissRenderedEmpty(t *testing.T) {
 		t.Fatalf("near-miss 应按分数降序：%v", got)
 	}
 }
+
+// TestCollectNearMissShortIDPrefixCollision 短 id 是另一条更长短 id 的前缀时，
+// 不能因子串命中就误判成已渲染。
+func TestCollectNearMissShortIDPrefixCollision(t *testing.T) {
+	kept := []Hit{
+		{SessionID: "short", Score: 0.08},      // 短 id "short"
+		{SessionID: "short-0001", Score: 0.07}, // 短 id "short-00"，渲染里只有它
+	}
+	body := "- 标题 · p · short-00\n"
+	got := CollectNearMiss(append([]Hit{}, kept...), kept, body, 0.02, 5)
+	if len(got) != 1 || got[0].SID != "short" {
+		t.Fatalf("前缀碰撞：只有 short 该判成被预算裁掉，实际 %v", got)
+	}
+}
+
+// TestCollectNearMissSharedPrefixCollision 两条 kept 共享同一 8 字节前缀、只渲染一条时，
+// 渲染出现过一次只能算一条已渲染，另一条仍要记 near-miss。
+func TestCollectNearMissSharedPrefixCollision(t *testing.T) {
+	kept := []Hit{
+		{SessionID: "abcdefgh1111", Score: 0.08},
+		{SessionID: "abcdefgh2222", Score: 0.07},
+	}
+	body := "- 标题 · p · abcdefgh：摘要\n"
+	got := CollectNearMiss(append([]Hit{}, kept...), kept, body, 0.02, 5)
+	if len(got) != 1 || got[0].SID != "abcdefgh2222" {
+		t.Fatalf("同前缀只渲染一条时另一条应记 near-miss，实际 %v", got)
+	}
+}
+
+// TestCollectNearMissShortIDBoundaries 短 id 后跟 `：` / `(待核)` / 行尾都算已渲染，
+// 但嵌在更长 token 里（无字段边界）不算。
+func TestCollectNearMissShortIDBoundaries(t *testing.T) {
+	kept := []Hit{
+		{SessionID: "sess-a0123", Score: 0.08},
+		{SessionID: "note:1234567", Score: 0.07},
+		{SessionID: "sess-b02123", Score: 0.06},
+	}
+	body := "- 标题 · p · sess-a01：摘要\n- 结论 · p · note:123(待核)\n- 别条 · p · xsess-b020\n"
+	got := CollectNearMiss(append([]Hit{}, kept...), kept, body, 0.02, 5)
+	if len(got) != 1 || got[0].SID != "sess-b02123" {
+		t.Fatalf("只有嵌在更长 token 里的 sess-b02123 该判被裁，实际 %v", got)
+	}
+}

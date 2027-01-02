@@ -28,6 +28,19 @@ func CollectNearMiss(hits []Hit, kept []Hit, rendered string, minScore float64, 
 		seen[sid] = true
 		out = append(out, store.NearMiss{SID: sid, Score: score})
 	}
+	// 渲染文本里每个短 id 出现几次（按字段边界匹配，见 countRenderedShortID）。
+	// 逐条消费：两个 kept 共享同一短前缀（截前 8 字节碰撞）而只渲染了一条时，
+	// 另一条仍要被判成「被预算裁掉」，不能因为字符串出现过一次就两条都算已渲染。
+	renderedCounts := map[string]int{}
+	for _, h := range hits {
+		if h.Tail || !keptSet[h.SessionID] {
+			continue
+		}
+		short := shortSID(h.SessionID)
+		if _, ok := renderedCounts[short]; !ok {
+			renderedCounts[short] = countRenderedShortID(rendered, short)
+		}
+	}
 	for _, h := range hits {
 		if h.Tail {
 			continue
@@ -36,7 +49,10 @@ func CollectNearMiss(hits []Hit, kept []Hit, rendered string, minScore float64, 
 			// 进了 kept 却没出现在渲染文本里 = 被预算裁掉了。
 			// rendered 为空（预算极小/裁剪把正文裁空）时同理：kept 全部按被裁处理，
 			// 不能因 rendered=="" 就一条都不记，否则近失信号整体丢失。
-			if rendered == "" || !strings.Contains(rendered, shortSID(h.SessionID)) {
+			short := shortSID(h.SessionID)
+			if renderedCounts[short] > 0 {
+				renderedCounts[short]--
+			} else {
 				add(h.SessionID, h.Score)
 			}
 			continue
@@ -55,6 +71,37 @@ func CollectNearMiss(hits []Hit, kept []Hit, rendered string, minScore float64, 
 		out = out[:cap]
 	}
 	return out
+}
+
+// countRenderedShortID 数渲染文本里短 id 作为**完整字段**出现几次。
+//
+// 不能直接 strings.Contains：短 id 截前 8 字节，一个较短的 id 可能是另一条更长
+// 短 id 的前缀（`short` vs `short-00`），子串匹配会把后者当成前者已渲染。
+// 渲染侧条目形如 `- 标题 · 项目 · 短id` / `- 标题 · 项目 · 短id：摘要` /
+// `- 标题 · 项目 · 短id(待核)`，所以要求前面是 ` · `、后面是行尾 / `：` / `(待核)` / 空白。
+func countRenderedShortID(rendered, short string) int {
+	if short == "" {
+		return 0
+	}
+	n := 0
+	for off := 0; off < len(rendered); {
+		i := strings.Index(rendered[off:], short)
+		if i < 0 {
+			break
+		}
+		start := off + i
+		end := start + len(short)
+		if strings.HasSuffix(rendered[:start], " · ") {
+			rest := rendered[end:]
+			if rest == "" || strings.HasPrefix(rest, "\n") || strings.HasPrefix(rest, "\r") ||
+				strings.HasPrefix(rest, "：") || strings.HasPrefix(rest, "(待核)") ||
+				strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, "\t") {
+				n++
+			}
+		}
+		off = start + 1
+	}
+	return n
 }
 
 // shortSID 渲染文本里会话条目的短 id 形态：与渲染侧 cmd/mnemo 的 shortSession **同一口径**。
