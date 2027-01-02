@@ -712,3 +712,206 @@ func TestSyncFactEmptyStateDryMatchesApply(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncDryMatchesApplyFactProjectDefault 对端 fact 不带 project（空串）时，--dry 预演
+// 必须与 ImportFact 同口径（project 缺省 "*"）：本机 "*" 下已有同认领键的事实 ⇒ 两边都是
+// 「已存在 1」；旧的 dry 直接拿空 project 查库认领不到，系统性误报「新增 1」。
+func TestSyncDryMatchesApplyFactProjectDefault(t *testing.T) {
+	dir := t.TempDir()
+	dstPath := filepath.Join(dir, "dst.db")
+	if out, err := runCLI(t, "init", "--db", dstPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 经 ImportFact 落一条 project 缺省为 "*" 的事实
+	if res, err := db.ImportFact(store.Fact{Subject: "端口", Claim: "重排服务在 18202", BuiltAt: 700}); err != nil || res != store.ImportNew {
+		t.Fatalf("seed fact: %v %v", res, err)
+	}
+	closeDB(t, db)
+
+	f := store.Fact{Subject: "端口", Claim: "重排服务在 18202", BuiltAt: 700}
+	file := filepath.Join(dir, "fact-empty-project.jsonl")
+	if err := os.WriteFile(file, []byte(syncLine(t, store.SyncItem{Kind: "fact", Fact: &f, Origin: "mac", Version: 1})), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []string{"--dry", ""} {
+		args := []string{"sync", "import", "--db", dstPath, "-i", file}
+		if dry != "" {
+			args = append(args, dry)
+		}
+		out, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatalf("import %s: %v\n%s", dry, err, out)
+		}
+		if !strings.Contains(out, "事实：新增 0（其中来源会话不在本机 0）、否定更新 0、已存在 1、不复活 0") {
+			t.Fatalf("import %s 空 project 应与真跑同算已存在：\n%s", dry, out)
+		}
+	}
+}
+
+// TestSyncDryMatchesApplyFactInvalid 缺 claim/subject 的非法 fact：--dry 预演必须与真跑
+// 一样报错（旧 dry 不校验，预演显示能进、真跑报错）。
+func TestSyncDryMatchesApplyFactInvalid(t *testing.T) {
+	dir := t.TempDir()
+	dstPath := filepath.Join(dir, "dst.db")
+	if out, err := runCLI(t, "init", "--db", dstPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	f := store.Fact{Project: "demo", Subject: "端口"} // 缺 claim
+	file := filepath.Join(dir, "fact-invalid.jsonl")
+	if err := os.WriteFile(file, []byte(syncLine(t, store.SyncItem{Kind: "fact", Fact: &f, Origin: "mac", Version: 1})), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []string{"--dry", ""} {
+		args := []string{"sync", "import", "--db", dstPath, "-i", file}
+		if dry != "" {
+			args = append(args, dry)
+		}
+		if out, err := runCLI(t, args...); err == nil {
+			t.Fatalf("import %s 缺 claim 应报错，得到：\n%s", dry, out)
+		}
+	}
+}
+
+// TestSyncDryMatchesApplyQuery 合成问的 --dry 预演必须与 ImportQuery 同口径：
+// 已在的 (session_id, q_norm) 计「已存在」，会话不在本机（含空 session_id）计「会话不在本地」。
+func TestSyncDryMatchesApplyQuery(t *testing.T) {
+	dir := t.TempDir()
+	dstPath := filepath.Join(dir, "dst.db")
+	if out, err := runCLI(t, "init", "--db", dstPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.W().Exec(`INSERT INTO sources(id, kind, root) VALUES ('pi','jsonl','')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertSession(store.SessionRow{ID: "s-q", SourceID: "pi", Harness: "pi", Project: "demo", StartedAt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	closeDB(t, db)
+
+	q := store.SyncQuery{SessionID: "s-q", Q: "怎么跑测试", CreatedAt: 1000}
+	file := filepath.Join(dir, "query.jsonl")
+	if err := os.WriteFile(file, []byte(syncLine(t, store.SyncItem{Kind: "query", Query: &q, Origin: "mac", Version: 1})), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		dry  string
+		want string
+	}{
+		{"--dry", "合成问：新增 1、已存在 0、会话不在本地 0"},
+		{"", "合成问：新增 1、已存在 0、会话不在本地 0"},
+		{"--dry", "合成问：新增 0、已存在 1、会话不在本地 0"},
+		{"", "合成问：新增 0、已存在 1、会话不在本地 0"},
+	}
+	for i, st := range steps {
+		args := []string{"sync", "import", "--db", dstPath, "-i", file}
+		if st.dry != "" {
+			args = append(args, st.dry)
+		}
+		out, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatalf("step %d (%s): %v\n%s", i, st.dry, err, out)
+		}
+		if !strings.Contains(out, st.want) {
+			t.Fatalf("step %d (%s) 合成问计数不对，want %q：\n%s", i, st.dry, st.want, out)
+		}
+	}
+
+	// 会话不在本机（含空 session_id）
+	body := syncLine(t, store.SyncItem{Kind: "query", Query: &store.SyncQuery{SessionID: "s-missing", Q: "无会话", CreatedAt: 1}, Origin: "mac", Version: 1}) + syncLine(t, store.SyncItem{Kind: "query", Query: &store.SyncQuery{SessionID: "", Q: "空会话", CreatedAt: 1}, Origin: "mac", Version: 1})
+	noSess := filepath.Join(dir, "query-nosession.jsonl")
+	if err := os.WriteFile(noSess, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []string{"--dry", ""} {
+		args := []string{"sync", "import", "--db", dstPath, "-i", noSess}
+		if dry != "" {
+			args = append(args, dry)
+		}
+		out, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatalf("import %s: %v\n%s", dry, err, out)
+		}
+		if !strings.Contains(out, "合成问：新增 0、已存在 0、会话不在本地 2") {
+			t.Fatalf("import %s 会话不在本地计数不对：\n%s", dry, out)
+		}
+	}
+}
+
+// TestSyncDryMatchesApplyNoteRel 声明边的 --dry 预演必须与 DeclareNoteRel 同口径：
+// 已存在的边计「已存在」（旧 dry 一律计「新增」），非法边（缺证据）与真跑一样报错。
+func TestSyncDryMatchesApplyNoteRel(t *testing.T) {
+	dir := t.TempDir()
+	dstPath := filepath.Join(dir, "dst.db")
+	if out, err := runCLI(t, "init", "--db", dstPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", Text: "默认用 0.6B 模型"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", Text: "默认改用 4B 模型"}); err != nil {
+		t.Fatal(err)
+	}
+	closeDB(t, db)
+
+	rel := store.SyncNoteRel{
+		Src:      store.NoteRef{Project: "demo", Kind: "decision", Text: "默认改用 4B 模型"},
+		Dst:      store.NoteRef{Project: "demo", Kind: "decision", Text: "默认用 0.6B 模型"},
+		Kind:     "supersedes",
+		Evidence: "换模型了，0.6B 不够",
+	}
+	file := filepath.Join(dir, "rel.jsonl")
+	if err := os.WriteFile(file, []byte(syncLine(t, store.SyncItem{Kind: "note_rel", Rel: &rel, Origin: "mac", Version: 1})), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		dry  string
+		want string
+	}{
+		{"--dry", "声明边：新增 1、已存在 0、两端没都在本机 0"},
+		{"", "声明边：新增 1、已存在 0、两端没都在本机 0"},
+		{"--dry", "声明边：新增 0、已存在 1、两端没都在本机 0"},
+		{"", "声明边：新增 0、已存在 1、两端没都在本机 0"},
+	}
+	for i, st := range steps {
+		args := []string{"sync", "import", "--db", dstPath, "-i", file}
+		if st.dry != "" {
+			args = append(args, st.dry)
+		}
+		out, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatalf("step %d (%s): %v\n%s", i, st.dry, err, out)
+		}
+		if !strings.Contains(out, st.want) {
+			t.Fatalf("step %d (%s) 声明边计数不对，want %q：\n%s", i, st.dry, st.want, out)
+		}
+	}
+
+	// 非法边（缺证据）：预演与真跑一样报错
+	bad := rel
+	bad.Evidence = ""
+	badFile := filepath.Join(dir, "rel-bad.jsonl")
+	if err := os.WriteFile(badFile, []byte(syncLine(t, store.SyncItem{Kind: "note_rel", Rel: &bad, Origin: "mac", Version: 1})), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []string{"--dry", ""} {
+		args := []string{"sync", "import", "--db", dstPath, "-i", badFile}
+		if dry != "" {
+			args = append(args, dry)
+		}
+		if out, err := runCLI(t, args...); err == nil {
+			t.Fatalf("import %s 缺证据的声明边应报错，得到：\n%s", dry, out)
+		}
+	}
+}

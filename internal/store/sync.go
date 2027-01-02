@@ -342,11 +342,12 @@ func (d *DB) ImportQuery(s SyncQuery) (ImportResult, error) {
 	if d.w == nil {
 		return ImportFailed, ErrReadOnly
 	}
-	var exists int
-	if err := d.r[0].QueryRow(`SELECT 1 FROM sessions WHERE id = ?1`, s.SessionID).Scan(&exists); err == sql.ErrNoRows {
-		return ImportNoSession, nil
-	} else if err != nil {
+	exists, err := d.SessionExists(s.SessionID)
+	if err != nil {
 		return ImportFailed, err
+	}
+	if !exists {
+		return ImportNoSession, nil
 	}
 	res, err := d.w.Exec(`INSERT INTO session_queries(session_id, q, q_norm, q_bigram, source, model, created_at)
 		VALUES (?,?,?,?,?,?,?)
@@ -357,6 +358,28 @@ func (d *DB) ImportQuery(s SyncQuery) (ImportResult, error) {
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		return ImportNew, nil
+	}
+	return ImportDup, nil
+}
+
+// PreviewQuery 是 ImportQuery 的只读预演（sync import --dry）：会话存在性与
+// (session_id, q_norm) 幂等口径与真跑同一份（SessionExists + 同一条唯一键），不落库。
+func (d *DB) PreviewQuery(s SyncQuery) (ImportResult, error) {
+	exists, err := d.SessionExists(s.SessionID)
+	if err != nil {
+		return ImportFailed, err
+	}
+	if !exists {
+		return ImportNoSession, nil
+	}
+	var one int
+	err = d.R().QueryRow(`SELECT 1 FROM session_queries WHERE session_id = ?1 AND q_norm = ?2 LIMIT 1`,
+		s.SessionID, s.QNorm).Scan(&one)
+	if err == sql.ErrNoRows {
+		return ImportNew, nil
+	}
+	if err != nil {
+		return ImportFailed, err
 	}
 	return ImportDup, nil
 }
@@ -483,40 +506,111 @@ func FactStateOrDefault(state string) string {
 	return state
 }
 
+// normalizeFactForImport 事实导入的入参归一与校验（ImportFact 与 PreviewFact 共用，
+// 防 dry 预演与真跑两套口径再漂移）：claim/subject trim 后必填，project 空串缺省 "*"，
+// state 空串缺省 active（FactStateOrDefault）。
+func normalizeFactForImport(f Fact) (Fact, error) {
+	f.Claim = strings.TrimSpace(f.Claim)
+	f.Subject = strings.TrimSpace(f.Subject)
+	if f.Claim == "" || f.Subject == "" {
+		return f, fmt.Errorf("事实缺 claim 或 subject")
+	}
+	if f.Project == "" {
+		f.Project = "*"
+	}
+	f.State = FactStateOrDefault(f.State)
+	return f, nil
+}
+
+// factImportClaim 归一/校验一条事实并按认领键取本机现有行（ImportFact/PreviewFact 共用）。
+func (d *DB) factImportClaim(f Fact) (Fact, *Fact, error) {
+	f, err := normalizeFactForImport(f)
+	if err != nil {
+		return f, nil, err
+	}
+	cur, err := d.FactByClaim(f.Project, f.Subject, f.Claim)
+	if err != nil {
+		return f, nil, err
+	}
+	return f, cur, nil
+}
+
+// factImportAction 认领命中时对现有事实的处理动作（ImportFact 与 PreviewFact 共用判定）。
+type factImportAction int
+
+const (
+	factImportInsert factImportAction = iota
+	factImportDup
+	factImportConflict
+	factImportUpdate
+)
+
+func factImportActionFor(cur *Fact, state string) factImportAction {
+	if cur == nil {
+		return factImportInsert
+	}
+	switch {
+	case cur.State == state:
+		return factImportDup
+	case state == "active":
+		// 本机已否定，对端还是 active：**不复活**，交给人裁决。
+		return factImportConflict
+	default:
+		return factImportUpdate
+	}
+}
+
+// PreviewFact 是 ImportFact 的只读预演（sync import --dry）：入参归一/校验/认领键/
+// 处理判定全部与真跑共用同一份（normalizeFactForImport / FactByClaim /
+// factImportActionFor），只是不落库。
+func (d *DB) PreviewFact(f Fact) (ImportResult, error) {
+	f, cur, err := d.factImportClaim(f)
+	if err != nil {
+		return ImportFailed, err
+	}
+	switch factImportActionFor(cur, f.State) {
+	case factImportDup:
+		return ImportDup, nil
+	case factImportConflict:
+		return ImportConflict, nil
+	case factImportUpdate:
+		return ImportUpdated, nil
+	}
+	if f.SessionID != "" {
+		ok, err := d.SessionExists(f.SessionID)
+		if err != nil {
+			return ImportFailed, err
+		}
+		if !ok {
+			return ImportFactDangling, nil
+		}
+	}
+	return ImportNew, nil
+}
+
 // ImportFact 导入一条事实（按上面的三条规则）。返回 ImportFactDangling 表示
 // "导进来了，但来源会话不在本机、session_id 已置空"。
 func (d *DB) ImportFact(f Fact) (ImportResult, error) {
 	if d.w == nil {
 		return ImportFailed, ErrReadOnly
 	}
-	claim := strings.TrimSpace(f.Claim)
-	subject := strings.TrimSpace(f.Subject)
-	if claim == "" || subject == "" {
-		return ImportFailed, fmt.Errorf("事实缺 claim 或 subject")
-	}
-	if f.Project == "" {
-		f.Project = "*"
-	}
-	state := FactStateOrDefault(f.State)
-	cur, err := d.FactByClaim(f.Project, subject, claim)
+	f, cur, err := d.factImportClaim(f)
 	if err != nil {
 		return ImportFailed, err
 	}
-	if cur != nil {
-		switch {
-		case cur.State == state:
-			return ImportDup, nil
-		case state == "active":
-			// 本机已否定，对端还是 active：**不复活**，交给人裁决。
-			return ImportConflict, nil
-		default:
-			// 对端已否定：采纳否定方向（把失效时间也带过来，"那时是什么状态"才查得出）。
-			if _, err := d.w.Exec(`UPDATE facts SET state = ?2, invalid_at = ?3 WHERE id = ?1`,
-				cur.ID, state, f.InvalidAt); err != nil {
-				return ImportFailed, err
-			}
-			return ImportUpdated, nil
+	claim, subject, state := f.Claim, f.Subject, f.State
+	switch factImportActionFor(cur, state) {
+	case factImportDup:
+		return ImportDup, nil
+	case factImportConflict:
+		return ImportConflict, nil
+	case factImportUpdate:
+		// 对端已否定：采纳否定方向（把失效时间也带过来，"那时是什么状态"才查得出）。
+		if _, err := d.w.Exec(`UPDATE facts SET state = ?2, invalid_at = ?3 WHERE id = ?1`,
+			cur.ID, state, f.InvalidAt); err != nil {
+			return ImportFailed, err
 		}
+		return ImportUpdated, nil
 	}
 	dangling := false
 	if f.SessionID != "" {
@@ -843,6 +937,38 @@ func (d *DB) PreviewTombstone(t SyncTombstone, apply bool) (ImportResult, error)
 		return ImportFailed, err
 	}
 	return ImportDup, nil
+}
+
+// PreviewNoteRel 是 DeclareNoteRel 的只读预演（sync import --dry）：校验与新建判定
+// 与真跑同一份口径（kind 闭集 / 非自指 / evidence 必填 / 两端存在 / 同 (src,dst,kind)
+// 是否已存在），只是不落库。返回 true 表示真跑会新建（已存在同边 = 覆盖，不算新建）。
+func (d *DB) PreviewNoteRel(r NoteRel) (bool, error) {
+	if !ValidNoteDeclRel(r.Kind) {
+		return false, fmt.Errorf("关系类型 %q 不合法，可选 %s", r.Kind, strings.Join(NoteDeclRelKinds, "/"))
+	}
+	if r.Src == r.Dst {
+		return false, fmt.Errorf("关系两端是同一篇笔记（#%d），自指没有信息", r.Src)
+	}
+	if strings.TrimSpace(r.Evidence) == "" {
+		return false, fmt.Errorf("声明边必须带证据（--evidence）：没有证据的关系一律不写")
+	}
+	var n int
+	if err := d.R().QueryRow(`SELECT COUNT(*) FROM notes WHERE id IN (?1, ?2)`, r.Src, r.Dst).Scan(&n); err != nil {
+		return false, err
+	}
+	if n != 2 {
+		return false, fmt.Errorf("笔记不存在：%s", missingNotes(d, r.Src, r.Dst))
+	}
+	var one int
+	err := d.R().QueryRow(`SELECT 1 FROM note_links WHERE src = ?1 AND dst = ?2 AND kind = ?3`,
+		r.Src, r.Dst, r.Kind).Scan(&one)
+	if err == sql.ErrNoRows {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 // ImportTombstone 导入一条墓碑（幂等）：记墓碑；apply=true 时额外做删除传播。

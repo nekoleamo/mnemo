@@ -395,7 +395,20 @@ func syncImportCmd() *cobra.Command {
 						continue
 					}
 					if dry {
-						nRelNew++
+						// dry 预演复用与 DeclareNoteRel 同一份校验/新建口径（store.PreviewNoteRel）：
+						// 已存在的边计已存在，非法边（缺证据等）与真跑一样报错，不虚报新增。
+						created, err := db.PreviewNoteRel(store.NoteRel{
+							Src: src.ID, Dst: dst.ID, Kind: it.Rel.Kind,
+							Evidence: it.Rel.Evidence, Why: it.Rel.Why,
+						})
+						if err != nil {
+							return fmt.Errorf("第 %d 行导入声明边失败：%w", line, err)
+						}
+						if created {
+							nRelNew++
+						} else {
+							nRelSame++
+						}
 						continue
 					}
 					created, err := db.DeclareNoteRel(store.NoteRel{
@@ -415,29 +428,26 @@ func syncImportCmd() *cobra.Command {
 						continue
 					}
 					if dry {
-						// dry 只数"会动到的条数"：认领不到算新增，其余按状态差计。
-						// 也要把"来源会话不在本机"算出来 —— 否则预演看着全进得去，真跑却置空/跳过。
-						cur, err := db.FactByClaim(it.Fact.Project, it.Fact.Subject, it.Fact.Claim)
+						// dry 预演直接复用 ImportFact 的归一/校验/认领口径（store.PreviewFact）：
+						// project 空串缺省 "*"、claim/subject trim 校验、state 缺省 active、
+						// 来源会话不在本机都算出来 —— 与真跑逐位一致，否则（如 project 为空）
+						// 预演认领不到就系统性算成「新增」而真跑认到 "*" 下的旧事实。
+						res, err := db.PreviewFact(*it.Fact)
 						if err != nil {
-							return err
+							return fmt.Errorf("第 %d 行导入事实失败：%w", line, err)
 						}
-						// 空 state 缺省口径与 ImportFact 一致（store.FactStateOrDefault），
-						// 否则对端不带 state 时预演会系统性算成「更新」/冲突而真跑是重复。
-						state := store.FactStateOrDefault(it.Fact.State)
-						switch {
-						case cur == nil:
+						switch res {
+						case store.ImportNew:
 							nFactNew++
-							if it.Fact.SessionID != "" {
-								if ok, err := db.SessionExists(it.Fact.SessionID); err == nil && !ok {
-									nFactDangling++
-								}
-							}
-						case cur.State == state:
-							nFactDup++
-						case state == "active":
-							nFactConflict++
-						default:
+						case store.ImportFactDangling:
+							nFactNew++
+							nFactDangling++
+						case store.ImportUpdated:
 							nFactUpd++
+						case store.ImportConflict:
+							nFactConflict++
+						case store.ImportDup:
+							nFactDup++
 						}
 						continue
 					}
@@ -517,13 +527,20 @@ func syncImportCmd() *cobra.Command {
 						q.CreatedAt = time.Now().UnixMilli()
 					}
 					if dry {
-						if q.SessionID != "" {
-							if ok, err := db.SessionExists(q.SessionID); err == nil && !ok {
-								nQueryNoSession++
-								continue
-							}
+						// dry 预演复用 ImportQuery 的会话存在性与 (session_id, q_norm) 幂等口径
+						// （store.PreviewQuery）：已存在的合成问计已存在，不再一律虚报新增。
+						res, err := db.PreviewQuery(q)
+						if err != nil {
+							return err
 						}
-						nQueryNew++
+						switch res {
+						case store.ImportNew:
+							nQueryNew++
+						case store.ImportDup:
+							nQueryDup++
+						case store.ImportNoSession:
+							nQueryNoSession++
+						}
 						continue
 					}
 					res, err := db.ImportQuery(q)
