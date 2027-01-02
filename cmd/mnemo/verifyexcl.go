@@ -436,9 +436,18 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, total 
 	}
 	var written []string
 	for _, id := range missing {
-		// 归档行存的就是 shortSession(id)（retrieve.ShortID 的唯一口径，可能非 hex），
+		short := shortSession(id)
+		if short == "" {
+			// 净化后为空（全是空白/控制符/分隔符）的 id 无法表达成归档行，跳过避免每轮重写空行。
+			continue
+		}
+		// 归档行存的是 shortSession(id)（retrieve.ShortID 的唯一口径，可能非 hex），
 		// 按同一口径算出的短 id 精确比对：手写说明 token（如 `2026-11`）不会误伤同前缀 id。
-		if _, dup := archived[strings.ToLower(shortSession(id))]; dup {
+		if _, dup := archived[strings.ToLower(short)]; dup {
+			continue
+		}
+		// 历史行是旧口径（先截 8 字节再剔控制符）产物：两种短 id 都认，避免旧行重复追加。
+		if _, dup := archived[strings.ToLower(legacyShortSession(id))]; dup {
 			continue
 		}
 		written = append(written, id)
@@ -507,4 +516,18 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, total 
 // 去重时再按 shortSession(id) 精确比对，手写说明行（如 `2026-11`）不会挡住同前缀真条目。
 func isShortSessionID(tok string) bool {
 	return tok != "" && len(tok) <= 8
+}
+
+// legacyShortSession 旧版 shortSession 口径（先截前 8 字节再剔 ASCII 控制符），
+// 只用于认历史归档行，避免旧口径写下的行在新口径下被当成「未归档」重复追加。
+func legacyShortSession(id string) string {
+	if len(id) > 8 {
+		id = id[:8]
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, id)
 }

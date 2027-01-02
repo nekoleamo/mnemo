@@ -316,3 +316,30 @@ func repoRoot(t *testing.T) string {
 		dir = parent
 	}
 }
+
+// TestAppendArchiveLegacyShortIDDedup 历史归档行是旧 shortSession 口径（先截 8 字节再剔控制符）：
+// 新口径 ShortID 先净化再截，同一 id 算出不同短形态；去重必须认旧行，不能重复追加。
+func TestAppendArchiveLegacyShortIDDedup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "exclude-sessions.txt")
+	arch := excludeArchivePath(path)
+	if err := os.WriteFile(arch, []byte("# --- 2026 ---\n01cli00  # 旧口径归档行\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 旧口径：截前 8 字节 "01cli\n00" 再剔换行 → "01cli00"；新口径：先剔换行 → "01cli000"
+	done, err := appendArchive(arch, nil, []string{"01cli\n000abc"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(done) != 0 {
+		t.Fatalf("旧口径归档行应命中去重，不该重复追加：%v", done)
+	}
+	// 净化后为空的 id 不该写出空行
+	done, err = appendArchive(arch, nil, []string{" \n\t"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(done) != 0 {
+		t.Fatalf("净化后为空的 id 应跳过：%v", done)
+	}
+}
