@@ -273,6 +273,24 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 			if err != nil {
 				return err
 			}
+			now := time.Now().UnixMilli()
+			st30, err := db.AdoptStatsOf(now-int64(30)*24*3600*1000, 0, 0, "")
+			if err != nil {
+				return err
+			}
+			summary30 := adoptSummary30(st30)
+			usage, err := db.NoteUsageRows()
+			if err != nil {
+				return err
+			}
+			zeroOpen, err := db.ZeroOpenNotes(5)
+			if err != nil {
+				return err
+			}
+			nearRep, err := db.NearMissReportOf(since)
+			if err != nil {
+				return err
+			}
 			if asJSON {
 				enc := json.NewEncoder(out)
 				enc.SetIndent("", "  ")
@@ -281,12 +299,20 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 				// 「预索引失败」误读成「预索引成功且无坏文件」（不丢信号）。
 				return enc.Encode(struct {
 					store.AdoptStats
-					Reindexed       bool     `json:"reindexed"`
-					BadFiles        []string `json:"bad_files"`
-					PreindexErrors  []string `json:"preindex_errors"`
-					PreindexSkipped []string `json:"preindex_skipped"`
-				}{st, reindex, reindexRes.BadFiles, reindexRes.Errors, reindexRes.Skipped})
+					Reindexed       bool                 `json:"reindexed"`
+					BadFiles        []string             `json:"bad_files"`
+					PreindexErrors  []string             `json:"preindex_errors"`
+					PreindexSkipped []string             `json:"preindex_skipped"`
+					Summary30       string               `json:"summary_30d"`
+					Usage           []store.NoteUsageRow `json:"usage"`
+					ZeroOpen        []int64              `json:"zero_open"`
+					NearMiss        store.NearMissReport `json:"near_miss"`
+					ShadowThreshold string               `json:"shadow_threshold"`
+				}{st, reindex, reindexRes.BadFiles, reindexRes.Errors, reindexRes.Skipped,
+					summary30, usage, zeroOpen, nearRep, store.ShadowThresholdLine})
 			}
+			fmt.Fprintln(out, summary30)
+			fmt.Fprintln(out, store.ShadowThresholdLine)
 			if st.Injects == 0 {
 				fmt.Fprintf(out, "近 %d 天没有注入记录\n", days)
 				return nil
@@ -319,6 +345,8 @@ assistant 事件里做子串匹配。零模型、可解释、可复现；但同�
 						oneLine(r.Q, 36), shortSession(r.Session))
 				}
 			}
+			printNoteUsage(out, usage, zeroOpen)
+			printNearMiss(out, nearRep)
 			return nil
 		},
 	}
@@ -499,4 +527,71 @@ func printAdoptByHook(out io.Writer, db *store.DB, since, minAgeMS int64, detail
 		fmt.Fprintf(out, "  %-14s 注入 %5d · 可判定 %4d · 未索引 %4d · 采纳 %4d（%s）\n",
 			l.hook, l.injects, l.judged, l.notIndexed, l.adopt, rate)
 	}
+}
+
+// adoptSummary30 30 天摘要行：会话归属覆盖率 / 采纳数 / 回退率（对齐 /topics status 做法）。
+func adoptSummary30(st store.AdoptStats) string {
+	cov := 0.0
+	if st.Injects > 0 {
+		cov = 100 * float64(st.WithSession) / float64(st.Injects)
+	}
+	judged := st.WithKeys - st.NoLater
+	fallback := 0.0
+	if judged > 0 {
+		fallback = 100 * float64(judged-st.Adopted) / float64(judged)
+	}
+	return fmt.Sprintf("30 天摘要：会话归属覆盖率 %.0f%%（%d/%d）· 采纳 %d 次 · 回退率 %.0f%%（未采纳/可判定）",
+		cov, st.WithSession, st.Injects, st.Adopted, fallback)
+}
+
+// printNoteUsage 打印 per-note 使用表（usage）与 zero-open 清单（滚动 30 天）。
+func printNoteUsage(out io.Writer, usage []store.NoteUsageRow, zeroOpen []int64) {
+	fmt.Fprintln(out, "\n近 30 天 per-note 使用（usage，派生自 feedback.jsonl → inject_log/adopt）：")
+	if len(usage) == 0 {
+		fmt.Fprintln(out, "  （窗口内没有带 note:<id> 的注入记录）")
+	} else {
+		fmt.Fprintf(out, "  %-8s %-12s %-6s %-16s %s\n", "note_id", "usage(注入)", "采纳", "最后采纳", "zero-open")
+		zeroSet := map[int64]bool{}
+		for _, id := range zeroOpen {
+			zeroSet[id] = true
+		}
+		const maxShow = 20
+		show := usage
+		if len(show) > maxShow {
+			show = show[:maxShow]
+		}
+		for _, u := range show {
+			last := "—"
+			if u.LastAdoptedAt > 0 {
+				last = time.UnixMilli(u.LastAdoptedAt).Format("01-02 15:04")
+			}
+			zo := ""
+			if zeroSet[u.NoteID] {
+				zo = "是"
+			}
+			fmt.Fprintf(out, "  %-8d %-12d %-6d %-16s %s\n", u.NoteID, u.Injected, u.Adopted, last, zo)
+		}
+		if len(usage) > maxShow {
+			fmt.Fprintf(out, "  … 其余 %d 条见 --json（usage 按注入次数降序）\n", len(usage)-maxShow)
+		}
+	}
+	if len(zeroOpen) == 0 {
+		fmt.Fprintln(out, "zero-open 清单（30 天注入 ≥5 且采纳=0）：无")
+		return
+	}
+	parts := make([]string, 0, len(zeroOpen))
+	for _, id := range zeroOpen {
+		parts = append(parts, fmt.Sprintf("note:%d", id))
+	}
+	fmt.Fprintf(out, "zero-open 清单（30 天注入 ≥5 且采纳=0）：%s\n", strings.Join(parts, " "))
+}
+
+// printNearMiss 打印 near-miss 直方图与自动调参建议行。
+func printNearMiss(out io.Writer, rep store.NearMissReport) {
+	fmt.Fprintf(out, "\nnear-miss 直方图（窗口内 %d 条；噪声带 0.013~0.016 已忽略 %d 条）：\n",
+		rep.Total, rep.IgnoredNoise)
+	for _, b := range rep.Buckets {
+		fmt.Fprintf(out, "  %-14s %d\n", b.Range, b.Count)
+	}
+	fmt.Fprintln(out, rep.Suggestion)
 }

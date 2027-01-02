@@ -173,7 +173,7 @@ func injectCmd() *cobra.Command {
 				Query: q, Budget: budget, Limit: limit, MinScore: minScore,
 				Prefix: prefix, PrefixSet: cmd.Flags().Changed("prefix"),
 				LexicalOnly: lexicalOnly, Project: project, Exclude: excl,
-				TokenBudget: tokenBudget, AsOf: asOfMS,
+				TokenBudget: tokenBudget, AsOf: asOfMS, Session: sessionID,
 			})
 			if err != nil {
 				return err
@@ -207,6 +207,7 @@ func injectCmd() *cobra.Command {
 					// harness 不传 --session 时 session 为空，那条注入仍会记账，只是无法判采纳。
 					Session: sessionID, Hook: injectHookOf(injectHook),
 					Entrance: injectEntrance(injectHook), Keys: store.InjectKeys(rendered, 6),
+					NearMiss: r.NearMiss, EchoBlocked: r.Stats.EchoBlocked,
 				})
 			}
 			out := cmd.OutOrStdout()
@@ -357,6 +358,8 @@ type injectOpts struct {
 	TokenBudget int
 	// AsOf as-of 时刻（P5；0 = 现在）
 	AsOf int64
+	// Session 当前 harness 会话 id（P2 回声抑制：排除来源=当前会话的候选）
+	Session string
 }
 
 // injectResult 渲染结果。Kept/LatencyMS/Sids/Items 只服务记账与 `--json`，不参与渲染。
@@ -366,6 +369,10 @@ type injectResult struct {
 	LatencyMS int
 	Sids      []string
 	Items     []injectItemJSON // `--json` 用：与 Kept 同一批（kept 命中，笔记在前）
+	// Stats 召回度量（EchoBlocked 等），只服务记账与诊断。
+	Stats retrieve.Stats
+	// NearMiss 被 minScore/预算裁剪的近失候选（只带 sid+score）。
+	NearMiss []store.NearMiss
 	// AnswerGate 答案存在性自检结论（仅 `MNEMO_ANSWER_GATE=1` 时非空，见 retrieve.AnswerGateCheck）。
 	// 只是诊断字段：不影响 Kept/Text。
 	AnswerGate string
@@ -376,7 +383,7 @@ type injectResult struct {
 // 纯读取（不记账、不保鲜）：维护与 feedback 都在命令层的 RunE 里，bench 因此可以直接复用。
 func runInjectQuery(ctx context.Context, db *store.DB, o injectOpts) (injectResult, error) {
 	opt := retrieve.Options{Limit: o.Limit, Mode: string(retrieve.ModeInject),
-		Project: currentProject(o.Project), Exclude: o.Exclude, AsOf: o.AsOf}
+		Project: currentProject(o.Project), Exclude: o.Exclude, AsOf: o.AsOf, Session: o.Session}
 	rc := retrieve.New(db)
 	res, err := rc.SearchWith(ctx, o.Query, retrieve.ModeInject, opt)
 	if err != nil {
@@ -406,7 +413,7 @@ func runInjectQuery(ctx context.Context, db *store.DB, o injectOpts) (injectResu
 	}
 	// 笔记排最前：短、信息密度高，同样的字节预算里它比事件片段更值。
 	kept = notesFirst(kept)
-	out := injectResult{Kept: len(kept), LatencyMS: res.Stats.LatencyMS}
+	out := injectResult{Kept: len(kept), LatencyMS: res.Stats.LatencyMS, Stats: res.Stats}
 	for _, h := range kept {
 		out.Sids = append(out.Sids, h.SessionID)
 		out.Items = append(out.Items, injectItemOf(h))
@@ -414,13 +421,20 @@ func runInjectQuery(ctx context.Context, db *store.DB, o injectOpts) (injectResu
 	// 有会话卡就用卡的结论当摘要：事件切片常常是 `{"command":…` 这种
 	// 一屏乱码（readableInto 只是抢救），而卡是零模型算出来的"这个会话讲了什么"。
 	// 召回排序不受影响（卡路默认关），这里只换**展示文本**。
+	body := ""
 	if len(kept) > 0 {
-		out.Text = renderInject(kept, prefix, cardSummaries(db, kept),
+		body = renderInject(kept, prefix, cardSummaries(db, kept),
 			rc.FactLinesAt(ctx, o.Query, kept, o.AsOf), o.Budget)
 		// 实验性 token 预算（P1，默认 0 = 关）：按行裁到估算 token 内，只做 A/B 用。
 		if o.TokenBudget > 0 {
-			out.Text = clipInjectToTokenBudget(out.Text, o.TokenBudget)
+			body = clipInjectToTokenBudget(body, o.TokenBudget)
 		}
+	}
+	// near-miss 通道（P1）：记录被 minScore/预算裁剪的候选（只带 sid+score）。
+	out.NearMiss = retrieve.CollectNearMiss(res.Hits, kept, body, o.MinScore, 5)
+	if len(kept) > 0 {
+		// 尾提示（P3）：有命中才追加一行展开指引（取 Top-1 的 sid），预算内截断尾提示不截正文。
+		out.Text = retrieve.AppendTailHint(body, shortSession(kept[0].SessionID), o.Budget)
 	}
 	out.AnswerGate = retrieve.AnswerGateVerdict(kept)
 	return out, nil

@@ -61,7 +61,10 @@ import (
 // v26（2026-12-31）：events_trgm 覆盖谓词扩为「≤500 字符 ∪ kind IN ('tool_result','summary')」——
 // 否则超 500 字的压缩摘要永远不进子串路（静默不可召回）。旧库的触发器定义不会自己变
 // （repairSchemaRaw 只补缺），所以带一个一次性步骤 rebuildTrgmV26 重灌。
-const SchemaVersion = 26
+//
+// v27（2027-01-02）：query_log 加 near_miss（只存 sid+score 的近失候选）与 echo_blocked
+// （回声抑制挡下的候选条数）；新增 note_usage 表（per-note 近 30 天使用统计，shadow 零行为）。
+const SchemaVersion = 27
 
 // trgmWhere events_trgm 的覆盖谓词（唯一口径，v26）。
 //
@@ -347,6 +350,9 @@ func columnSteps() []columnStep {
 		{"query_log", "skip_reason", `ALTER TABLE query_log ADD COLUMN skip_reason TEXT NOT NULL DEFAULT ''`},
 		// v25 —— 成绩的代次键补上 embedding 模型口径（空串 = 不可归因）。
 		{"bench_results", "embed_model", `ALTER TABLE bench_results ADD COLUMN embed_model TEXT NOT NULL DEFAULT ''`},
+		// v27 —— 近失候选（只带 sid+score）与回声抑制计数（只记数量）。
+		{"query_log", "near_miss", `ALTER TABLE query_log ADD COLUMN near_miss TEXT NOT NULL DEFAULT ''`},
+		{"query_log", "echo_blocked", `ALTER TABLE query_log ADD COLUMN echo_blocked INTEGER NOT NULL DEFAULT 0`},
 	}
 }
 

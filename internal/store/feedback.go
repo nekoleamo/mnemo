@@ -24,6 +24,18 @@ import (
 // 语义：query_log 记"召回要了什么、给了什么"，inject_log 记"真的注入给模型了什么"。
 // 两者是后续权重微调 / 零命中分析 / 每周回放的原料。
 
+// EchoSuppressOn 回声抑制开关（P2，默认开；`MNEMO_ECHO=0/off/false/no` 关）。
+//
+// 放在 store 而不是 retrieve：两个入口（inject / recall 调用链）共用同一份判定，
+// 而且 retrieve 的旋钮注册表测试只扫 retrieve 包，这个键由文档覆盖。
+func EchoSuppressOn() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MNEMO_ECHO"))) {
+	case "0", "off", "false", "no":
+		return false
+	}
+	return true
+}
+
 // FeedbackEnabled 反馈记账是否开启（`MNEMO_FEEDBACK=0` 关，默认开）。
 //
 // 放在 store 而不是 cmd：主动查询的账有两个入口（CLI recall / MCP），不属于同一个包，
@@ -83,7 +95,26 @@ type FeedbackRow struct {
 	Entrance string `json:"entrance,omitempty"`
 	// Skip 探针输入预过滤的原因码（v24，非空时 Mode = ModeInjectSkip）：这条输入**没发召回查询**。
 	Skip string `json:"skip,omitempty"`
+	// NearMiss 被 minScore/预算裁剪的近失候选（v27，脱敏：只带 sid+score，cap 5 条/轮）。
+	NearMiss []NearMiss `json:"near_miss,omitempty"`
+	// EchoBlocked 回声抑制挡下的候选条数（v27，只记数量不记原文，供影子对账）。
+	EchoBlocked int `json:"echo_blocked,omitempty"`
 }
+
+// NearMiss 一条被 minScore/预算裁剪的近失候选（只带 sid+score，不带标题/正文）。
+type NearMiss struct {
+	SID   string  `json:"sid"`
+	Score float64 `json:"score"`
+}
+
+// TailHintPrefix 注入块末尾的深读指引行前缀（P3，不是注入内容，InjectKeys 要跳过它）。
+const TailHintPrefix = "深读:"
+
+// NoteUsageWindowDays per-note 使用表的滚动窗口（天）。
+const NoteUsageWindowDays = 30
+
+// ShadowThresholdLine shadow 达标线（ranker 重训启用条件）。
+const ShadowThresholdLine = "shadow 达标线（ranker 重训启用条件）：会话归属覆盖率 ≥80% · 采纳判定抽查误判 ≤2/20 · 采纳 note ≥30 条且 zero-open ≥5 条 · shadow ≥2 周"
 
 // ModeInjectSkip 是 query_log.mode 的一个取值：探针递进来的输入被预过滤拦下，只留痕不发查询。
 //
@@ -127,7 +158,7 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 	draining := path + ".draining"
 	if err := os.Rename(path, draining); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, nil
+			return 0, d.rebuildNoteUsage(NowMS())
 		}
 		return 0, err
 	}
@@ -158,10 +189,10 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 		if mode == "" {
 			mode = row.Kind
 		}
-		if _, err := tx.Exec(`INSERT INTO query_log(ts, mode, q, project, result_n, bytes, latency_ms, picked_ids, entrance, skip_reason)
-			VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)`, row.TS, mode, row.Q, nullIfEmpty(row.Project),
+		if _, err := tx.Exec(`INSERT INTO query_log(ts, mode, q, project, result_n, bytes, latency_ms, picked_ids, entrance, skip_reason, near_miss, echo_blocked)
+			VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)`, row.TS, mode, row.Q, nullIfEmpty(row.Project),
 			row.ResultN, row.Bytes, row.LatencyMS, nullIfEmpty(strings.Join(row.Sids, ",")),
-			NormalizeEntry(row.Entrance), row.Skip); err != nil {
+			NormalizeEntry(row.Entrance), row.Skip, marshalNearMiss(row.NearMiss), row.EchoBlocked); err != nil {
 			return 0, err
 		}
 		// inject_log 只记**真的发生过注入**的行：ModeInjectSkip 是"没发查询"的留痕，
@@ -190,7 +221,232 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 	if err := os.Remove(draining); err != nil {
 		return n, err
 	}
+	if err := d.rebuildNoteUsage(NowMS()); err != nil {
+		return n, err
+	}
 	return n, nil
+}
+
+// marshalNearMiss 把近失候选序列化成 query_log.near_miss 的 JSON（空切片存空串）。
+func marshalNearMiss(ns []NearMiss) string {
+	if len(ns) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(ns)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// NoteUsageRow per-note 使用统计（近 30 天）。
+type NoteUsageRow struct {
+	NoteID        int64 `json:"note_id"`
+	Injected      int   `json:"injected"`
+	Adopted       int   `json:"adopted"`
+	LastAdoptedAt int64 `json:"last_adopted_at"`
+}
+
+// noteIDFromSID 从 `note:<id>` 伪会话 id 取笔记 id。
+func noteIDFromSID(sid string) (int64, bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(sid), "note:")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+// rebuildNoteUsage 重算 per-note 近 30 天使用表（注入次数 / 采纳次数 / 最后采纳时间）。
+//
+// 注入次数从 inject_log.items_json 里的 note:<id> 数；采纳判定复用 adoptEval（与
+// `mnemo feedback adopt` 同一条漏斗，不写第二份）。在 maintain / feedback drain 落完库后调用。
+func (d *DB) rebuildNoteUsage(nowMS int64) error {
+	if d.w == nil {
+		return nil
+	}
+	since := nowMS - int64(NoteUsageWindowDays)*24*3600*1000
+	type usage struct{ injected, adopted, last int64 }
+	m := map[int64]*usage{}
+	get := func(id int64) *usage {
+		if m[id] == nil {
+			m[id] = &usage{}
+		}
+		return m[id]
+	}
+	rows, err := d.R().Query(`SELECT COALESCE(items_json,'') FROM inject_log WHERE ts >= ?1`, since)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var items string
+		if err := rows.Scan(&items); err != nil {
+			rows.Close()
+			return err
+		}
+		sids, _ := adoptItems(items)
+		for _, sid := range sids {
+			if id, ok := noteIDFromSID(sid); ok {
+				get(id).injected++
+			}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, adRows, err := d.adoptEval(since, nowMS, "", true)
+	if err != nil {
+		return err
+	}
+	for _, r := range adRows {
+		if !r.Adopted {
+			continue
+		}
+		for _, sid := range r.Sids {
+			if id, ok := noteIDFromSID(sid); ok {
+				u := get(id)
+				u.adopted++
+				if r.TS > u.last {
+					u.last = r.TS
+				}
+			}
+		}
+	}
+	tx, err := d.w.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM note_usage`); err != nil {
+		return err
+	}
+	for id, u := range m {
+		if _, err := tx.Exec(`INSERT INTO note_usage(note_id, injected_30d, adopted_30d, last_adopted_at, updated_at)
+			VALUES(?1,?2,?3,?4,?5)`, id, u.injected, u.adopted, u.last, nowMS); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// NoteUsageRows 读 per-note 使用表（注入多的在前）。
+func (d *DB) NoteUsageRows() ([]NoteUsageRow, error) {
+	rows, err := d.R().Query(`SELECT note_id, injected_30d, adopted_30d, last_adopted_at FROM note_usage
+		ORDER BY injected_30d DESC, note_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []NoteUsageRow
+	for rows.Next() {
+		var r NoteUsageRow
+		if err := rows.Scan(&r.NoteID, &r.Injected, &r.Adopted, &r.LastAdoptedAt); err != nil {
+			return out, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ZeroOpenNotes 返回 zero-open 清单：近 30 天注入 >= minInject 且采纳=0 的 note id 列表。
+func (d *DB) ZeroOpenNotes(minInject int) ([]int64, error) {
+	if minInject <= 0 {
+		minInject = 5
+	}
+	rows, err := d.R().Query(`SELECT note_id FROM note_usage
+		WHERE injected_30d >= ?1 AND adopted_30d = 0 ORDER BY note_id`, minInject)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return out, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// NearMissBucket near-miss 直方图的一个桶。
+type NearMissBucket struct {
+	Range string `json:"range"`
+	Count int    `json:"count"`
+}
+
+// NearMissReport near-miss 直方图与调参建议。
+type NearMissReport struct {
+	Total        int              `json:"total"`
+	IgnoredNoise int              `json:"ignored_noise"`
+	Buckets      []NearMissBucket `json:"buckets"`
+	Suggestion   string           `json:"suggestion"`
+}
+
+// NearMissReportOf 读窗口内的 near-miss 记录，出直方图与建议行。
+//
+// 分桶下界从 0.016 起（避开随机串最近邻噪声带 0.013~0.016）；建议行只在真命中量级
+// （0.05+）与噪声带可分时才建议动阈值，否则维持 minScore 不变。
+func (d *DB) NearMissReportOf(sinceMS int64) (NearMissReport, error) {
+	rep := NearMissReport{Buckets: []NearMissBucket{
+		{Range: "[0.016,0.02)"}, {Range: "[0.02,0.03)"}, {Range: "[0.03,0.05)"},
+		{Range: "[0.05,0.08)"}, {Range: "[0.08,+∞)"},
+	}}
+	rows, err := d.R().Query(`SELECT COALESCE(near_miss,'') FROM query_log
+		WHERE ts >= ?1 AND near_miss <> ''`, sinceMS)
+	if err != nil {
+		return rep, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return rep, err
+		}
+		var ns []NearMiss
+		if json.Unmarshal([]byte(raw), &ns) != nil {
+			continue
+		}
+		for _, n := range ns {
+			rep.Total++
+			s := n.Score
+			switch {
+			case s < 0.016:
+				rep.IgnoredNoise++
+			case s < 0.02:
+				rep.Buckets[0].Count++
+			case s < 0.03:
+				rep.Buckets[1].Count++
+			case s < 0.05:
+				rep.Buckets[2].Count++
+			case s < 0.08:
+				rep.Buckets[3].Count++
+			default:
+				rep.Buckets[4].Count++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return rep, err
+	}
+	high05 := rep.Buckets[3].Count + rep.Buckets[4].Count
+	mid03 := rep.Buckets[2].Count + high05
+	switch {
+	case high05 > 0:
+		rep.Suggestion = fmt.Sprintf("建议：有 %d 条近失落在真命中量级（≥0.05，与噪声带 0.013~0.016 可分）——先抽 10 条人工看，再决定是否降 minScore 或放宽预算", high05)
+	case mid03 >= 3:
+		rep.Suggestion = fmt.Sprintf("建议：有 %d 条近失 ≥0.03（避开噪声带），可先 A/B 试 --min-score 0.03（shadow 对拍 hit 不降再切）", mid03)
+	case rep.Total-rep.IgnoredNoise > 0:
+		rep.Suggestion = "建议：近失集中在阈值下方且与噪声带（0.013~0.016）不可分，维持当前 minScore 不变"
+	default:
+		rep.Suggestion = "建议：窗口内没有可分的高分近失，维持当前 minScore 不变"
+	}
+	return rep, nil
 }
 
 // FeedbackStat 一个查询的聚合（反馈摘要用）。

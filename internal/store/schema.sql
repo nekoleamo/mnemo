@@ -255,7 +255,22 @@ CREATE TABLE query_log (
   entrance   TEXT NOT NULL DEFAULT '',
   -- v24：探针输入预过滤的原因码（punct_only / code_dump / command_line / task_template /
   -- path_ref / payload）。空串 = 这次查询真的发出去了；非空 = mode='inject_skip' 的留痕行。
-  skip_reason TEXT NOT NULL DEFAULT ''
+  skip_reason TEXT NOT NULL DEFAULT '',
+  -- v27：被 minScore/预算裁剪的近失候选（脱敏：只存 [{sid,score}]，不含正文；cap 5 条/轮）。
+  near_miss   TEXT NOT NULL DEFAULT '',
+  -- v27：回声抑制挡下的候选条数（只记数量不记原文，供影子对账）。
+  echo_blocked INTEGER NOT NULL DEFAULT 0
+);
+
+-- v27：per-note 使用表（uptake 回流的数据层，shadow 零行为）。
+-- 近 30 天窗口由 maintain 落 feedback 时重算（见 internal/store/feedback.go 的 rebuildNoteUsage）；
+-- 采纳判定复用 feedback adopt 的漏斗逻辑，不另写一份。
+CREATE TABLE IF NOT EXISTS note_usage (
+  note_id        INTEGER PRIMARY KEY,
+  injected_30d   INTEGER NOT NULL DEFAULT 0,
+  adopted_30d    INTEGER NOT NULL DEFAULT 0,
+  last_adopted_at INTEGER NOT NULL DEFAULT 0,
+  updated_at     INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE pages (
@@ -695,9 +710,9 @@ CREATE TABLE IF NOT EXISTS relations (
 --                   entities/entity_mentions（B1）、relations（B2，空表）、
 --                   facts/notes/cards.project_raw（B0 回滚列）。只加结构，不改数据。
 -- v15（2026-11-30）：note_links.origin/evidence/why/stale（关系提到写路径：声明边与计算边分治）。
-PRAGMA user_version = 26;
+PRAGMA user_version = 27;
 INSERT INTO meta(key, value) VALUES
-  ('schema_version', '26'),
+  ('schema_version', '27'),
   ('text_norm_version', '6'),
   ('tier', 'base'),
   ('created_at', CAST(strftime('%s','now') AS INTEGER) * 1000)

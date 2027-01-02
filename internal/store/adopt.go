@@ -68,8 +68,9 @@ func InjectKeys(rendered string, max int) []string {
 	}
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, ">") || strings.HasPrefix(line, "⚠") {
-			continue // 前缀提示行与冲突提示行不是"注入的内容"
+		if line == "" || strings.HasPrefix(line, ">") || strings.HasPrefix(line, "⚠") ||
+			strings.HasPrefix(line, TailHintPrefix) {
+			continue // 前缀提示行、冲突提示行、深读尾提示都不是"注入的内容"
 		}
 		// 判别片段 #m:<会话短id>:<seq>（P3）：注入块末尾的稳定 token。
 		// 它是**计量锚**不是注入内容：不过形状过滤（含数字/冒号会撞 idLike/keyShapeSkip），
@@ -284,7 +285,7 @@ func (d *DB) NotIndexedSessions(since int64, hook string) ([]string, error) {
 		WHERE i.ts >= ?1 AND COALESCE(i.session_id,'') <> ''
 		AND (?2 = '' OR COALESCE(i.hook,'') = ?2)
 		AND NOT EXISTS (SELECT 1 FROM events e
-			WHERE e.session_id = i.session_id OR e.session_id LIKE i.session_id || '-%')`,
+			WHERE e.session_id = i.session_id OR (e.session_id >= i.session_id || '-' AND e.session_id < i.session_id || '.'))`,
 		since, hook)
 	if err != nil {
 		return nil, err
@@ -306,8 +307,26 @@ func (d *DB) NotIndexedSessions(since int64, hook string) ([]string, error) {
 // hook 非空时只统计该注入时机的行（session_start / per_turn / …）：两种时机的"该不该被用"
 // 完全不是一回事，混在一起算采纳率会得出没有行动含义的数。
 func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int, hook string) (AdoptStats, error) {
-	st := AdoptStats{Since: since, ByKind: map[string][2]int{}}
 	cut := NowMS() - minAgeMS
+	st, rows, err := d.adoptEval(since, cut, hook, false)
+	if err != nil {
+		return st, err
+	}
+	if detail > 0 {
+		if len(rows) > detail {
+			rows = rows[:detail]
+		}
+		st.Rows = rows
+	}
+	return st, nil
+}
+
+// adoptEval 采纳判定的唯一实现（AdoptStatsOf 与 note_usage 派生共用，不写第二份）。
+//
+// 返回全部进入判定阶段的行（带 Sids/Adopted）：AdoptStatsOf 只截前 detail 条展示，
+// rebuildNoteUsage 用它把 per-note 采纳次数落表。
+func (d *DB) adoptEval(since, cut int64, hook string, notesOnly bool) (AdoptStats, []AdoptRow, error) {
+	st := AdoptStats{Since: since, ByKind: map[string][2]int{}}
 	// q 在 query_log 里（inject_log 没有这一列）：同一次注入两表各一行、ts 相同，按 ts 关联。
 	// 关联不上也没关系（老行 / 手工插入），q 只用于明细展示。
 	rows, err := d.R().Query(`SELECT i.ts, COALESCE(i.session_id,''), COALESCE(q2.q,''), COALESCE(i.items_json,'')
@@ -315,7 +334,7 @@ func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int, hook string) (Adopt
 		WHERE i.ts >= ?1 AND i.ts <= ?2 AND (?3 = '' OR COALESCE(i.hook,'') = ?3)
 		ORDER BY i.ts DESC`, since, cut, hook)
 	if err != nil {
-		return st, err
+		return st, nil, err
 	}
 	type rec struct {
 		ts      int64
@@ -330,16 +349,29 @@ func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int, hook string) (Adopt
 		var items string
 		if err := rows.Scan(&r.ts, &r.session, &r.q, &items); err != nil {
 			rows.Close()
-			return st, err
+			return st, nil, err
 		}
 		r.sids, r.keys = adoptItems(items)
+		if notesOnly {
+			hasNote := false
+			for _, s := range r.sids {
+				if strings.HasPrefix(s, "note:") {
+					hasNote = true
+					break
+				}
+			}
+			if !hasNote {
+				continue
+			}
+		}
 		recs = append(recs, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return st, err
+		return st, nil, err
 	}
 
+	var out []AdoptRow
 	for _, r := range recs {
 		st.Injects++
 		if r.session == "" {
@@ -351,8 +383,8 @@ func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int, hook string) (Adopt
 		// 以前它们全被判成 NoLater，于是 D1 读起来像“注入了没人用”，其实是“没索引”。
 		var indexed bool
 		if err := d.R().QueryRow(`SELECT EXISTS(SELECT 1 FROM events
-			WHERE session_id = ?1 OR session_id LIKE ?1 || '-%')`, r.session).Scan(&indexed); err != nil {
-			return st, err
+			WHERE session_id = ?1 OR (session_id >= ?1 || '-' AND session_id < ?1 || '.'))`, r.session).Scan(&indexed); err != nil {
+			return st, nil, err
 		}
 		if !indexed {
 			st.NotIndexed++
@@ -373,23 +405,23 @@ func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int, hook string) (Adopt
 		// 会话 id 兼容短 id：`mnemo inject --session 01a00005` 这种前缀也能对上完整 uuid
 		// （pi 扩展传的是完整 id；手动调用时人只会敲前 8 位）。
 		evs, err := d.R().Query(`SELECT text_norm FROM events
-			WHERE (session_id = ?1 OR session_id LIKE ?1 || '-%') AND ts > ?2 AND role='assistant'
+			WHERE (session_id = ?1 OR (session_id >= ?1 || '-' AND session_id < ?1 || '.')) AND ts > ?2 AND role='assistant'
 			ORDER BY ts LIMIT 200`, r.session, r.ts)
 		if err != nil {
-			return st, err
+			return st, nil, err
 		}
 		var later []string
 		for evs.Next() {
 			var t string
 			if err := evs.Scan(&t); err != nil {
 				evs.Close()
-				return st, err
+				return st, nil, err
 			}
 			later = append(later, t)
 		}
 		evs.Close()
 		if err := evs.Err(); err != nil {
-			return st, err
+			return st, nil, err
 		}
 		row := AdoptRow{TS: r.ts, Session: r.session, Q: r.q, Sids: r.sids, Keys: r.keys, LaterEvents: len(later)}
 		if len(later) == 0 {
@@ -412,9 +444,7 @@ func (d *DB) AdoptStatsOf(since, minAgeMS int64, detail int, hook string) (Adopt
 			c[1]++
 			st.ByKind[kind] = c
 		}
-		if detail > 0 && len(st.Rows) < detail {
-			st.Rows = append(st.Rows, row)
-		}
+		out = append(out, row)
 	}
-	return st, nil
+	return st, out, nil
 }

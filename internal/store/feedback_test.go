@@ -1,6 +1,8 @@
 package store
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -268,5 +270,183 @@ func TestProbeSkipWorkflowTemplate(t *testing.T) {
 	}
 	if isWorkflowTemplate("只输出 json 怎么配") {
 		t.Fatal("裸「只输出」前缀不该再算模板")
+	}
+}
+
+// TestMigrationV27AddsUsageAndNearMiss 守 v27 的迁移：旧库（v26）升上来必须补上
+// query_log.near_miss / echo_blocked 两列与 note_usage 表（新库/旧库两条路径一致）。
+func TestMigrationV27AddsUsageAndNearMiss(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v26.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`DROP TABLE note_usage`,
+		`ALTER TABLE query_log DROP COLUMN near_miss`,
+		`ALTER TABLE query_log DROP COLUMN echo_blocked`,
+		`PRAGMA user_version = 26`,
+		`UPDATE meta SET value = '26' WHERE key = 'schema_version'`,
+	} {
+		if _, err := db.W().Exec(stmt); err != nil {
+			db.Close()
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	db.Close()
+
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, c := range []struct{ table, col string }{
+		{"query_log", "near_miss"}, {"query_log", "echo_blocked"},
+	} {
+		var n int
+		if err := db.R().QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2`, c.table, c.col).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("升到 v27 后应补上 %s.%s 列（n=%d err=%v）", c.table, c.col, n, err)
+		}
+	}
+	var has int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='note_usage'`).Scan(&has); err != nil || has != 1 {
+		t.Fatalf("升到 v27 后应建出 note_usage 表（has=%d err=%v）", has, err)
+	}
+	if v, err := db.MetaGet("schema_version"); err != nil || v != strconv.Itoa(SchemaVersion) {
+		t.Fatalf("meta.schema_version 应升到 %d，实际 %q err=%v", SchemaVersion, v, err)
+	}
+}
+
+// TestNoteUsageDerivedFromFeedback per-note 使用表：近 30 天注入/采纳/最后采纳时间与 zero-open 清单。
+//
+// 采纳判定必须复用 adopt 漏斗（同一条事件匹配逻辑）：被注入的 note:<id> 在后续
+// assistant 事件里复述判别片段才算采纳；只注入不复述的进 zero-open。
+func TestNoteUsageDerivedFromFeedback(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mnemo.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := NowMS()
+	if err := db.UpsertSource(Source{ID: "pi", Kind: "pi", Root: "/tmp"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertSession(SessionRow{ID: "sess-1", SourceID: "pi", Harness: "pi", Project: "p", StartedAt: now - 3600_000}); err != nil {
+		t.Fatal(err)
+	}
+	// 采纳的那条：注入后 assistant 事件复述了判别片段
+	idAdopted, err := db.AddNote(Note{Project: "p", Kind: "decision", State: "accepted", Text: "沙箱构建走 tools/sandbox.sh", SourceSession: "sess-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// zero-open 那条：注入 5 次，后续事件不提它
+	idZero, err := db.AddNote(Note{Project: "p", Kind: "decision", State: "accepted", Text: "旧结论从没被用过", SourceSession: "sess-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	injectTS := now - 60_000
+	if _, err := db.InsertEvents([]EventRow{{
+		SessionID: "sess-1", TurnIdx: 2, TS: now - 30_000, Role: "assistant", Kind: "message",
+		Text: "结论是 沙箱构建走 tools/sandbox.sh",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	fb := FeedbackPath(dbPath)
+	appendRow := func(ts int64, sids []string, keys []string) {
+		t.Helper()
+		if err := AppendFeedback(fb, FeedbackRow{
+			TS: ts, Kind: "inject", Mode: "inject", Q: "沙箱构建", Session: "sess-1",
+			ResultN: len(sids), Sids: sids, Keys: keys,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendRow(injectTS, []string{fmt.Sprintf("note:%d", idAdopted)}, []string{"沙箱构建走 tools/sandbox.sh"})
+	for i := 0; i < 5; i++ {
+		appendRow(injectTS+100+int64(i), []string{fmt.Sprintf("note:%d", idZero)}, []string{"旧结论从没被用过"})
+	}
+	if n, err := db.DrainFeedback(fb); err != nil || n != 6 {
+		t.Fatalf("drain 应落 6 条：%d %v", n, err)
+	}
+	rows, err := db.NoteUsageRows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int64]NoteUsageRow{}
+	for _, r := range rows {
+		byID[r.NoteID] = r
+	}
+	ad := byID[idAdopted]
+	if ad.Injected != 1 || ad.Adopted != 1 || ad.LastAdoptedAt != injectTS {
+		t.Fatalf("采纳的 note 使用统计不对：%+v", ad)
+	}
+	zo := byID[idZero]
+	if zo.Injected != 5 || zo.Adopted != 0 || zo.LastAdoptedAt != 0 {
+		t.Fatalf("zero-open 的 note 使用统计不对：%+v", zo)
+	}
+	zeroOpen, err := db.ZeroOpenNotes(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zeroOpen) != 1 || zeroOpen[0] != idZero {
+		t.Fatalf("zero-open 清单应只含 %d：%v", idZero, zeroOpen)
+	}
+}
+
+// TestNearMissReport 直方图避开噪声带 0.013~0.016，并按分数给出建议行。
+func TestNearMissReport(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(filepath.Join(dir, "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fb := FeedbackPath(filepath.Join(dir, "mnemo.db"))
+	if err := AppendFeedback(fb, FeedbackRow{TS: NowMS(), Kind: "inject", Mode: "inject", Q: "q",
+		NearMiss: []NearMiss{
+			{SID: "a", Score: 0.014}, // 噪声带：忽略
+			{SID: "b", Score: 0.018},
+			{SID: "c", Score: 0.022},
+			{SID: "d", Score: 0.06}, // 真命中量级
+		}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DrainFeedback(fb); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := db.NearMissReportOf(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Total != 4 || rep.IgnoredNoise != 1 {
+		t.Fatalf("总数/噪声计数不对：%+v", rep)
+	}
+	if rep.Buckets[0].Count != 1 || rep.Buckets[1].Count != 1 || rep.Buckets[3].Count != 1 {
+		t.Fatalf("分桶不对：%+v", rep.Buckets)
+	}
+	if rep.Suggestion == "" {
+		t.Fatal("应给出建议行")
+	}
+	// near_miss 脱敏：落库 JSON 只允许 sid+score 两个字段
+	var raw string
+	if err := db.R().QueryRow(`SELECT near_miss FROM query_log WHERE near_miss <> ''`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var arr []map[string]any
+	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range arr {
+		if len(m) != 2 {
+			t.Fatalf("near_miss 只该有 sid+score：%v", m)
+		}
+		if _, ok := m["sid"]; !ok {
+			t.Fatalf("near_miss 缺 sid：%v", m)
+		}
+		if _, ok := m["score"]; !ok {
+			t.Fatalf("near_miss 缺 score：%v", m)
+		}
 	}
 }

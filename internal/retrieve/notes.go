@@ -461,12 +461,13 @@ func (r *Recaller) hydrateNotes(ctx context.Context, ids []int64, snippet int) (
 			text = trimBrokenTail(text[:snippet])
 		}
 		h := Hit{
-			SessionID:   NoteSessionID(id),
-			Project:     n.Project,
-			Title:       noteTitle(n.Text),
-			StartedAt:   n.CreatedAt,
-			Provisional: n.State == "provisional",
-			Event:       EventHit{Kind: "note", Text: text},
+			SessionID:     NoteSessionID(id),
+			Project:       n.Project,
+			Title:         noteTitle(n.Text),
+			StartedAt:     n.CreatedAt,
+			Provisional:   n.State == "provisional",
+			Event:         EventHit{Kind: "note", Text: text},
+			SourceSession: n.SourceSession,
 		}
 		for _, c := range conflicts[id] {
 			h.Conflicts = append(h.Conflicts, ConflictRef{NoteID: c.NoteID, Text: c.Text, Evidence: c.Evidence})

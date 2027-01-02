@@ -69,6 +69,9 @@ type Options struct {
 	// AsOf as-of 时刻（毫秒）：只看那一刻已经存在的会话/笔记；0 = 现在（行为与历史一致）。
 	// 与 `fact ls --at` 共用同一套时间轴口径（见 temporal.go）。
 	AsOf int64
+	// Session 当前 harness 会话 id（回声抑制用，P2）：排除 SourceSession == Session 的候选。
+	// 空 = 不做回声抑制（老调用方 / 评测路径行为不变）；MNEMO_ECHO=0 也可一键关。
+	Session string
 }
 
 // DefaultOptions 默认参数：8 个会话 × 480B ≈ 3.8KB，卡在 #7 的 4KB/1000token 预算内。
@@ -135,6 +138,9 @@ type Hit struct {
 	// Conflicts 这条笔记**声明为结论相反**的对端（v15，只收 declared 边）。
 	// 它不是候选、不参与排名，只在渲染时跟一行提醒（“别把两条矛盾结论一起当依据”）。
 	Conflicts []ConflictRef `json:"conflicts,omitempty"`
+	// SourceSession 这条命中的来源会话（v27，回声抑制用）：会话命中就是它自己的 SessionID；
+	// 笔记命中是 notes.source_session。只做精确相等比较，不匹配同链/同项目。
+	SourceSession string `json:"source_session,omitempty"`
 }
 
 // ConflictRef 一条“结论相反”的提示（声明边，带证据）。
@@ -150,6 +156,8 @@ type Stats struct {
 	Cands     map[string]int `json:"candidates"`
 	Returned  int            `json:"returned"`
 	Bytes     int            `json:"bytes"`
+	// EchoBlocked 回声抑制挡下的候选条数（v27，只记数量不记原文）。
+	EchoBlocked int `json:"echo_blocked,omitempty"`
 }
 
 // Recaller 持有读连接。
@@ -660,6 +668,16 @@ func (r *Recaller) recall(ctx context.Context, query string, opt Options, qs *qu
 			}
 		}
 		sids = kept
+	}
+	// 回声抑制（P2）：默认排除 SourceSession == 当前会话的候选（精确相等，不碰同链/同项目）；
+	// MNEMO_ECHO=0 一键逃生；不传 Session 时行为与历史一致（评测 --exclude-sessions 语义不变）。
+	if len(sids) > 0 {
+		kept, blocked, eerr := r.filterEchoSids(sids, opt.Session)
+		if eerr != nil {
+			return nil, st, eerr
+		}
+		sids = kept
+		st.EchoBlocked += blocked
 	}
 	// as-of 条件必须在这里落地（2026-12-27 审查）：以前只有末尾的 filterAsOf，
 	// 名额先被 as-of 之后的新会话占掉、再在末尾丢掉 → 返回条数少于 Limit 且不回填。
@@ -1618,6 +1636,7 @@ func (r *Recaller) hydrate(ctx context.Context, sids []string, best map[string]i
 			rows.Close()
 			return nil, err
 		}
+		h.SourceSession = h.SessionID // 会话命中的来源会话就是它自己
 		meta[h.SessionID] = h
 	}
 	err = rows.Err()
