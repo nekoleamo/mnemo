@@ -188,8 +188,11 @@ func clipRunes(s string, n int) string {
 // InjectMarkPrefix 判别片段的前缀（注入块末尾 `#m:<会话短id>:<seq>`）。
 const InjectMarkPrefix = "#m:"
 
-// injectLogIdxOnce 每个 *DB 句柄只尝试补一次 inject_log(session_id) 索引。
-var injectLogIdxOnce sync.Map // *DB -> struct{}
+// injectLogIdxOnce 每个库路径只尝试补一次 inject_log(session_id) 索引。
+//
+// 键用库路径而不是 *DB 指针：指针做键会把句柄钉死在 map 里（永不删除 → 句柄泄漏），
+// 且句柄关掉后地址被新库复用时会误判"已补过"从而漏建索引。路径键条目数 = 库文件数，天然有界。
+var injectLogIdxOnce sync.Map // 库路径 -> struct{}
 
 // ensureInjectLogSessionIndex 给 inject_log(session_id) 补幂等索引。
 //
@@ -201,7 +204,7 @@ func (d *DB) ensureInjectLogSessionIndex() {
 	if d.w == nil {
 		return
 	}
-	if _, loaded := injectLogIdxOnce.LoadOrStore(d, struct{}{}); loaded {
+	if _, loaded := injectLogIdxOnce.LoadOrStore(d.path, struct{}{}); loaded {
 		return
 	}
 	_, _ = d.w.Exec(`CREATE INDEX IF NOT EXISTS ix_inject_log_session ON inject_log(session_id)`)

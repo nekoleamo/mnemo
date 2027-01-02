@@ -71,8 +71,8 @@ func TestAddNoteClearsTombstone(t *testing.T) {
 	if _, err := db.DeleteNote(id); err != nil {
 		t.Fatal(err)
 	}
-	if ok, _ := db.NoteTombstoned("demo", "decision", "本地重写同一条"); !ok {
-		t.Fatal("前置：删完应有墓碑")
+	if ok, err := db.NoteTombstoned("demo", "decision", "本地重写同一条"); err != nil || !ok {
+		t.Fatalf("前置：删完应有墓碑：%v %v", ok, err)
 	}
 	if _, err := db.AddNote(Note{Project: "demo", Kind: "decision", Text: "本地重写同一条"}); err != nil {
 		t.Fatal(err)

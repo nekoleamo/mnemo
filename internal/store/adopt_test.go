@@ -1,6 +1,7 @@
 package store
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -344,5 +345,115 @@ func TestNotIndexedSessionsRecycled(t *testing.T) {
 	}
 	if st2.NotIndexed != 0 || st2.WithKeys != 1 || st2.Adopted != 1 {
 		t.Fatalf("可判定计数应上升并判为采纳：%+v", st2)
+	}
+}
+
+// TestAdoptStatsChildSession 会话子代匹配谓词：`<sid>-*` 算同一会话，别的相似前缀不算。
+//
+// 谓词是 session_id >= sid||'-' AND session_id < sid||'.'（即前缀 sid-）。
+// 守住边界：子会话（sid-…）的事件要能算进父会话的「已索引 + 采纳」，
+// 而 sid.1 / sidx 这种只是长得像的前缀不能被误认。
+func TestAdoptStatsChildSession(t *testing.T) {
+	db := openTest(t)
+	mustSession(t, db, "adp")
+	mustSession(t, db, "adp-1")
+	now := NowMS()
+	hourAgo := now - 3600_000
+	if _, err := db.W().Exec(`INSERT INTO inject_log(session_id, ts, hook, bytes, items_json) VALUES
+		('adp', ?1, 'per_turn', 100, '{"sids":["adp"],"keys":["子会话里复述的那句话"]}')`, hourAgo); err != nil {
+		t.Fatal(err)
+	}
+	// 父会话本身一条事件都没有，只有子会话 adp-1 有
+	if _, err := db.InsertEvents([]EventRow{
+		{SessionID: "adp-1", TurnIdx: 1, TS: hourAgo + 1000, Role: "assistant", Kind: "turn",
+			Text: "按记录，子会话里复述的那句话 确实如此"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sids, err := db.NotIndexedSessions(hourAgo-10_000, "per_turn"); err != nil {
+		t.Fatal(err)
+	} else if len(sids) != 0 {
+		t.Fatalf("子会话有事件就不算未索引：%v", sids)
+	}
+	st, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0, "per_turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.NotIndexed != 0 || st.WithKeys != 1 || st.Adopted != 1 {
+		t.Fatalf("父会话注入应被子会话的后继事件判为采纳：%+v", st)
+	}
+
+	// 边界：adp.1 落在上界（sid||'.'）之外，adp 后缀也不算子代
+	for _, sid := range []string{"bdp", "bdp.1", "bdpx"} {
+		mustSession(t, db, sid)
+	}
+	if _, err := db.W().Exec(`INSERT INTO inject_log(session_id, ts, hook, bytes, items_json) VALUES
+		('bdp', ?1, 'per_turn', 100, '{"sids":["bdp"],"keys":["子会话里复述的那句话"]}')`, hourAgo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents([]EventRow{
+		{SessionID: "bdp.1", TurnIdx: 1, TS: hourAgo + 1000, Role: "assistant", Kind: "turn",
+			Text: "子会话里复述的那句话"},
+		{SessionID: "bdpx", TurnIdx: 1, TS: hourAgo + 1000, Role: "assistant", Kind: "turn",
+			Text: "子会话里复述的那句话"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := db.AdoptStatsOf(hourAgo-10_000, 0, 0, "per_turn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.NotIndexed != 1 || st2.WithKeys != 1 || st2.Adopted != 1 {
+		t.Fatalf("bdp.1 / bdpx 不是 bdp 的子会话，bdp 应维持未索引：%+v", st2)
+	}
+}
+
+// TestEnsureInjectLogSessionIndexLegacyDB 存量库（缺 ix_inject_log_session）在第一次
+// InjectSeqFor 时补出索引，之后不再重复补。
+//
+// 守住 injectLogIdxOnce 的「每个库只补一次」：键用库路径（不是 *DB 指针），
+// 所以关掉句柄重开同一个库也不会漏补索引。
+func TestEnsureInjectLogSessionIndexLegacyDB(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟存量 v26 库：索引不在
+	if _, err := db.W().Exec(`DROP INDEX IF EXISTS ix_inject_log_session`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if got := db.InjectSeqFor("sess-a"); got < 1 {
+		t.Fatalf("InjectSeqFor 至少返回 1，得到 %d", got)
+	}
+	hasIdx := func(d *DB) int {
+		t.Helper()
+		var n int
+		if err := d.R().QueryRow(`SELECT COUNT(*) FROM sqlite_master
+			WHERE type='index' AND name='ix_inject_log_session'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := hasIdx(db); n != 1 {
+		t.Fatalf("首次 InjectSeqFor 后应补出索引（n=%d）", n)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 同一库重新打开（新句柄、同路径）→ 索引仍在，且第二次调用依然正常
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	if got := db2.InjectSeqFor("sess-a"); got != 1 {
+		t.Fatalf("空表时 InjectSeqFor 应为 1，得到 %d", got)
+	}
+	if n := hasIdx(db2); n != 1 {
+		t.Fatalf("重开句柄后索引应仍在（n=%d）", n)
 	}
 }

@@ -192,12 +192,20 @@ func TestNoteAcceptVerifiesQuote(t *testing.T) {
 	if out, err := runCLI(t, "note", "accept", itoa(bad), "--db", dbPath, "--force"); err != nil {
 		t.Fatalf("--force accept: %v\n%s", err, out)
 	}
-	n, _ = db.NoteByID(bad)
+	n, err = db.NoteByID(bad)
+	if err != nil {
+		t.Fatalf("读笔记: %v", err)
+	}
 	if n.State != "accepted" || n.VerifiedAt != 0 {
 		t.Fatalf("--force 应接受且不写 verified_at：state=%s verified=%d", n.State, n.VerifiedAt)
 	}
 	// 而它会被 verify 列进 quote-mismatch
-	vout, _ := runCLI(t, "note", "verify", "--db", dbPath, "--limit", "100")
+	// verify 有发现时按约定非零退出（体检发现）：这里要求报错里就是「体检发现」
+	// 而不是命令行用法/开库类的意外错误，输出里还要点出那条 quote-mismatch。
+	vout, verr := runCLI(t, "note", "verify", "--db", dbPath, "--limit", "100")
+	if verr == nil || !strings.Contains(verr.Error(), "体检发现") {
+		t.Fatalf("verify 发现 quote-mismatch 时该报体检发现：%v\n%s", verr, vout)
+	}
 	if !strings.Contains(vout, "quote-mismatch") {
 		t.Fatalf("verify 应报出引文对不上的那条：\n%s", vout)
 	}

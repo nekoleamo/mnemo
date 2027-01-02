@@ -64,7 +64,9 @@ func TestNoteAddRepoScope(t *testing.T) {
 	if out, err = runCLI(t, "note", "add", "--scope", "repo", "--db", dbPath, "--", "发布前必须跑评测集"); err != nil {
 		t.Fatalf("二次写入: %v\n%s", err, out)
 	}
-	if fileNotes, _ = store.ReadRepoNotes(store.RepoMemoryPath(root)); len(fileNotes) != 1 {
+	if fileNotes, err = store.ReadRepoNotes(store.RepoMemoryPath(root)); err != nil {
+		t.Fatalf("读仓库文件: %v", err)
+	} else if len(fileNotes) != 1 {
 		t.Fatalf("仓库文件应去重，实际 %d 条", len(fileNotes))
 	}
 }

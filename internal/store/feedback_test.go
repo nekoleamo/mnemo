@@ -177,8 +177,8 @@ func TestNoteHitsAndPromote(t *testing.T) {
 		t.Fatalf("accepted 应有 2 条（原 1 + 升 1），得到 %d", len(n))
 	}
 	// 已经是 accepted 的不受影响
-	if _, err := db.PromoteNotes(map[int64]int{accepted: 99}, 3); err != nil {
-		t.Fatal(err)
+	if up, err := db.PromoteNotes(map[int64]int{accepted: 99}, 3); err != nil || up != 0 {
+		t.Fatalf("已 accepted 的笔记不该被再升：up=%d err=%v", up, err)
 	}
 	prov, err := db.ListNotes("", "", "provisional", 10)
 	if err != nil {
