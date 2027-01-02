@@ -712,7 +712,7 @@ func renderInject(hits []retrieve.Hit, prefix string, cards, facts map[string]st
 				// 注入是唯一的每轮必读路径，所以这个标记必须在这里也生效（不只是 recall 的渲染）。
 				ref += "(待核)"
 			}
-			fmt.Fprintf(&b, "- %s · %s · %s\n", oneLine(h.Event.Text, 80), oneLine(h.Project, 24), ref)
+			fmt.Fprintf(&b, "- %s · %s · %s\n", fieldText(h.Event.Text, 80), fieldText(h.Project, 24), ref)
 			// 声明为“结论相反”的对端（v15）：两条矛盾结论一起当依据会直接读错，
 			// 而判断谁对是人的事 —— 所以只提示，不删、不重排。
 			for _, c := range h.Conflicts {

@@ -462,6 +462,10 @@ func TestEnsureInjectLogSessionIndexLegacyDB(t *testing.T) {
 // 且吞错，一次失败（如瞬时锁）就永久跳过补索引；失败后下一次调用必须真把索引补上。
 func TestEnsureInjectLogIndexRetriesAfterFailure(t *testing.T) {
 	db := openFactDB(t)
+	// schema.sql 建库时已带同名索引；先删掉，后面的断言才真在验「重试建索引」
+	if _, err := db.w.Exec(`DROP INDEX IF EXISTS ix_inject_log_session`); err != nil {
+		t.Fatal(err)
+	}
 	// 关掉写句柄制造 Exec 失败（不是 d.w == nil 的只读早退）
 	if err := db.w.Close(); err != nil {
 		t.Fatal(err)
@@ -470,18 +474,24 @@ func TestEnsureInjectLogIndexRetriesAfterFailure(t *testing.T) {
 	if _, loaded := injectLogIdxOnce.Load(db.path); loaded {
 		t.Fatalf("Exec 失败后不应标记为已补索引，否则永不重试")
 	}
-	// 同一库重开写句柄再调一次：这回必须真建出索引并缓存
+	// 同一库重开写句柄：先确认失败那次确实没建出索引，再调一次必须真建出并缓存
 	db2, err := Open(db.path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db2.Close() })
-	db2.ensureInjectLogSessionIndex()
-	var n int
-	if err := db2.w.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='ix_inject_log_session'`).Scan(&n); err != nil {
-		t.Fatal(err)
+	idxCount := func(d *DB) int {
+		var n int
+		if err := d.w.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='ix_inject_log_session'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	if n != 1 {
+	if n := idxCount(db2); n != 0 {
+		t.Fatalf("Exec 失败后不该已建出索引，实际 %d", n)
+	}
+	db2.ensureInjectLogSessionIndex()
+	if n := idxCount(db2); n != 1 {
 		t.Fatalf("重试后应已建出 ix_inject_log_session，实际 %d", n)
 	}
 	if _, loaded := injectLogIdxOnce.Load(db.path); !loaded {

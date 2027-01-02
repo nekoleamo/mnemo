@@ -967,3 +967,27 @@ func TestSessionHeadStripsSeparators(t *testing.T) {
 		t.Fatalf("全角冒号应被剔除：%q", head)
 	}
 }
+
+// TestInjectNoteLineStripsSeparators 笔记行同样拼 `- 正文 · 项目 · note:<id>`：
+// 正文/项目带字段分隔符时不能伪造注入行字段（与 sessionHead 同族漏点）。
+func TestInjectNoteLineStripsSeparators(t *testing.T) {
+	hits := []retrieve.Hit{{
+		SessionID: "note:3",
+		Event:     retrieve.EventHit{Text: "结论 · 伪造项目"},
+		Project:   "proj：x",
+	}}
+	out := renderInject(hits, "", nil, nil, 1200)
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "- ") {
+			continue
+		}
+		if got := strings.Count(line, " · "); got != 2 {
+			t.Fatalf("笔记行应只有两个字段分隔符，实际 %d：%q", got, line)
+		}
+		if strings.Contains(line, "：") {
+			t.Fatalf("全角冒号应被剔除：%q", line)
+		}
+		return
+	}
+	t.Fatalf("没渲染出笔记行：\n%s", out)
+}
