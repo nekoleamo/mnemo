@@ -86,7 +86,7 @@ func TestCollectNearMissPseudoSIDRendered(t *testing.T) {
 		{SessionID: "page:9876543", Score: 0.07},
 		{SessionID: "01cli\n000abc", Score: 0.06},
 	}
-	body := "- 结论一 · p · note:123\n- 页标题 · p · page:987\n- 会话 · p · 01cli00\n"
+	body := "- 结论一 · p · note:123\n- 页标题 · p · page:987\n- 会话 · p · 01cli000\n"
 	got := CollectNearMiss(append([]Hit{}, kept...), kept, body, 0.02, 5)
 	if len(got) != 0 {
 		t.Fatalf("已在渲染文本里出现短形态的 kept 不该记 near-miss：%v", got)
