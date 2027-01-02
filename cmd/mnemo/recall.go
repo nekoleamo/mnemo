@@ -211,25 +211,20 @@ func recallCmd() *cobra.Command {
 	return c
 }
 
-// shortSession 会话短 id（展示/拼进注入文本用）：截前 8 字节 + **剔除控制字符与分隔符**。
-//
-// 为什么要剔：会话 id 是库里的数据（采集源/导入），带换行/控制符/双向控制符或字段分隔符时
-// 拼进注入块（`- 标题 · 项目 · 短 id`、尾提示）能切行或伪造字段（数据 → 提示注入）。
-// 保留 ASCII `:`：`note:123` 这类伪会话 id 带冒号，照旧要原样展示。
-func shortSession(id string) string {
-	if len(id) > 8 {
-		id = id[:8]
-	}
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == '·' || r == '：' {
-			return -1
-		}
-		return r
-	}, id)
-}
+// shortSession 会话短 id（展示/拼进注入文本用）：唯一口径在 retrieve.ShortID
+// （截前 8 字节 + 剔除控制符/空白/格式符/字段分隔符 `·` `：`，保留 ASCII 冒号）。
+// 与 near-miss 侧共用同一实现，避免两边净化口径再分叉。
+func shortSession(id string) string { return retrieve.ShortID(id) }
 
 func oneLine(s string, n int) string {
 	s = strings.Join(strings.Fields(s), " ")
+	// 库内文本（标题/正文/查询）带控制符或双向控制符时不能原样输出（能切行/篡改展示）。
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 	if r := []rune(s); len(r) > n {
 		return string(r[:n]) + "…"
 	}
@@ -241,7 +236,7 @@ func oneLine(s string, n int) string {
 // 这种原生拼接的字段（数据 → 提示注入）。空格保留（英文标题可读）。
 func fieldText(s string, n int) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '·' || r == '：' {
+		if r == '·' || r == '：' {
 			return -1
 		}
 		return r

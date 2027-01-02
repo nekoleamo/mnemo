@@ -62,6 +62,11 @@ func TestShortSIDMatchesRenderShortSession(t *testing.T) {
 		"note:123":         "note:123",
 		"01cli\x00\x1b0":   "01cli0",
 		"01cli\n000":       "01cli00",
+		"01 cli000":        "01cli00",
+		"01·cli000":        "01cli0",
+		"01：cli000":        "01cli",
+		"01\u202ecli000":   "01cli",
+		"中文会话abc":          "中文", // 按 UTF-8 边界截到 ≤8 字节，不切半个字符
 		"short":            "short",
 		"cur-session-0001": "cur-sess",
 	}

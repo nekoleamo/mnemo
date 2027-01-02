@@ -938,6 +938,9 @@ func TestShortSessionStripsControlChars(t *testing.T) {
 	if got := shortSession("01\u202ecli000"); got != "01cli" {
 		t.Fatalf("双向控制符应被剔除：%q", got)
 	}
+	if got := shortSession("中文会话abc"); got != "中文" {
+		t.Fatalf("多字节应截在 UTF-8 边界：%q", got)
+	}
 }
 
 // TestRecountNearMissUsesFinalRendered 收尾裁剪（withInjectMark 占预算）把 kept 条目裁掉后，
@@ -958,13 +961,16 @@ func TestRecountNearMissUsesFinalRendered(t *testing.T) {
 // 不能篡改注入行 `- 标题 · 项目 · 短id` 的字段边界。
 func TestSessionHeadStripsSeparators(t *testing.T) {
 	head := sessionHead(retrieve.Hit{
-		Title: "假标题 · 伪造项目", Project: "proj：x", SessionID: "01abc12345",
+		Title: "假标题 \x1b\u202e · 伪造项目", Project: "proj：x", SessionID: "01abc12345",
 	})
 	if got := strings.Count(head, " · "); got != 2 {
 		t.Fatalf("注入行应只有两个字段分隔符，实际 %d：%q", got, head)
 	}
 	if strings.Contains(head, "：") {
 		t.Fatalf("全角冒号应被剔除：%q", head)
+	}
+	if strings.ContainsAny(head, "\x1b\u202e") {
+		t.Fatalf("控制符/双向控制符应被剔除：%q", head)
 	}
 }
 
@@ -973,7 +979,7 @@ func TestSessionHeadStripsSeparators(t *testing.T) {
 func TestInjectNoteLineStripsSeparators(t *testing.T) {
 	hits := []retrieve.Hit{{
 		SessionID: "note:3",
-		Event:     retrieve.EventHit{Text: "结论 · 伪造项目"},
+		Event:     retrieve.EventHit{Text: "结论 \x1b\u202e · 伪造项目"},
 		Project:   "proj：x",
 	}}
 	out := renderInject(hits, "", nil, nil, 1200)
@@ -986,6 +992,9 @@ func TestInjectNoteLineStripsSeparators(t *testing.T) {
 		}
 		if strings.Contains(line, "：") {
 			t.Fatalf("全角冒号应被剔除：%q", line)
+		}
+		if strings.ContainsAny(line, "\x1b\u202e") {
+			t.Fatalf("控制符/双向控制符应被剔除：%q", line)
 		}
 		return
 	}

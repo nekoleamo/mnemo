@@ -3,6 +3,8 @@ package retrieve
 import (
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/nekoleamo/mnemo/internal/store"
 )
@@ -111,14 +113,30 @@ func countRenderedShortID(rendered, short string) int {
 //     以前这里见冒号就原样返回，渲染文本里只有短形态 → 已进 kept 的笔记/页/文档命中
 //     永远匹配不上，被误记成「被预算裁掉」的 near-miss。
 //   - 控制字符要剔（渲染侧拼进注入块前剔掉），不剔的话带控制符的 id 同样永远匹配不上。
-func shortSID(sid string) string {
-	if len(sid) > 8 {
-		sid = sid[:8]
+func shortSID(sid string) string { return ShortID(sid) }
+
+// ShortID 会话短 id 的**唯一**口径（渲染侧 shortSession 与 near-miss 共用）：
+// 截前 8 字节 + 剔除控制符 / 空白 / 格式符（含双向控制 U+202E）/ 字段分隔符 `·` `：`，
+// 保留 ASCII `:`（`note:123` 这类伪会话 id 靠它识别）。
+func ShortID(id string) string {
+	// 按 UTF-8 边界截到 8 字节以内：直接 id[:8] 会把多字节字符切成无效串。
+	var b strings.Builder
+	n := 0
+	for _, r := range id {
+		sz := utf8.RuneLen(r)
+		if sz < 0 {
+			sz = 1
+		}
+		if n+sz > 8 {
+			break
+		}
+		b.WriteRune(r)
+		n += sz
 	}
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == '·' || r == '：' {
 			return -1
 		}
 		return r
-	}, sid)
+	}, b.String())
 }
