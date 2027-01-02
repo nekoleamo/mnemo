@@ -474,6 +474,15 @@ func (d *DB) SessionExists(id string) (bool, error) {
 	return err == nil, err
 }
 
+// FactStateOrDefault 事实 state 的缺省口径：空串视同 "active"。
+// ImportFact 与 sync --dry 预演共用，避免两套口径漂移（预演说更新、真跑说冲突/重复）。
+func FactStateOrDefault(state string) string {
+	if state == "" {
+		return "active"
+	}
+	return state
+}
+
 // ImportFact 导入一条事实（按上面的三条规则）。返回 ImportFactDangling 表示
 // "导进来了，但来源会话不在本机、session_id 已置空"。
 func (d *DB) ImportFact(f Fact) (ImportResult, error) {
@@ -488,10 +497,7 @@ func (d *DB) ImportFact(f Fact) (ImportResult, error) {
 	if f.Project == "" {
 		f.Project = "*"
 	}
-	state := f.State
-	if state == "" {
-		state = "active"
-	}
+	state := FactStateOrDefault(f.State)
 	cur, err := d.FactByClaim(f.Project, subject, claim)
 	if err != nil {
 		return ImportFailed, err

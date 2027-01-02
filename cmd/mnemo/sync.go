@@ -421,6 +421,9 @@ func syncImportCmd() *cobra.Command {
 						if err != nil {
 							return err
 						}
+						// 空 state 缺省口径与 ImportFact 一致（store.FactStateOrDefault），
+						// 否则对端不带 state 时预演会系统性算成「更新」/冲突而真跑是重复。
+						state := store.FactStateOrDefault(it.Fact.State)
 						switch {
 						case cur == nil:
 							nFactNew++
@@ -429,9 +432,9 @@ func syncImportCmd() *cobra.Command {
 									nFactDangling++
 								}
 							}
-						case cur.State == it.Fact.State:
+						case cur.State == state:
 							nFactDup++
-						case cur.State != "active" && it.Fact.State == "active":
+						case state == "active":
 							nFactConflict++
 						default:
 							nFactUpd++

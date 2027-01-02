@@ -658,3 +658,57 @@ func TestSyncNoteEmptyStateConverges(t *testing.T) {
 		t.Fatalf("本地笔记应保留 accepted 且采纳新 tags：%+v", notes)
 	}
 }
+
+// TestSyncFactEmptyStateDryMatchesApply 对端 fact 不带 state（空串）时，--dry 预演与真实导入
+// 必须同一口径（空 state 缺省成 active）：本机 active ⇒ 都是「已存在」，本机 superseded ⇒
+// 都是「不复活」。旧的 dry 直比原始空串，会把两者都算成「否定更新」，系统性误导预演。
+func TestSyncFactEmptyStateDryMatchesApply(t *testing.T) {
+	dir := t.TempDir()
+	dstPath := filepath.Join(dir, "dst.db")
+	if out, err := runCLI(t, "init", "--db", dstPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := db.UpsertFacts([]store.Fact{
+		{Project: "demo", Subject: "端口", SubjectRaw: "端口", Claim: "重排服务在 18202", BuiltAt: 700, ValidAt: 700},
+		{Project: "demo", Subject: "模型档位", SubjectRaw: "模型档位", Claim: "主模型用 4B", BuiltAt: 500, ValidAt: 500},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 后一条取代前一条，本机「模型档位/主模型用 4B」变成 superseded
+	if _, _, _, err := db.UpsertFacts([]store.Fact{{Project: "demo", Subject: "模型档位",
+		SubjectRaw: "模型档位", Claim: "主模型改用 8B", BuiltAt: 900, ValidAt: 900}}); err != nil {
+		t.Fatal(err)
+	}
+	closeDB(t, db)
+
+	// 对端两条都不带 state（老版本导出 / 手写 jsonl）
+	body := ""
+	for _, f := range []store.Fact{
+		{Project: "demo", Subject: "端口", SubjectRaw: "端口", Claim: "重排服务在 18202", BuiltAt: 700, ValidAt: 700},
+		{Project: "demo", Subject: "模型档位", SubjectRaw: "模型档位", Claim: "主模型用 4B", BuiltAt: 500, ValidAt: 500},
+	} {
+		f := f
+		body += syncLine(t, store.SyncItem{Kind: "fact", Fact: &f, Origin: "mac", Version: 1})
+	}
+	file := filepath.Join(dir, "facts.jsonl")
+	if err := os.WriteFile(file, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, dry := range []string{"--dry", ""} {
+		args := []string{"sync", "import", "--db", dstPath, "-i", file}
+		if dry != "" {
+			args = append(args, dry)
+		}
+		out, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatalf("import %s: %v\n%s", dry, err, out)
+		}
+		if !strings.Contains(out, "事实：新增 0（其中来源会话不在本机 0）、否定更新 0、已存在 1、不复活 1") {
+			t.Fatalf("import %s 事实计数不对（空 state 应缺省 active）：\n%s", dry, out)
+		}
+	}
+}
