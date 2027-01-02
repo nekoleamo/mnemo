@@ -317,8 +317,12 @@ func TestMaybeSpawnMaintainTwoTiers(t *testing.T) {
 	if full != 0 || cap != 0 {
 		t.Fatalf("MNEMO_MAINT=0 必须关掉两档：full=%d cap=%d", full, cap)
 	}
-	if due, _ := maint.CaptureDue(db, now); due {
+	due, why := maint.CaptureDue(db, now)
+	if due {
 		t.Fatal("MNEMO_MAINT=0 时 CaptureDue 不应到期")
+	}
+	if !strings.Contains(why, "关闭") {
+		t.Fatalf("MNEMO_MAINT=0 时原因应说明自动保鲜已关闭：%q", why)
 	}
 }
 

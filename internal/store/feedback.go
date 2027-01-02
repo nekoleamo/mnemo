@@ -162,7 +162,10 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 			// 那张表是 30 天**滚动**窗口的派生表，永不重算会让过期行留在表里（跨窗口失真）；
 			// 但每次空转都重算又是纯浪费（粒度内结果一模一样）。
 			// 所以只在距上次重建超过 NoteUsageRebuildEveryMS（1 天）时才重算一次。
-			return 0, d.maybeRebuildNoteUsage(NowMS())
+			// 空转路径的 rebuild 失败同样不上抛（与下方真实 drain 路径同一口径）：
+			// 没有数据落库，却让 CLI 非零退出且不打印「已落库 0 条」会误导。
+			_ = d.maybeRebuildNoteUsage(NowMS())
+			return 0, nil
 		}
 		return 0, err
 	}

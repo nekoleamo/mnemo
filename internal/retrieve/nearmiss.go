@@ -33,8 +33,10 @@ func CollectNearMiss(hits []Hit, kept []Hit, rendered string, minScore float64, 
 			continue
 		}
 		if keptSet[h.SessionID] {
-			// 进了 kept 却没出现在渲染文本里 = 被预算裁掉了
-			if rendered != "" && !strings.Contains(rendered, shortSID(h.SessionID)) {
+			// 进了 kept 却没出现在渲染文本里 = 被预算裁掉了。
+			// rendered 为空（预算极小/裁剪把正文裁空）时同理：kept 全部按被裁处理，
+			// 不能因 rendered=="" 就一条都不记，否则近失信号整体丢失。
+			if rendered == "" || !strings.Contains(rendered, shortSID(h.SessionID)) {
 				add(h.SessionID, h.Score)
 			}
 			continue

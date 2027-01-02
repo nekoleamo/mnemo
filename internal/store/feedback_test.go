@@ -546,6 +546,29 @@ func TestDrainRebuildFailureNotFatal(t *testing.T) {
 	}
 }
 
+// TestDrainEmptyRebuildFailureNotFatal 空转路径的 rebuild 失败也不该让 drain 报错。
+//
+// 守的是：没有新反馈时没有数据落库，却把 maybeRebuildNoteUsage 的失败当 drain 失败上抛，
+// 会让 `mnemo feedback --drain` 非零退出且不打印「已落库 0 条」（与真实 drain 路径同一口径）。
+func TestDrainEmptyRebuildFailureNotFatal(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mnemo.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fb := FeedbackPath(dbPath) // 不存在 = 空转路径
+	// 抽掉派生表 → maybeRebuildNoteUsage 必失败
+	if _, err := db.W().Exec(`DROP TABLE note_usage`); err != nil {
+		t.Fatal(err)
+	}
+	n, err := db.DrainFeedback(fb)
+	if err != nil || n != 0 {
+		t.Fatalf("空转 rebuild 失败不该让 drain 报错：n=%d err=%v", n, err)
+	}
+}
+
 // TestZeroOpenNotesDefaultMinInject ZeroOpenNotes 的默认阈值收窄：<=0 一律按 5 条算。
 func TestZeroOpenNotesDefaultMinInject(t *testing.T) {
 	dir := t.TempDir()

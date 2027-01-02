@@ -51,3 +51,18 @@ func TestCollectNearMiss(t *testing.T) {
 		t.Fatalf("cap 应为 5：%d", len(got))
 	}
 }
+
+// TestCollectNearMissRenderedEmpty kept 非空但 rendered 为空（预算极小把正文裁空）时，
+// 全部 kept 候选都按被预算裁掉处理，不能因 rendered=="" 就整批丢掉近失信号。
+func TestCollectNearMissRenderedEmpty(t *testing.T) {
+	kept := []Hit{{SessionID: "kept-0001", Score: 0.08}, {SessionID: "kept-0002", Score: 0.07}}
+	hits := append([]Hit{}, kept...)
+	hits = append(hits, Hit{SessionID: "low-0003", Score: 0.01})
+	got := CollectNearMiss(hits, kept, "", 0.02, 5)
+	if len(got) != 3 {
+		t.Fatalf("rendered 为空时 kept 应全部计入 near-miss（+低于 minScore）：%v", got)
+	}
+	if got[0].SID != "kept-0001" || got[1].SID != "kept-0002" || got[2].SID != "low-0003" {
+		t.Fatalf("near-miss 应按分数降序：%v", got)
+	}
+}
