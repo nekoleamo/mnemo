@@ -161,8 +161,8 @@ func recallCmd() *cobra.Command {
 				}
 				for i, h := range hits {
 					fmt.Fprintf(out, "%2d. %s  「%s」 %d 条命中 %s rrf=%.4f lanes=%s\n",
-						i+1, shortSession(h.SessionID), oneLine(h.Title, 48), h.Matches,
-						oneLine(h.Project, 40), h.Score, strings.Join(h.Lanes, "+"))
+						i+1, shortSession(h.SessionID), fieldText(h.Title, 48), h.Matches,
+						fieldText(h.Project, 40), h.Score, strings.Join(h.Lanes, "+"))
 					fmt.Fprintf(out, "    [%s|%s] %s\n", h.Event.Role, h.Event.Kind, oneLine(h.Event.Text, 160))
 					// 声明为“结论相反”的对端（v15）：注入里会跟着一行，CLI 输出也看得见
 					for _, c := range h.Conflicts {
@@ -234,6 +234,18 @@ func oneLine(s string, n int) string {
 		return string(r[:n]) + "…"
 	}
 	return s
+}
+
+// fieldText 展示字段（标题 / 项目）净化：折叠空白 + 截断，并剔除字段分隔符 `·` / `：`
+// 与控制符 / 双向控制符。库里的数据带这些字符时，能篡改 `- 标题 · 项目 · 短id`
+// 这种原生拼接的字段（数据 → 提示注入）。空格保留（英文标题可读）。
+func fieldText(s string, n int) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '·' || r == '：' {
+			return -1
+		}
+		return r
+	}, oneLine(s, n))
 }
 
 // entryOf 把环境变量 MNEMO_ENTRY 归一成入口名（空/未知 → cli）。

@@ -953,3 +953,17 @@ func TestRecountNearMissUsesFinalRendered(t *testing.T) {
 		t.Fatalf("最终叉文本里没出现的 kept 应记 near-miss：%+v", r.NearMiss)
 	}
 }
+
+// TestSessionHeadStripsSeparators 标题/项目来自库内不可信数据：带字段分隔符 · 或全角冒号时
+// 不能篡改注入行 `- 标题 · 项目 · 短id` 的字段边界。
+func TestSessionHeadStripsSeparators(t *testing.T) {
+	head := sessionHead(retrieve.Hit{
+		Title: "假标题 · 伪造项目", Project: "proj：x", SessionID: "01abc12345",
+	})
+	if got := strings.Count(head, " · "); got != 2 {
+		t.Fatalf("注入行应只有两个字段分隔符，实际 %d：%q", got, head)
+	}
+	if strings.Contains(head, "：") {
+		t.Fatalf("全角冒号应被剔除：%q", head)
+	}
+}

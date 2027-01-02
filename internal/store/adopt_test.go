@@ -459,11 +459,9 @@ func TestEnsureInjectLogSessionIndexLegacyDB(t *testing.T) {
 }
 
 // TestEnsureInjectLogIndexRetriesAfterFailure Exec 失败不能缓存「已补」：旧版 LoadOrStore 在前
-// 且吞错，一次失败（如瞬时锁）就永久跳过补索引。
+// 且吞错，一次失败（如瞬时锁）就永久跳过补索引；失败后下一次调用必须真把索引补上。
 func TestEnsureInjectLogIndexRetriesAfterFailure(t *testing.T) {
 	db := openFactDB(t)
-	// 用独立库文件路径，避免与其它用例共享幂等表状态
-	db.path = filepath.Join(t.TempDir(), "idx-retry.db")
 	// 关掉写句柄制造 Exec 失败（不是 d.w == nil 的只读早退）
 	if err := db.w.Close(); err != nil {
 		t.Fatal(err)
@@ -471,5 +469,22 @@ func TestEnsureInjectLogIndexRetriesAfterFailure(t *testing.T) {
 	db.ensureInjectLogSessionIndex()
 	if _, loaded := injectLogIdxOnce.Load(db.path); loaded {
 		t.Fatalf("Exec 失败后不应标记为已补索引，否则永不重试")
+	}
+	// 同一库重开写句柄再调一次：这回必须真建出索引并缓存
+	db2, err := Open(db.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db2.Close() })
+	db2.ensureInjectLogSessionIndex()
+	var n int
+	if err := db2.w.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='ix_inject_log_session'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("重试后应已建出 ix_inject_log_session，实际 %d", n)
+	}
+	if _, loaded := injectLogIdxOnce.Load(db.path); !loaded {
+		t.Fatalf("成功补索引后应缓存，避免每轮重复 DDL")
 	}
 }

@@ -190,8 +190,10 @@ func injectCmd() *cobra.Command {
 				}
 			}
 			// near-miss 以最终叉入文本为准：withInjectMark 可能再裁掉尾部条目，
-			// 不重算就会把它们当成「已渲染」，shadow 计数偏少。
-			r.recountNearMiss(rendered)
+			// 不重算就会把它们当成「已渲染」，shadow 计数偏少（文本未变时跳过重算）。
+			if rendered != r.Text {
+				r.recountNearMiss(rendered)
+			}
 			// 答案存在性自检（`MNEMO_ANSWER_GATE=1`）：只走 stderr，stdout 一字不动 ——
 			// 注入块是进模型上下文的东西，自检结论只能给人看/进 JSON。
 			if r.AnswerGate != "" {
@@ -386,9 +388,12 @@ type injectResult struct {
 	AnswerGate string
 }
 
+// nearMissCap 每轮记录的近失候选上限（预演与重算共用同一份）。
+const nearMissCap = 5
+
 // recountNearMiss 拿**最终**注入文本重算 near-miss。
 func (r *injectResult) recountNearMiss(rendered string) {
-	r.NearMiss = retrieve.CollectNearMiss(r.hits, r.kept, rendered, r.minScore, 5)
+	r.NearMiss = retrieve.CollectNearMiss(r.hits, r.kept, rendered, r.minScore, nearMissCap)
 }
 
 // runInjectQuery `inject` 的整条主链：召回 → 注入门 → 笔记优先 → 渲染。
@@ -447,7 +452,7 @@ func runInjectQuery(ctx context.Context, db *store.DB, o injectOpts) (injectResu
 	// 这里的 body 还不是最终叉文本（命中的还会拼尾提示/判别片段并再裁）；
 	// 调用方拿到最终 rendered 后要 recountNearMiss 一次。
 	out.hits, out.kept, out.minScore = res.Hits, kept, o.MinScore
-	out.NearMiss = retrieve.CollectNearMiss(res.Hits, kept, body, o.MinScore, 5)
+	out.NearMiss = retrieve.CollectNearMiss(res.Hits, kept, body, o.MinScore, nearMissCap)
 	if len(kept) > 0 {
 		// 尾提示（P3）：有命中才追加一行展开指引，指向现存命令 `mnemo sessions ctx <短id>`。
 		// sid 取第一条**真会话**命中（notesFirst 后 kept[0] 常是 `note:<id>` 伪会话，
@@ -783,11 +788,11 @@ func alreadyInSnip(claim, snip string) bool {
 
 // sessionHead 会话条目那行的表头：`- 标题 · 项目 · 短 id`（不含摘要）。
 func sessionHead(h retrieve.Hit) string {
-	title := oneLine(h.Title, 40)
+	title := fieldText(h.Title, 40)
 	if title == "" {
-		title = oneLine(h.Event.Text, 40)
+		title = fieldText(h.Event.Text, 40)
 	}
-	return fmt.Sprintf("- %s · %s · %s", title, oneLine(h.Project, 24), shortSession(h.SessionID))
+	return fmt.Sprintf("- %s · %s · %s", title, fieldText(h.Project, 24), shortSession(h.SessionID))
 }
 
 // injectSnipBytes 注入时每条摘要的**期望**上限（按名次分配，实际还受剩余预算约束）。
