@@ -158,7 +158,10 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 	draining := path + ".draining"
 	if err := os.Rename(path, draining); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return 0, d.rebuildNoteUsage(NowMS())
+			// 没有新反馈（最常见的空转路径）：直接返回，**不再全量重算 note_usage**。
+			// 那张表是派生表（近 30 天 inject_log × adoptEval），空转时重算结果与上次一字不差，
+			// 白拖慢 maintain / `feedback --drain`；下一次真实 drain（或 maintain 落库后）会重建。
+			return 0, nil
 		}
 		return 0, err
 	}
@@ -221,9 +224,11 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 	if err := os.Remove(draining); err != nil {
 		return n, err
 	}
-	if err := d.rebuildNoteUsage(NowMS()); err != nil {
-		return n, err
-	}
+	// 到这里 query_log/inject_log 已提交、.draining 也已删：数据确实已落库。
+	// rebuildNoteUsage 失败不能当 drain 失败上抛（否则 CLI 以错误退出且不打印「已落库 N 条」、
+	// maintain 报「反馈落库失败」——与事实相反）。note_usage 是幂等派生表，
+	// 下次真实 drain / maintain 会自动重试。
+	_ = d.rebuildNoteUsage(NowMS())
 	return n, nil
 }
 

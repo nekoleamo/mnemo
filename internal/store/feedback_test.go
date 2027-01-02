@@ -450,3 +450,117 @@ func TestNearMissReport(t *testing.T) {
 		}
 	}
 }
+
+// TestDrainEmptyDoesNotRebuildNoteUsage 没有新反馈时不重算 note_usage（空转不白烧）。
+//
+// 守的是：ErrNotExist 分支直接返回，不动 note_usage（那张表只在真实 drain 后重建）。
+func TestDrainEmptyDoesNotRebuildNoteUsage(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mnemo.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	id, err := db.AddNote(Note{Project: "p", Kind: "decision", State: "accepted", Text: "沙箱构建走 tools/sandbox.sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb := FeedbackPath(dbPath)
+	now := NowMS()
+	if err := AppendFeedback(fb, FeedbackRow{TS: now - 1000, Kind: "inject", Mode: "inject", Q: "沙箱构建",
+		Session: "sess-1", ResultN: 1, Sids: []string{fmt.Sprintf("note:%d", id)}, Keys: []string{"沙箱构建走 tools/sandbox.sh"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DrainFeedback(fb); err != nil {
+		t.Fatal(err)
+	}
+	// 真实 drain 后 note_usage 有行（重建确实发生过）
+	rows, err := db.NoteUsageRows()
+	if err != nil || len(rows) != 1 || rows[0].NoteID != id {
+		t.Fatalf("真实 drain 应重建 note_usage：%v %v", rows, err)
+	}
+	// 打一个哨兵值：空转 drain 若又重算，哨兵会被刷回真实值
+	if _, err := db.W().Exec(`UPDATE note_usage SET injected_30d = 999, updated_at = 42`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.DrainFeedback(fb); err != nil || n != 0 {
+		t.Fatalf("空转 drain 应 0 条：%d %v", n, err)
+	}
+	var inj, updated int64
+	if err := db.R().QueryRow(`SELECT injected_30d, updated_at FROM note_usage WHERE note_id = ?`, id).Scan(&inj, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if inj != 999 || updated != 42 {
+		t.Fatalf("没有新反馈时不该重算 note_usage：injected_30d=%d updated_at=%d", inj, updated)
+	}
+}
+
+// TestDrainRebuildFailureNotFatal rebuild 失败不影响 drain 的返回值。
+//
+// 守的是：query_log/inject_log 已提交、.draining 已删之后 rebuild 才跑，它失败时数据其实
+// 已落库 —— 不能当成 drain 失败上抛（否则 CLI 报错且不打印「已落库 N 条」）。
+func TestDrainRebuildFailureNotFatal(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "mnemo.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	fb := FeedbackPath(dbPath)
+	if err := AppendFeedback(fb, FeedbackRow{TS: NowMS(), Kind: "recall", Q: "沙箱构建", ResultN: 1, Sids: []string{"s1"}}); err != nil {
+		t.Fatal(err)
+	}
+	// 抽掉派生表 → rebuildNoteUsage 的 DELETE FROM note_usage 必失败
+	if _, err := db.W().Exec(`DROP TABLE note_usage`); err != nil {
+		t.Fatal(err)
+	}
+	n, err := db.DrainFeedback(fb)
+	if err != nil || n != 1 {
+		t.Fatalf("rebuild 失败不该让 drain 报错：n=%d err=%v", n, err)
+	}
+	if _, err := os.Stat(fb); !os.IsNotExist(err) {
+		t.Fatalf("落库后反馈文件应被消费掉：%v", err)
+	}
+	var recalls int
+	if err := db.R().QueryRow(`SELECT COUNT(*) FROM query_log`).Scan(&recalls); err != nil {
+		t.Fatal(err)
+	}
+	if recalls != 1 {
+		t.Fatalf("数据应已落库：query_log=%d", recalls)
+	}
+}
+
+// TestZeroOpenNotesDefaultMinInject ZeroOpenNotes 的默认阈值收窄：<=0 一律按 5 条算。
+func TestZeroOpenNotesDefaultMinInject(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(filepath.Join(dir, "mnemo.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// 4 条注入的 note：默认阈值 5 不该进清单；阈值 4 才进
+	for _, r := range []NoteUsageRow{
+		{NoteID: 1, Injected: 4, Adopted: 0},
+		{NoteID: 2, Injected: 5, Adopted: 0},
+		{NoteID: 3, Injected: 9, Adopted: 1},
+	} {
+		if _, err := db.W().Exec(`INSERT INTO note_usage(note_id, injected_30d, adopted_30d, last_adopted_at, updated_at)
+			VALUES(?1,?2,?3,0,?4)`, r.NoteID, r.Injected, r.Adopted, NowMS()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, in := range []int{0, -3, 5} {
+		got, err := db.ZeroOpenNotes(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0] != 2 {
+			t.Fatalf("ZeroOpenNotes(%d) 应只含 note 2（>=5 且采纳=0）：%v", in, got)
+		}
+	}
+	if got, err := db.ZeroOpenNotes(4); err != nil || len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("ZeroOpenNotes(4) 应含 1、2：%v %v", got, err)
+	}
+}

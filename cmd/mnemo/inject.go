@@ -433,8 +433,10 @@ func runInjectQuery(ctx context.Context, db *store.DB, o injectOpts) (injectResu
 	// near-miss 通道（P1）：记录被 minScore/预算裁剪的候选（只带 sid+score）。
 	out.NearMiss = retrieve.CollectNearMiss(res.Hits, kept, body, o.MinScore, 5)
 	if len(kept) > 0 {
-		// 尾提示（P3）：有命中才追加一行展开指引（取 Top-1 的 sid），预算内截断尾提示不截正文。
-		out.Text = retrieve.AppendTailHint(body, shortSession(kept[0].SessionID), o.Budget)
+		// 尾提示（P3）：有命中才追加一行展开指引，指向现存命令 `mnemo sessions ctx <短id>`。
+		// sid 取第一条**真会话**命中（notesFirst 后 kept[0] 常是 `note:<id>` 伪会话，
+		// 那不是 sessions ctx 认的 id）；一条真会话都没有时 TailHintSID 返空 → 不挂尾提示。
+		out.Text = retrieve.AppendTailHint(body, shortSession(retrieve.TailHintSID(kept)), o.Budget)
 	}
 	out.AnswerGate = retrieve.AnswerGateVerdict(kept)
 	return out, nil
