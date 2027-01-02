@@ -494,6 +494,20 @@ func TestDrainEmptyDoesNotRebuildNoteUsage(t *testing.T) {
 	if inj != 999 || updated != 42 {
 		t.Fatalf("没有新反馈时不该重算 note_usage：injected_30d=%d updated_at=%d", inj, updated)
 	}
+	// 但跨过窗口粒度（1 天）后空转必须重算一次：30 天滚动窗口要跟上时间，
+	// 否则过期行永远留在表里（派生表跨窗口失真）
+	if err := db.MetaSet(noteUsageRebuiltMeta, strconv.FormatInt(NowMS()-2*NoteUsageRebuildEveryMS, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.DrainFeedback(fb); err != nil || n != 0 {
+		t.Fatalf("空转 drain 应 0 条：%d %v", n, err)
+	}
+	if err := db.R().QueryRow(`SELECT injected_30d, updated_at FROM note_usage WHERE note_id = ?`, id).Scan(&inj, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if inj != 1 || updated == 42 {
+		t.Fatalf("超过窗口粒度后空转应重算 note_usage：injected_30d=%d updated_at=%d", inj, updated)
+	}
 }
 
 // TestDrainRebuildFailureNotFatal rebuild 失败不影响 drain 的返回值。

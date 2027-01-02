@@ -158,10 +158,11 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 	draining := path + ".draining"
 	if err := os.Rename(path, draining); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			// 没有新反馈（最常见的空转路径）：直接返回，**不再全量重算 note_usage**。
-			// 那张表是派生表（近 30 天 inject_log × adoptEval），空转时重算结果与上次一字不差，
-			// 白拖慢 maintain / `feedback --drain`；下一次真实 drain（或 maintain 落库后）会重建。
-			return 0, nil
+			// 没有新反馈（最常见的空转路径）：不无条件全量重算 note_usage。
+			// 那张表是 30 天**滚动**窗口的派生表，永不重算会让过期行留在表里（跨窗口失真）；
+			// 但每次空转都重算又是纯浪费（粒度内结果一模一样）。
+			// 所以只在距上次重建超过 NoteUsageRebuildEveryMS（1 天）时才重算一次。
+			return 0, d.maybeRebuildNoteUsage(NowMS())
 		}
 		return 0, err
 	}
@@ -230,6 +231,30 @@ func (d *DB) DrainFeedback(path string) (int, error) {
 	// 下次真实 drain / maintain 会自动重试。
 	_ = d.rebuildNoteUsage(NowMS())
 	return n, nil
+}
+
+// NoteUsageRebuildEveryMS note_usage 空转重算的最小间隔（窗口粒度：1 天）。
+const NoteUsageRebuildEveryMS = 24 * 3600 * 1000
+
+// noteUsageRebuiltMeta 记录上次重建 note_usage 的时刻（meta 表，不建新表）。
+const noteUsageRebuiltMeta = "note_usage_rebuilt_at"
+
+// maybeRebuildNoteUsage 空转（没新反馈）时的 note_usage 保鲜：
+// 只在距上次重建 ≥ NoteUsageRebuildEveryMS 时重算一次（30 天滚动窗口靠它跟上时间）。
+func (d *DB) maybeRebuildNoteUsage(nowMS int64) error {
+	if d.w == nil {
+		return nil
+	}
+	last := int64(0)
+	if s, err := d.MetaGet(noteUsageRebuiltMeta); err == nil {
+		if v, perr := strconv.ParseInt(strings.TrimSpace(s), 10, 64); perr == nil {
+			last = v
+		}
+	}
+	if last > 0 && nowMS-last < NoteUsageRebuildEveryMS {
+		return nil
+	}
+	return d.rebuildNoteUsage(nowMS)
 }
 
 // marshalNearMiss 把近失候选序列化成 query_log.near_miss 的 JSON（空切片存空串）。
@@ -335,7 +360,13 @@ func (d *DB) rebuildNoteUsage(nowMS int64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// 记下重建时刻：空转路径（DrainFeedback 的 ErrNotExist 分支）据此决定要不要重算
+	// （见 maybeRebuildNoteUsage）；写 meta 失败不影响表内容，忽略。
+	_ = d.MetaSet(noteUsageRebuiltMeta, strconv.FormatInt(nowMS, 10))
+	return nil
 }
 
 // NoteUsageRows 读 per-note 使用表（注入多的在前）。

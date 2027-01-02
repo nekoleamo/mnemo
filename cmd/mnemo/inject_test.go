@@ -904,3 +904,20 @@ func TestSyncImportTombstoneProjectNormalized(t *testing.T) {
 		t.Fatalf("墓碑应按归一后的 project 认领并删除本地笔记：\n%s", out)
 	}
 }
+
+// TestShortSessionStripsControlChars 会话 id 是库里的数据：带换行/控制符时不能原样拼进注入文本
+// （否则能把注入块切出一行伪造内容）；`note:123` 这类伪会话 id 的冒号照旧保留。
+func TestShortSessionStripsControlChars(t *testing.T) {
+	if got := shortSession("01cli\n000"); strings.ContainsAny(got, "\n\r\t") {
+		t.Fatalf("短 id 不该含控制符：%q", got)
+	}
+	if got := shortSession("01cli\x00\x1b0"); got != "01cli0" {
+		t.Fatalf("控制符应被剔除：%q", got)
+	}
+	if got := shortSession("note:1234567"); got != "note:123" {
+		t.Fatalf("伪会话 id 的冒号应保留：%q", got)
+	}
+	if got := shortSession("01cli000abcdef"); got != "01cli000" {
+		t.Fatalf("仍按 8 字节截短：%q", got)
+	}
+}

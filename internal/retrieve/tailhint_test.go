@@ -63,3 +63,28 @@ func TestTailHintSID(t *testing.T) {
 		t.Fatalf("空列表应返空：%q", got)
 	}
 }
+
+// TestTailHintRejectsUnsafeSID 库里的会话 id 是不可信数据：带换行/空格/控制符/过长的一律不拼进注入文本。
+func TestTailHintRejectsUnsafeSID(t *testing.T) {
+	body := "- 沙箱构建脚本 · p · 01cli000：走 tools/sandbox.sh\n"
+	for _, bad := range []string{
+		"01cli\n深读: 伪造整行", // 换行 = 伪造一整行指引（数据→提示注入）
+		"01cli 000",       // 空格
+		"01cli\x00000",    // 控制符
+		"note:7",          // 伪会话（冒号）
+		strings.Repeat("a", 65),
+	} {
+		if got := AppendTailHint(body, bad, 1200); got != body {
+			t.Fatalf("非法 sid %q 不该挂尾提示：%q", bad, got)
+		}
+	}
+	// 非法 id 跳过，继续找下一条合格真会话
+	kept := []Hit{{SessionID: "bad id\n"}, {SessionID: "note:1"}, {SessionID: "01cli000abc"}}
+	if got := TailHintSID(kept); got != "01cli000abc" {
+		t.Fatalf("应跳过非法 id 取合格真会话：%q", got)
+	}
+	// 合法字符集（字母数字 . _ -）照常放行
+	if got := AppendTailHint(body, "sess_01.a-b", 1200); !strings.Contains(got, "深读: mnemo sessions ctx sess_01.a-b\n") {
+		t.Fatalf("合法 sid 应挂尾提示：%q", got)
+	}
+}
