@@ -23,14 +23,13 @@ func TestSyncRoundTrip(t *testing.T) {
 	if _, err := src.AddNote(store.Note{Project: "demo", Kind: "decision", Text: "沙箱里跑构建一律走 sandbox.sh"}); err != nil {
 		t.Fatal(err)
 	}
-	pageID, err := src.AddPage(store.Page{
+	if _, err := src.AddPage(store.Page{
 		Project: "demo", Question: "构建失败了怎么查", ContentMD: "先看 exit code，再看 stderr 首行",
 		Keywords: "构建 失败", Sessions: []string{"s-not-here"}, Source: "manual", Pinned: true,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-	src.Close()
+	closeDB(t, src)
 
 	dir := t.TempDir()
 	exp := filepath.Join(dir, "sync.jsonl")
@@ -80,7 +79,7 @@ func TestSyncRoundTrip(t *testing.T) {
 	if len(p.Sessions) != 1 || p.Sessions[0] != "s-not-here" {
 		t.Fatalf("页的成员会话应一起搬过来：%v", p.Sessions)
 	}
-	dst.Close()
+	closeDB(t, dst)
 
 	// 第二次导入：必须一条都不新增（幂等）
 	out, err = runCLI(t, "sync", "import", "--db", dstPath, "-i", exp)
@@ -90,7 +89,6 @@ func TestSyncRoundTrip(t *testing.T) {
 	if !strings.Contains(out, "笔记：新增 0") || !strings.Contains(out, "页：新增 0") {
 		t.Fatalf("重复导入必须幂等：\n%s", out)
 	}
-	_ = pageID
 }
 
 // TestSyncImportDryRun --dry 只统计不落盘。
@@ -103,7 +101,7 @@ func TestSyncImportDryRun(t *testing.T) {
 	if _, err := src.AddNote(store.Note{Project: "demo", Kind: "fact", Text: "dry-run 不该写库"}); err != nil {
 		t.Fatal(err)
 	}
-	src.Close()
+	closeDB(t, src)
 	dir := t.TempDir()
 	exp := filepath.Join(dir, "s.jsonl")
 	if out, err := runCLI(t, "sync", "export", "--db", srcPath, "-o", exp); err != nil {
@@ -124,7 +122,7 @@ func TestSyncImportDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dst.Close()
+	defer cleanupDB(t, dst)
 	notes, err := dst.ListNotes("", "", "", 10)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +178,7 @@ func TestSyncFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer cleanupDB(t, db)
 
 	fresh := store.Fact{Project: "demo", Subject: "沙箱构建", SubjectRaw: "沙箱里怎么跑构建",
 		Claim: "构建一律走 local/sandbox-run.sh", State: "active", SessionID: "01mac-session-not-here",
@@ -204,7 +202,7 @@ func TestSyncFacts(t *testing.T) {
 		Claim: "重排服务在 18202", BuiltAt: 700, ValidAt: 700}}); err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
+	closeDB(t, db)
 
 	body := syncLine(t, store.SyncItem{Kind: "fact", Fact: &fresh, Origin: "mac", Version: 1})
 	supersededOld := store.Fact{Project: "demo", Subject: "模型档位", SubjectRaw: "模型档位",
@@ -239,7 +237,7 @@ func TestSyncFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db2.Close()
+	defer cleanupDB(t, db2)
 	got, err := db2.FactByClaim("demo", "沙箱构建", "构建一律走 local/sandbox-run.sh")
 	if err != nil || got == nil {
 		t.Fatalf("事实没导进来：%v %v", got, err)
@@ -293,7 +291,7 @@ func TestSyncNoteMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
+	closeDB(t, db)
 
 	// 对端说这两条都 accepted，且更新时间更晚
 	n1 := store.Note{Project: "demo", Kind: "decision", State: "accepted", Text: "构建必须走 sandbox.sh",
@@ -318,7 +316,7 @@ func TestSyncNoteMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db2.Close()
+	defer cleanupDB(t, db2)
 	notes, err := db2.ListNotes("demo", "", "", 10)
 	if err != nil || len(notes) != 2 {
 		t.Fatalf("笔记数不该变（不能多出一条）：%d %v", len(notes), err)
@@ -348,7 +346,7 @@ func TestSyncPositionalPath(t *testing.T) {
 	if _, err := src.AddNote(store.Note{Project: "demo", Kind: "fact", Text: "位置参数要能落盘"}); err != nil {
 		t.Fatal(err)
 	}
-	src.Close()
+	closeDB(t, src)
 	out := filepath.Join(t.TempDir(), "sync-pos.jsonl")
 	if o, err := runCLI(t, "sync", "export", "--db", srcPath, out); err != nil {
 		t.Fatalf("sync export <path>: %v\n%s", err, o)
@@ -389,7 +387,7 @@ func TestSyncCarriesNoteRels(t *testing.T) {
 		Evidence: "换模型了，0.6B 不够"}); err != nil {
 		t.Fatal(err)
 	}
-	sdb.Close()
+	closeDB(t, sdb)
 
 	out := filepath.Join(t.TempDir(), "sync.jsonl")
 	if o, err := runCLI(t, "sync", "export", "--db", src, "--out", out); err != nil {
@@ -405,7 +403,7 @@ func TestSyncCarriesNoteRels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ddb.Close()
+	defer cleanupDB(t, ddb)
 	// 旧结论在对面也必须退出召回（边搬过来了 → supersedes 生效）
 	notes, err := ddb.ListNotes("demo", "", "accepted", 50)
 	if err != nil {
@@ -457,7 +455,7 @@ func TestSyncTombstoneRoundTrip(t *testing.T) {
 	if ok, err := src.DeleteNote(id); err != nil || !ok {
 		t.Fatalf("DeleteNote: ok=%v err=%v", ok, err)
 	}
-	src.Close()
+	closeDB(t, src)
 
 	dir := t.TempDir()
 	exp := filepath.Join(dir, "tomb.jsonl")
@@ -487,7 +485,7 @@ func TestSyncTombstoneRoundTrip(t *testing.T) {
 	if _, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", Text: text}); err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
+	closeDB(t, db)
 	out, err := runCLI(t, "sync", "import", "--db", dstNoApply, "-i", exp)
 	if err != nil {
 		t.Fatalf("import: %v\n%s", err, out)
@@ -506,7 +504,7 @@ func TestSyncTombstoneRoundTrip(t *testing.T) {
 	if len(notes) != 1 {
 		t.Fatalf("默认导入墓碑不该删本地笔记，实际 %d 条", len(notes))
 	}
-	db2.Close()
+	closeDB(t, db2)
 
 	// 同认领键的 note 再进来：被墓碑拦下，不新增/不复活
 	noteLine := syncLine(t, store.SyncItem{Kind: "note", Note: &store.Note{Project: "demo", Kind: "decision",
@@ -535,7 +533,7 @@ func TestSyncTombstoneRoundTrip(t *testing.T) {
 	if _, err := db3.AddNote(store.Note{Project: "demo", Kind: "decision", Text: text}); err != nil {
 		t.Fatal(err)
 	}
-	db3.Close()
+	closeDB(t, db3)
 	out, err = runCLI(t, "sync", "import", "--db", dstApply, "-i", exp, "--apply-tombstones", "--no-reindex")
 	if err != nil {
 		t.Fatalf("import --apply-tombstones: %v\n%s", err, out)
@@ -547,7 +545,7 @@ func TestSyncTombstoneRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db4.Close()
+	defer cleanupDB(t, db4)
 	notes, err = db4.ListNotes("demo", "", "", 10)
 	if err != nil {
 		t.Fatal(err)
@@ -569,5 +567,94 @@ func TestPrintBadFiles(t *testing.T) {
 	printBadFiles(&b, runStats{BadFiles: 1, BadPaths: []string{"/x/bad.jsonl: 损坏"}})
 	if !strings.Contains(b.String(), "坏文件 1") || !strings.Contains(b.String(), "/x/bad.jsonl: 损坏") {
 		t.Fatalf("坏文件计数与路径原因都要打印：%q", b.String())
+	}
+}
+
+// closeDB 关库并断言无错：go-test-err-swallowed —— 测试里 Close 的错误也不能吞。
+func closeDB(t *testing.T, db *store.DB) {
+	t.Helper()
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+}
+
+// cleanupDB 延迟关库（defer 里不能用 Fatalf，用 Errorf 记下）。
+func cleanupDB(t *testing.T, db *store.DB) {
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
+}
+
+// TestSyncNoteEmptyStateConverges 对端 note 不带 state（老版本导出 / 手写 jsonl）时，
+// 空 state 视同「没提状态」按本机 state 补齐：同一份内容重复导入必须收敛到「已存在」，
+// 不能每轮都计一次「更新」（hash 永远不等 + UpdateNoteFromSync 0 行生效 = 永不收敛）。
+func TestSyncNoteEmptyStateConverges(t *testing.T) {
+	dir := t.TempDir()
+	dstPath := filepath.Join(dir, "dst.db")
+	if out, err := runCLI(t, "init", "--db", dstPath, "--pi-root", "", "--claude-root", ""); err != nil {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	db, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AddNote(store.Note{Project: "demo", Kind: "decision", State: "accepted",
+		Text: "构建必须走 sandbox.sh", Tags: "build", UpdatedAt: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	closeDB(t, db)
+
+	// 对端：同一份内容但 state 缺省、时间更新（旧版本导出的典型形态）
+	peer := store.Note{Project: "demo", Kind: "decision", Text: "构建必须走 sandbox.sh",
+		Tags: "build", UpdatedAt: store.NowMS() + 60_000}
+	file := filepath.Join(dir, "notes.jsonl")
+	if err := os.WriteFile(file, []byte(syncLine(t, store.SyncItem{Kind: "note", Note: &peer, Origin: "mac", Version: 1})), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for round := 1; round <= 2; round++ {
+		out, err := runCLI(t, "sync", "import", "--db", dstPath, "-i", file, "--no-reindex")
+		if err != nil {
+			t.Fatalf("第 %d 轮 import: %v\n%s", round, err, out)
+		}
+		if !strings.Contains(out, "笔记：新增 0、更新 0、已存在 1") {
+			t.Fatalf("第 %d 轮应计已存在 1（空 state 视同未改）：\n%s", round, out)
+		}
+	}
+
+	// 空 state 但内容真变了（tags 不同）：只更新一轮，第二轮必须收敛到已存在
+	peer2 := peer
+	peer2.Tags = "build,sandbox"
+	file2 := filepath.Join(dir, "notes2.jsonl")
+	if err := os.WriteFile(file2, []byte(syncLine(t, store.SyncItem{Kind: "note", Note: &peer2, Origin: "mac", Version: 1})), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runCLI(t, "sync", "import", "--db", dstPath, "-i", file2, "--no-reindex")
+	if err != nil {
+		t.Fatalf("tags 变更 import: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "更新 1") {
+		t.Fatalf("tags 真变了应计更新 1：\n%s", out)
+	}
+	out, err = runCLI(t, "sync", "import", "--db", dstPath, "-i", file2, "--no-reindex")
+	if err != nil {
+		t.Fatalf("二次 import: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "更新 0、已存在 1") {
+		t.Fatalf("二次导入必须收敛到已存在：\n%s", out)
+	}
+
+	db2, err := store.Open(dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupDB(t, db2)
+	notes, err := db2.ListNotes("demo", "", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 1 || notes[0].State != "accepted" || notes[0].Tags != "build,sandbox" {
+		t.Fatalf("本地笔记应保留 accepted 且采纳新 tags：%+v", notes)
 	}
 }

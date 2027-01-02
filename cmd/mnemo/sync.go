@@ -309,6 +309,13 @@ func syncImportCmd() *cobra.Command {
 						return err
 					}
 					if cur != nil {
+						// 对端没带 state（老版本导出 / 手写 jsonl）时不能拿空串去比：空 state 视同
+						// 「没提状态」，按本机 state 补齐。否则 hash 永远不等、每轮都记一次「更新」，
+						// 而 UpdateNoteFromSync 的 WHERE NOT(...) 让它 0 行生效、updated_at 永不前进
+						// —— 计数虚增且永不收敛。
+						if n.State == "" {
+							n.State = cur.State
+						}
 						// P5 ④（2026-12-31）：认领比较改成 updated_at + 正文 hash 双判：
 						//   - hash 相同（正文/状态/标签一字未改）⇒ 同一条结论的重复导入，dup 不互盖
 						//     （对端时钟快也没用：内容没变就不改本机任何一位、不推进 updated_at）；

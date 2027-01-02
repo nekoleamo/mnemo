@@ -49,8 +49,7 @@ func TestSrcDisableEnable(t *testing.T) {
 	if sessions == 0 {
 		t.Fatal("停用源不该动历史会话")
 	}
-	db.Close()
-
+	closeDB(t, db)
 	// doctor 对停用源只说一句，不算问题（所以必须 exit 0；吞 err 的话崩掉也假通过）
 	doc, derr := runCLI(t, "doctor", "--db", dbPath)
 	if derr != nil {
@@ -106,5 +105,23 @@ func TestBuiltinSourceIDsMatchYAML(t *testing.T) {
 	// 非内置 id 不算
 	if isBuiltinSourceID("nope") {
 		t.Fatal("未知 id 不该算内置源")
+	}
+}
+
+// TestSrcAddBaseHelpListsAllBuiltins --base 的 flag 帮助与 Long 文案必须列全内置源
+// （新增内置源时只改 builtinSourceIDs 而忘了文案 = 帮助静默漂移）。
+func TestSrcAddBaseHelpListsAllBuiltins(t *testing.T) {
+	c := srcAddCmd(new(string))
+	f := c.Flags().Lookup("base")
+	if f == nil {
+		t.Fatal("src add 没有 --base flag")
+	}
+	for _, id := range builtinSourceIDs {
+		if !strings.Contains(f.Usage, id) {
+			t.Fatalf("--base 帮助文案缺内置源 %q：%q", id, f.Usage)
+		}
+		if !strings.Contains(c.Long, id) {
+			t.Fatalf("Long 文案缺内置源 %q：%q", id, c.Long)
+		}
 	}
 }
