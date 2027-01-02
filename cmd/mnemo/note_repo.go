@@ -5,6 +5,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -272,6 +273,13 @@ func loadRepoMemory(dbPath string) (string, []store.RepoNote, *store.DB, error) 
 // oneLineText 单行化并截断（列笔记时只看一眼）。
 func oneLineText(s string, n int) string {
 	s = strings.Join(strings.Fields(s), " ")
+	// 库内文本不剔控制符/双向控制符会切行或篡改展示（与 recall.go oneLine 同口径）。
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 	if r := []rune(s); len(r) > n {
 		return string(r[:n-1]) + "…"
 	}

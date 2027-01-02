@@ -119,10 +119,17 @@ func shortSID(sid string) string { return ShortID(sid) }
 // 截前 8 字节 + 剔除控制符 / 空白 / 格式符（含双向控制 U+202E）/ 字段分隔符 `·` `：`，
 // 保留 ASCII `:`（`note:123` 这类伪会话 id 靠它识别）。
 func ShortID(id string) string {
-	// 按 UTF-8 边界截到 8 字节以内：直接 id[:8] 会把多字节字符切成无效串。
+	// 先剔分隔符/控制/空白/格式符，再按 UTF-8 边界截到 8 字节以内：
+	// 反过来（先截再剔）会把短 id 削成不足 8 字节，破坏可解析契约且增加前缀碰撞。
+	clean := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == '·' || r == '：' {
+			return -1
+		}
+		return r
+	}, id)
 	var b strings.Builder
 	n := 0
-	for _, r := range id {
+	for _, r := range clean {
 		sz := utf8.RuneLen(r)
 		if sz < 0 {
 			sz = 1
@@ -133,10 +140,5 @@ func ShortID(id string) string {
 		b.WriteRune(r)
 		n += sz
 	}
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || r == '·' || r == '：' {
-			return -1
-		}
-		return r
-	}, b.String())
+	return b.String()
 }

@@ -61,11 +61,12 @@ func TestShortSIDMatchesRenderShortSession(t *testing.T) {
 		"note:1234567":     "note:123", // 伪会话 id 带冒号同样截前 8 字节
 		"note:123":         "note:123",
 		"01cli\x00\x1b0":   "01cli0",
-		"01cli\n000":       "01cli00",
-		"01 cli000":        "01cli00",
-		"01·cli000":        "01cli0",
-		"01：cli000":        "01cli",
-		"01\u202ecli000":   "01cli",
+		"01cli\n000":       "01cli000",
+		"01 cli000":        "01cli000",
+		"01·cli000":        "01cli000",
+		"01：cli000":        "01cli000",
+		"01\u202ecli000":   "01cli000",
+		"\xff\xfeab12":     "\ufffd\ufffdab",
 		"中文会话abc":          "中文", // 按 UTF-8 边界截到 ≤8 字节，不切半个字符
 		"short":            "short",
 		"cur-session-0001": "cur-sess",

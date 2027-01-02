@@ -926,20 +926,23 @@ func TestShortSessionStripsControlChars(t *testing.T) {
 		t.Fatalf("仍按 8 字节截短：%q", got)
 	}
 	// 空格 / 字段分隔符 · / 全角冒号 / 双向控制符 U+202E 都能伪造注入字段或改展示顺序
-	if got := shortSession("01 cli000"); got != "01cli00" {
+	if got := shortSession("01 cli000"); got != "01cli000" {
 		t.Fatalf("空格应被剔除：%q", got)
 	}
-	if got := shortSession("01·cli000"); got != "01cli0" {
+	if got := shortSession("01·cli000"); got != "01cli000" {
 		t.Fatalf("分隔符 · 应被剔除：%q", got)
 	}
-	if got := shortSession("01：cli000"); got != "01cli" {
+	if got := shortSession("01：cli000"); got != "01cli000" {
 		t.Fatalf("全角冒号应被剔除：%q", got)
 	}
-	if got := shortSession("01\u202ecli000"); got != "01cli" {
+	if got := shortSession("01\u202ecli000"); got != "01cli000" {
 		t.Fatalf("双向控制符应被剔除：%q", got)
 	}
 	if got := shortSession("中文会话abc"); got != "中文" {
 		t.Fatalf("多字节应截在 UTF-8 边界：%q", got)
+	}
+	if got := shortSession("\xff\xfeab12"); got != "\ufffd\ufffdab" {
+		t.Fatalf("非法字节应替换为 U+FFFD 后按字节截：%q", got)
 	}
 }
 

@@ -436,14 +436,9 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, total 
 	}
 	var written []string
 	for _, id := range missing {
-		dup := false
-		for pre := range archived {
-			if strings.HasPrefix(strings.ToLower(id), pre) {
-				dup = true
-				break
-			}
-		}
-		if dup {
+		// 归档行存的就是 shortSession(id)（retrieve.ShortID 的唯一口径，可能非 hex），
+		// 按同一口径算出的短 id 精确比对：手写说明 token（如 `2026-11`）不会误伤同前缀 id。
+		if _, dup := archived[strings.ToLower(shortSession(id))]; dup {
 			continue
 		}
 		written = append(written, id)
@@ -507,16 +502,9 @@ func appendArchive(arch string, entries []excludeEntry, missing []string, total 
 	return written, nil
 }
 
-// isShortSessionID 归档表行首 token 像不像 shortSession(id)：只认 `[0-9a-f-]` 且至少 8 位。
-// 判据窄一点没关系 —— 认不出的行只是不参与去重，宁可多写一行也不误删现役条目。
+// isShortSessionID 归档表行首 token 像不像 shortSession(id)（retrieve.ShortID 输出）：
+// 任意非空白 token、字节长度 1~8（阈值 = ShortID 的字节上限；非 hex id、伪 id `note:` 都合法）。
+// 去重时再按 shortSession(id) 精确比对，手写说明行（如 `2026-11`）不会挡住同前缀真条目。
 func isShortSessionID(tok string) bool {
-	if len(tok) < 8 {
-		return false
-	}
-	for _, r := range strings.ToLower(tok) {
-		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r == '-') {
-			return false
-		}
-	}
-	return true
+	return tok != "" && len(tok) <= 8
 }
