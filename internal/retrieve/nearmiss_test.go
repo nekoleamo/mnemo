@@ -52,6 +52,41 @@ func TestCollectNearMiss(t *testing.T) {
 	}
 }
 
+// TestShortSIDMatchesRenderShortSession 口径钉死：shortSID 必须与渲染侧 cmd/mnemo 的
+// shortSession 逐字一致（截前 8 字节、伪会话 id 带冒号也截、剔控制字符）。
+// 用例向量与 cmd/mnemo/inject_test.go 的 TestShortSessionStripsControlChars 同步。
+func TestShortSIDMatchesRenderShortSession(t *testing.T) {
+	cases := map[string]string{
+		"01cli000abcdef":   "01cli000",
+		"note:1234567":     "note:123", // 伪会话 id 带冒号同样截前 8 字节
+		"note:123":         "note:123",
+		"01cli\x00\x1b0":   "01cli0",
+		"01cli\n000":       "01cli00",
+		"short":            "short",
+		"cur-session-0001": "cur-sess",
+	}
+	for in, want := range cases {
+		if got := shortSID(in); got != want {
+			t.Fatalf("shortSID(%q)=%q，渲染侧同输入应为 %q", in, got, want)
+		}
+	}
+}
+
+// TestCollectNearMissPseudoSIDRendered 伪会话 id（笔记/页/文档）进 kept 且在渲染文本里
+// 以短形态出现时，不能再被误判成「被预算裁掉」；控制字符形态同理。
+func TestCollectNearMissPseudoSIDRendered(t *testing.T) {
+	kept := []Hit{
+		{SessionID: "note:1234567", Score: 0.08},
+		{SessionID: "page:9876543", Score: 0.07},
+		{SessionID: "01cli\n000abc", Score: 0.06},
+	}
+	body := "- 结论一 · p · note:123\n- 页标题 · p · page:987\n- 会话 · p · 01cli00\n"
+	got := CollectNearMiss(append([]Hit{}, kept...), kept, body, 0.02, 5)
+	if len(got) != 0 {
+		t.Fatalf("已在渲染文本里出现短形态的 kept 不该记 near-miss：%v", got)
+	}
+}
+
 // TestCollectNearMissRenderedEmpty kept 非空但 rendered 为空（预算极小把正文裁空）时，
 // 全部 kept 候选都按被预算裁掉处理，不能因 rendered=="" 就整批丢掉近失信号。
 func TestCollectNearMissRenderedEmpty(t *testing.T) {

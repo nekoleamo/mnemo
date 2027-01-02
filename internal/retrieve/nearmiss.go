@@ -57,10 +57,21 @@ func CollectNearMiss(hits []Hit, kept []Hit, rendered string, minScore float64, 
 	return out
 }
 
-// shortSID 渲染文本里会话条目的短 id 形态（笔记/页/文档是完整伪会话 id）。
+// shortSID 渲染文本里会话条目的短 id 形态：与渲染侧 cmd/mnemo 的 shortSession **同一口径**。
+//
+// 两个要点都不能省（2027-01-01 债务）：
+//   - 一律截前 8 字节，**伪会话 id 带冒号也一样**（渲染侧 `note:1234567` → `note:123`）；
+//     以前这里见冒号就原样返回，渲染文本里只有短形态 → 已进 kept 的笔记/页/文档命中
+//     永远匹配不上，被误记成「被预算裁掉」的 near-miss。
+//   - 控制字符要剔（渲染侧拼进注入块前剔掉），不剔的话带控制符的 id 同样永远匹配不上。
 func shortSID(sid string) string {
-	if strings.Contains(sid, ":") || len(sid) <= 8 {
-		return sid
+	if len(sid) > 8 {
+		sid = sid[:8]
 	}
-	return sid[:8]
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, sid)
 }
