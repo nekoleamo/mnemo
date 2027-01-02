@@ -944,12 +944,12 @@ func TestShortSessionStripsControlChars(t *testing.T) {
 // near-miss 必须以**最终**叉入文本为准，否则被裁掉的条目会被误判为「已渲染」而漏记。
 func TestRecountNearMissUsesFinalRendered(t *testing.T) {
 	h := []retrieve.Hit{
-		{SessionID: "01aaaaaa11111111", Score: 0.2},
-		{SessionID: "01bbbbbb22222222", Score: 0.18},
+		{SessionID: "sid-A-111111111", Score: 0.2},
+		{SessionID: "sid-B-222222222", Score: 0.18},
 	}
 	r := injectResult{hits: h, kept: h, minScore: 0.02}
-	r.recountNearMiss("- 第一条 · 项目 · 01aaaaaa\n")
-	if len(r.NearMiss) != 1 || r.NearMiss[0].SID != "01bbbbbb22222222" {
+	r.recountNearMiss("- 第一条 · 项目 · sid-A-11\n")
+	if len(r.NearMiss) != 1 || r.NearMiss[0].SID != "sid-B-222222222" {
 		t.Fatalf("最终叉文本里没出现的 kept 应记 near-miss：%+v", r.NearMiss)
 	}
 }
